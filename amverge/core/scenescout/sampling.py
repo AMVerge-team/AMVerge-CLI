@@ -16,10 +16,10 @@ BLANK_DETAIL_THRESHOLD = 1.5
 
 
 def _sample_size(width: int, height: int, max_patches: int) -> tuple[int, int]:
-    """size a sampled frame is shrunk to, never larger than source."""
-    target_area = max_patches * 16 * 16 * 4
-    scale = min(1.0, max((target_area / (width * height)) ** 0.5, THUMBNAIL_WIDTH / width))
-    return max(1, round(width * scale)), max(1, round(height * scale))
+    """Size a sampled frame to exact SigLIP2 patches (with thumbnail floor), never larger than source."""
+    from .pooling import compute_decode_target_size
+
+    return compute_decode_target_size(width, height, max_patches=max_patches, min_width=THUMBNAIL_WIDTH)
 
 
 def sample_frames(
@@ -487,31 +487,62 @@ def sample_scene_frames_adaptive(
             return None
 
     try:
-        decoding = True
-        next_key = float("inf")
         bframe_guard_ms = frame_pad_ms * 2
+        last_frame_ms = -1
+        last_seek_target = -1
 
-        for packet in container.demux(stream):
-            if slot_ptr >= total_slots and not active:
-                break
-            if packet.is_keyframe and packet.pts is not None:
-                key_ms = _frame_ms(packet.pts, stream.time_base)
-                at = bisect.bisect_left(keyframes, key_ms)
-                next_key = keyframes[at + 1] if at + 1 < len(keyframes) else float("inf")
-                decoding = _slots_pending_before(next_key + bframe_guard_ms)
-            if not decoding and packet.size:
-                continue
-            for frame in packet.decode():
-                last_raw = frame
-                if frame.pts is None:
-                    continue
-                t_ms = _frame_ms(frame.pts, stream.time_base)
-                try:
-                    _advance_slots(t_ms, frame)
-                except (av.FFmpegError, ValueError):
-                    continue
-                if not active and slot_ptr < total_slots:
+        while slot_ptr < total_slots or active:
+            if not active and slot_ptr < total_slots:
+                next_t = all_slots[slot_ptr][0]
+                if next_t > last_seek_target and (last_frame_ms == -1 or (next_t - last_frame_ms) > 5000):
+                    last_seek_target = next_t
+                    if next_t > 1000:
+                        try:
+                            container.seek(max(0, int(next_t)) * 1000, backward=True)
+                            last_frame_ms = -1
+                        except (av.FFmpegError, ValueError):
+                            pass
+
+            decoding = True
+            next_key = float("inf")
+            need_reseek = False
+            hit_eof = False
+
+            for packet in container.demux(stream):
+                if slot_ptr >= total_slots and not active:
+                    break
+                if packet.is_keyframe and packet.pts is not None:
+                    key_ms = _frame_ms(packet.pts, stream.time_base)
+                    at = bisect.bisect_left(keyframes, key_ms)
+                    next_key = keyframes[at + 1] if at + 1 < len(keyframes) else float("inf")
                     decoding = _slots_pending_before(next_key + bframe_guard_ms)
+                if not decoding and packet.size:
+                    continue
+                for frame in packet.decode():
+                    last_raw = frame
+                    if frame.pts is None:
+                        continue
+                    t_ms = _frame_ms(frame.pts, stream.time_base)
+                    last_frame_ms = t_ms
+                    try:
+                        _advance_slots(t_ms, frame)
+                    except (av.FFmpegError, ValueError):
+                        continue
+                    if slot_ptr >= total_slots and not active:
+                        break
+                    if not active and slot_ptr < total_slots:
+                        pending_t = all_slots[slot_ptr][0]
+                        if pending_t > last_seek_target and (pending_t - t_ms) > 5000:
+                            need_reseek = True
+                            break
+                        decoding = _slots_pending_before(next_key + bframe_guard_ms)
+                if need_reseek or (slot_ptr >= total_slots and not active):
+                    break
+            else:
+                hit_eof = True
+
+            if hit_eof:
+                break
 
         for _ms, _me, _c, s_idx, sl_idx in active:
             _materialize_slot(s_idx, sl_idx)

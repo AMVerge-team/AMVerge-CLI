@@ -485,3 +485,44 @@ def test_adaptive_background_embedder_exact_batching_and_async_thumbnails(monkey
     assert all(t is not None and t[:4] == b"RIFF" and t[8:12] == b"WEBP" for t in thumbs)
     assert vecs.shape[1] == 8
     assert sorted(set(smap.tolist())) == [0, 1, 2, 3, 4]
+
+
+def test_naflex_target_size_and_batch_preprocess_fast_parity():
+    import torch
+    from PIL import Image
+    from transformers.models.siglip2.image_processing_siglip2 import (
+        Siglip2ImageProcessor,
+        get_image_size_for_max_num_patches,
+    )
+
+    from amverge.core.scenescout.embedding import _batch_preprocess_fast
+
+    for w, h in ((1920, 1080), (1280, 720), (1440, 1080), (1080, 1920), (640, 480)):
+        for mp in (128, 256, 512):
+            got_w, got_h = pooling.compute_naflex_target_size(w, h, max_patches=mp, patch_size=16)
+            hf_h, hf_w = get_image_size_for_max_num_patches(h, w, 16, mp)
+            assert (got_w, got_h) == (hf_w, hf_h)
+
+            dw, dh = pooling.compute_decode_target_size(w, h, max_patches=mp, min_width=320)
+            assert dw <= w and dh <= h
+            assert dw % 2 == 0 and dh % 2 == 0
+
+    class _DummyProcessor:
+        image_processor = Siglip2ImageProcessor()
+
+        def __call__(self, images, return_tensors="pt", max_num_patches=256):
+            return self.image_processor(images=images, return_tensors=return_tensors, max_num_patches=max_num_patches)
+
+    proc = _DummyProcessor()
+    rng = np.random.default_rng(19)
+    # Exact-size inputs (1080p -> 336x192) should match HF Siglip2ImageProcessor to float32 rounding
+    frames_exact = [rng.integers(0, 256, (192, 336, 3), dtype=np.uint8) for _ in range(3)]
+    ref = proc([Image.fromarray(f) for f in frames_exact], return_tensors="pt", max_num_patches=256)
+    fast = _batch_preprocess_fast(frames_exact, proc, 256, "cpu", torch.float32)
+    assert fast is not None
+    assert torch.equal(ref["pixel_attention_mask"], fast["pixel_attention_mask"])
+    assert torch.equal(ref["spatial_shapes"], fast["spatial_shapes"])
+    assert float((ref["pixel_values"] - fast["pixel_values"]).abs().max().item()) < 1e-5
+
+    # Mixed resolution list safely returns None (falls back to HuggingFace processor)
+    assert _batch_preprocess_fast([frames_exact[0], frames_exact[1][:160]], proc, 256, "cpu", torch.float32) is None

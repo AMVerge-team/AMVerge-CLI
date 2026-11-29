@@ -410,6 +410,61 @@ def select_opening_indices(
     return smap[first_rows], first_rows
 
 
+def compute_naflex_target_size(
+    width: int,
+    height: int,
+    max_patches: int = 256,
+    patch_size: int = 16,
+    eps: float = 1e-5,
+) -> tuple[int, int]:
+    """Return SigLIP2 NaFlex ``(target_width, target_height)`` divisible by ``patch_size``."""
+    import math
+
+    w = max(1, int(width))
+    h = max(1, int(height))
+    ps = max(1, int(patch_size))
+    mp = max(1, int(max_patches))
+
+    def _scaled(scale: float, size: int) -> int:
+        return max(ps, int(math.ceil((size * scale) / ps) * ps))
+
+    lo, hi = eps / 10.0, 100.0
+    while (hi - lo) >= eps:
+        mid = (lo + hi) * 0.5
+        th = _scaled(mid, h)
+        tw = _scaled(mid, w)
+        if (th // ps) * (tw // ps) <= mp:
+            lo = mid
+        else:
+            hi = mid
+
+    return _scaled(lo, w), _scaled(lo, h)
+
+
+def compute_decode_target_size(
+    width: int,
+    height: int,
+    max_patches: int = 256,
+    *,
+    min_width: int = 320,
+    patch_size: int = 16,
+) -> tuple[int, int]:
+    """Return compact even ``(width, height)`` covering SigLIP2 patches and optional thumbnail floor."""
+    src_w = max(2, int(width))
+    src_h = max(2, int(height))
+    tw, th = compute_naflex_target_size(src_w, src_h, max_patches=max_patches, patch_size=patch_size)
+    if min_width > 0 and tw < min_width and src_w > tw:
+        tw = min(src_w, int(min_width))
+        tw = max(2, (tw + 1) & ~1) if tw < src_w else src_w
+        th = max(2, min(src_h, int(round(src_h * tw / src_w))))
+        if th < src_h:
+            th = max(2, (th + 1) & ~1)
+    else:
+        tw = min(src_w, max(2, tw & ~1))
+        th = min(src_h, max(2, th & ~1))
+    return int(tw), int(th)
+
+
 __all__ = [
     "BLANK_DETAIL_THRESHOLD",
     "DEFAULT_PRESET",
@@ -417,6 +472,8 @@ __all__ = [
     "PoolingConfig",
     "SAMPLING_STRATEGY_ADAPTIVE_V1",
     "cluster_and_pool_scene",
+    "compute_decode_target_size",
+    "compute_naflex_target_size",
     "pack_scene_map",
     "plan_scene_slots",
     "quantize_embeddings_fp16",

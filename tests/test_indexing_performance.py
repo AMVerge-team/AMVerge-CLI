@@ -30,6 +30,32 @@ def test_windowed_scorer_push_batch_matches_push():
     assert np.array_equal(p_single, p_batch)
 
 
+def test_windowed_scorer_push_batch_and_drain_matches_finish():
+    from amverge.core.detection.ai_scene_detection import _WindowedScorer
+
+    class _DummyModel:
+        def __call__(self, tensor):
+            scores = tensor.float().mean(dim=(2, 3, 4)).unsqueeze(-1) / 255.0
+            return scores, None
+
+    rng = np.random.default_rng(11)
+    frames = rng.integers(0, 256, size=(283, 27, 48, 3), dtype=np.uint8)
+
+    ref_scorer = _WindowedScorer(_DummyModel(), "cpu", window_batch=4)
+    ref_scorer.push_batch(frames)
+    ref = ref_scorer.finish()
+
+    stream_scorer = _WindowedScorer(_DummyModel(), "cpu", window_batch=4)
+    chunks = []
+    for i in range(0, len(frames), 64):
+        chunks.append(stream_scorer.push_batch_and_drain(frames[i : i + 64]))
+    chunks.append(stream_scorer.finish_delta())
+    combined = np.concatenate(chunks)
+
+    assert combined.shape == ref.shape == (283,)
+    assert np.array_equal(ref, combined)
+
+
 def test_ffmpeg_hwaccel_fallback_to_cpu(tmp_path):
     from amverge.core.detection.ai_scene_detection import _open_ffmpeg_frame_stream
     from amverge.core.transnet.transnet_constants import FRAME_BYTES

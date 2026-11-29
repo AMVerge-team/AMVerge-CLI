@@ -112,6 +112,40 @@ def _emit_loop_progress(
     return last
 
 
+def _default_window_batch(device: str) -> int:
+    if str(device).startswith("cuda"):
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                props = torch.cuda.get_device_properties(0)
+                if getattr(props, "total_memory", 0) >= 5 * 1024**3:
+                    return 32
+        except Exception:
+            pass
+        return 16
+    if device == "mps":
+        return 16
+    return 4
+
+
+def _transnet_amp_dtype(device: str):
+    try:
+        import torch
+    except Exception:
+        return None
+    dev = str(device)
+    if dev.startswith("cuda") and torch.cuda.is_available():
+        try:
+            major, _ = torch.cuda.get_device_capability()
+            return torch.float16 if major >= 7 else None
+        except Exception:
+            return None
+    if dev == "xpu" and hasattr(torch, "xpu") and torch.xpu.is_available():
+        return torch.bfloat16
+    return None
+
+
 class _WindowedScorer:
     """Per-frame cut probabilities, windowed the way TransNetV2 expects.
 
@@ -142,12 +176,24 @@ class _WindowedScorer:
     ) -> None:
         self._model = model
         self._device = device
+        self._dev_type = "cuda" if str(device).startswith("cuda") else str(device).split(":")[0]
         self._window = window_size
         self._stride = stride
         self._pad = (window_size - stride) // 2
-        self._window_batch = window_batch if window_batch is not None else (8 if device == "cuda" else 4)
+        self._window_batch = window_batch if window_batch is not None else _default_window_batch(device)
+        self._amp_dtype = _transnet_amp_dtype(device)
+        self._pin_cuda = self._dev_type == "cuda"
+        if self._pin_cuda:
+            try:
+                import torch
+
+                torch.backends.cudnn.benchmark = True
+            except Exception:
+                pass
         self._tail: np.ndarray = np.empty((0, FRAME_HEIGHT, FRAME_WIDTH, FRAME_CHANNELS), dtype=np.uint8)
         self._probs: list[np.ndarray] = []
+        self._drained_chunks = 0
+        self._emitted_count = 0
         self._count = 0
         self._last: np.ndarray | None = None
 
@@ -170,6 +216,17 @@ class _WindowedScorer:
         self._count += len(frames)
         self._drain(flush=False)
 
+    def push_batch_and_drain(self, frames: np.ndarray) -> np.ndarray:
+        """Feed frames and return only newly completed per-frame probabilities."""
+        self.push_batch(frames)
+        if len(self._probs) <= self._drained_chunks:
+            return np.empty(0, dtype=np.float32)
+        new_chunks = self._probs[self._drained_chunks :]
+        self._drained_chunks = len(self._probs)
+        out = np.concatenate(new_chunks).astype(np.float32, copy=False)
+        self._emitted_count += len(out)
+        return out
+
     def finish(self) -> np.ndarray:
         """Pad the tail, score the remainder, return one probability per frame."""
         if self._count == 0 or self._last is None:
@@ -186,14 +243,28 @@ class _WindowedScorer:
             probs = np.pad(probs, (0, self._count - len(probs)))
         return probs[: self._count].astype(np.float32, copy=False)
 
+    def finish_delta(self) -> np.ndarray:
+        """Finalize scoring and return only trailing probabilities not yet drained."""
+        full = self.finish()
+        tail = full[self._emitted_count :]
+        self._emitted_count = len(full)
+        self._drained_chunks = len(self._probs)
+        return tail
+
     def _score_windows(self, windows_arr: np.ndarray) -> None:
         import torch
 
-        tensor = torch.from_numpy(windows_arr).to(self._device)
+        t = torch.from_numpy(windows_arr)
+        tensor = t.pin_memory().to(self._device, non_blocking=True) if self._pin_cuda else t.to(self._device)
         with torch.inference_mode():
-            logits, _ = self._model(tensor)
-            preds = torch.sigmoid(logits)
-        preds_np = preds.detach().cpu().numpy()
+            if self._amp_dtype is not None:
+                with torch.amp.autocast(self._dev_type, dtype=self._amp_dtype):
+                    logits, _ = self._model(tensor)
+                    preds = torch.sigmoid(logits)
+            else:
+                logits, _ = self._model(tensor)
+                preds = torch.sigmoid(logits)
+        preds_np = preds.float().detach().cpu().numpy()
         if preds_np.ndim == 3 and preds_np.shape[-1] == 1:
             preds_np = preds_np[..., 0]
         elif preds_np.ndim == 1:
