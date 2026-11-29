@@ -58,10 +58,22 @@ def test_plan_scene_slots_edge_trimming_and_non_overlapping_windows():
     for (ws, c, we), (nws, _, _) in zip(slots, slots[1:]):
         assert ws <= c <= we
         assert we < nws
+        assert (we - ws) <= 90  # half_win <= 45ms
 
-    # Fast mode uses zero-width exact center windows
-    fast_slots = pooling.plan_scene_slots(0, 5000, pooling.resolve_pooling_config("fast"))
-    assert len(fast_slots) == 3
+    # Option A balanced slot schedule check
+    assert [
+        len(pooling.plan_scene_slots(0, dur, cfg))
+        for dur in (500, 2000, 5000, 10000, 16000)
+    ] == [1, 2, 3, 4, 6]
+
+    # Fast mode uses zero-width exact center windows and Option A slot schedule
+    fast_cfg = pooling.resolve_pooling_config("fast")
+    assert [
+        len(pooling.plan_scene_slots(0, dur, fast_cfg))
+        for dur in (1500, 5000, 7000)
+    ] == [1, 2, 3]
+    fast_slots = pooling.plan_scene_slots(0, 5000, fast_cfg)
+    assert len(fast_slots) == 2
     for ws, c, we in fast_slots:
         assert ws == c == we
 
@@ -87,6 +99,43 @@ def test_score_frame_quality_ranks_sharp_above_blurred_and_blank():
     assert b_sharp is False
     assert b_blur is False
     assert q_sharp > q_blur > q_blank
+
+
+def test_score_av_frame_quality_8bit_and_10bit_parity():
+    import av
+
+    blank_rgb = np.full((180, 320, 3), 240, dtype=np.uint8)
+    rng = np.random.default_rng(7)
+    sharp_rgb = rng.integers(20, 235, size=(180, 320, 3), dtype=np.uint8)
+    blurred_f = (
+        sharp_rgb[:-2, :-2].astype(np.float32)
+        + sharp_rgb[1:-1, 1:-1].astype(np.float32)
+        + sharp_rgb[2:, 2:].astype(np.float32)
+    ) / 3.0
+    blur_rgb = np.zeros_like(sharp_rgb)
+    blur_rgb[1:-1, 1:-1] = np.clip(blurred_f, 0, 255).astype(np.uint8)
+
+    blank_src = av.VideoFrame.from_ndarray(blank_rgb, format="rgb24")
+    sharp_src = av.VideoFrame.from_ndarray(sharp_rgb, format="rgb24")
+    blur_src = av.VideoFrame.from_ndarray(blur_rgb, format="rgb24")
+
+    scores: dict[str, tuple[float, bool]] = {}
+    for fmt in ("yuv420p", "yuv420p10le", "p010le"):
+        qb, bb = pooling.score_av_frame_quality(blank_src.reformat(format=fmt))
+        qs, bs = pooling.score_av_frame_quality(sharp_src.reformat(format=fmt))
+        ql, bl = pooling.score_av_frame_quality(blur_src.reformat(format=fmt))
+        assert bb is True
+        assert qb == pytest.approx(0.0, abs=1e-4)
+        assert bs is False
+        assert bl is False
+        assert qs > ql > qb
+        scores[fmt] = (qs, ql)
+
+    ref_s, ref_l = scores["yuv420p"]
+    for fmt in ("yuv420p10le", "p010le"):
+        qs, ql = scores[fmt]
+        assert qs == pytest.approx(ref_s, rel=0.05)
+        assert ql == pytest.approx(ref_l, rel=0.05)
 
 
 def test_cluster_and_pool_scene_static_dynamic_aba_and_blank_fallback():
@@ -352,3 +401,48 @@ def test_adaptive_sampling_and_index_video_multibeat_e2e(tmp_path, monkeypatch):
     )
     assert len(bundles) == 2
     assert len(bundles[0][3]) == 2  # fast: 2 slots for 2000ms scene
+
+
+def test_adaptive_background_embedder_exact_batching_and_async_thumbnails(monkeypatch):
+    from amverge.core.scenescout import indexing
+
+    recorded_batches: list[int] = []
+
+    def fake_embed_frames(frames, **_kw):
+        recorded_batches.append(len(frames))
+        out = []
+        for f in frames:
+            v = np.zeros(8, dtype=np.float32)
+            v[int(f[0, 0, 0]) % 8] = 1.0
+            out.append(v)
+        return np.vstack(out)
+
+    monkeypatch.setattr("amverge.core.scenescout.embedding.embed_frames", fake_embed_frames)
+
+    cfg = pooling.resolve_pooling_config("balanced")
+    emb = indexing._AdaptiveBackgroundEmbedder(
+        device="cpu",
+        max_patches=256,
+        batch_size=4,
+        pooling_config=cfg,
+        generate_thumbnails=True,
+    )
+
+    counts = [3, 2, 3, 2, 1]
+    for s_idx, cnt in enumerate(counts):
+        frames = [np.full((36, 64, 3), 20 + s_idx * 10 + j, dtype=np.uint8) for j in range(cnt)]
+        emb.add_scene(
+            scene_idx=s_idx,
+            duration_ms=2500,
+            timestamps=[100 + j * 400 for j in range(cnt)],
+            frames=frames,
+            qualities=[100.0 + j for j in range(cnt)],
+            is_blanks=[False] * cnt,
+        )
+
+    vecs, smap, thumbs = emb.finish(len(counts), lambda *_a: None)
+    assert recorded_batches == [4, 4, 3]
+    assert len(thumbs) == 5
+    assert all(t is not None and t[:4] == b"RIFF" and t[8:12] == b"WEBP" for t in thumbs)
+    assert vecs.shape[1] == 8
+    assert sorted(set(smap.tolist())) == [0, 1, 2, 3, 4]

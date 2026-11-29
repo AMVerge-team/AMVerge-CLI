@@ -310,7 +310,7 @@ def sample_scene_frames_adaptive(
     import av
 
     from .decode import close_video, open_video
-    from .pooling import plan_scene_slots, resolve_pooling_config, score_frame_quality
+    from .pooling import plan_scene_slots, resolve_pooling_config, score_av_frame_quality, score_frame_quality
 
     if not scenes:
         return []
@@ -367,11 +367,24 @@ def sample_scene_frames_adaptive(
         [] if on_scene_ready is not None else [None] * total
     )
 
+    def _materialize_slot(s_idx: int, sl_idx: int) -> None:
+        rec = slot_records[s_idx][sl_idx]
+        if rec is not None and isinstance(rec[2], av.VideoFrame):
+            try:
+                nd = to_rgb(rec[2])
+            except (av.FFmpegError, ValueError):
+                slot_records[s_idx][sl_idx] = None
+                return
+            slot_records[s_idx][sl_idx] = (rec[0], rec[1], nd, rec[3], rec[4])
+
     def _emit_scene(s_idx: int) -> None:
         nonlocal done
         if emitted[s_idx]:
             return
         recs = slot_records[s_idx]
+        for sl_idx in range(len(recs)):
+            if recs[sl_idx] is not None and isinstance(recs[sl_idx][2], av.VideoFrame):
+                _materialize_slot(s_idx, sl_idx)
         if any(r is None for r in recs):
             return
         emitted[s_idx] = True
@@ -393,17 +406,24 @@ def sample_scene_frames_adaptive(
         if max_patches is None:
             return frame.to_ndarray(format="rgb24")
         width, height = _sample_size(frame.width, frame.height, max_patches)
-        return frame.reformat(width=width, height=height, format="rgb24", interpolation="AREA").to_ndarray()
+        return frame.reformat(width=width, height=height, format="rgb24", interpolation="BILINEAR").to_ndarray()
 
-    def _consider_candidate(s_idx: int, sl_idx: int, center: int, t_ms: int, nd) -> None:
-        quality, is_blank = score_frame_quality(nd)
+    def _consider_candidate(
+        s_idx: int,
+        sl_idx: int,
+        center: int,
+        t_ms: int,
+        payload,
+        quality: float,
+        is_blank: bool,
+    ) -> None:
         if cfg.window_frames <= 1:
             rank_key = (1 if is_blank else 0, abs(t_ms - center), -quality)
         else:
             rank_key = (1 if is_blank else 0, -quality, abs(t_ms - center))
         prev = slot_records[s_idx][sl_idx]
         if prev is None or rank_key < prev[0]:
-            slot_records[s_idx][sl_idx] = (rank_key, t_ms, nd, quality, is_blank)
+            slot_records[s_idx][sl_idx] = (rank_key, t_ms, payload, quality, is_blank)
 
     active: list[tuple[int, int, int, int, int]] = []
     slot_ptr = 0
@@ -417,17 +437,18 @@ def sample_scene_frames_adaptive(
 
         still_active: list[tuple[int, int, int, int, int]] = []
         finished_scenes: set[int] = set()
-        matched_nd = None
+        matched_score: Optional[tuple[float, bool]] = None
 
         for slot in active:
             m_start, m_end, center, s_idx, sl_idx = slot
             if t_ms <= m_end:
                 if t_ms >= m_start:
-                    if matched_nd is None:
-                        matched_nd = to_rgb(frame)
-                    _consider_candidate(s_idx, sl_idx, center, t_ms, matched_nd)
+                    if matched_score is None:
+                        matched_score = score_av_frame_quality(frame)
+                    _consider_candidate(s_idx, sl_idx, center, t_ms, frame, matched_score[0], matched_score[1])
                 still_active.append(slot)
             else:
+                _materialize_slot(s_idx, sl_idx)
                 if t_ms > scene_final_end[s_idx]:
                     finished_scenes.add(s_idx)
 
@@ -492,6 +513,10 @@ def sample_scene_frames_adaptive(
                 if not active and slot_ptr < total_slots:
                     decoding = _slots_pending_before(next_key + bframe_guard_ms)
 
+        for _ms, _me, _c, s_idx, sl_idx in active:
+            _materialize_slot(s_idx, sl_idx)
+        active.clear()
+
         # Fallback for any slots that missed the forward pass (e.g. near/past EOF or PTS gaps)
         fallback_last = None
         for s_idx in range(total):
@@ -512,7 +537,8 @@ def sample_scene_frames_adaptive(
                     nd = fallback_last
                 if nd is None:
                     raise ValueError(f"No decodable frames in {video}")
-                _consider_candidate(s_idx, sl_idx, center, center, nd)
+                q, b = score_frame_quality(nd)
+                _consider_candidate(s_idx, sl_idx, center, center, nd, q, b)
             _emit_scene(s_idx)
 
         report()

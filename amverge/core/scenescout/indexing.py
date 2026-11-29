@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import queue
 import threading
 from pathlib import Path
@@ -389,6 +390,11 @@ class _AdaptiveBackgroundEmbedder:
         self._queue: queue.Queue = queue.Queue(maxsize=max(16, batch_size * 2))
         self._pooling_cfg = pooling_config
         self._generate_thumbnails = generate_thumbnails
+        self._thumb_pool = (
+            ThreadPoolExecutor(max_workers=2, thread_name_prefix="scout-thumb")
+            if generate_thumbnails
+            else None
+        )
         self._scene_outputs: dict[int, tuple] = {}
         self._done = 0
         self._error: Optional[BaseException] = None
@@ -407,41 +413,73 @@ class _AdaptiveBackgroundEmbedder:
     ) -> None:
         self._queue.put((scene_idx, duration_ms, timestamps, frames, qualities, is_blanks))
 
-    def _flush_bundles(self, bundles: list, *, device: Optional[str], max_patches: int, batch_size: int) -> None:
+    def _run(self, device: Optional[str], max_patches: int, batch_size: int) -> None:
+        import numpy as np
+
         from .embedding import embed_frames
 
-        if not bundles:
-            return
-        flat_frames = [f for b in bundles for f in b[3]]
-        vecs = embed_frames(flat_frames, device=device, max_patches=max_patches, batch_size=batch_size)
-        offset = 0
-        for s_idx, duration_ms, timestamps, frames, qualities, is_blanks in bundles:
-            count = len(frames)
-            sub_vecs = vecs[offset : offset + count]
-            offset += count
-            pooled, thumb_local = cluster_and_pool_scene(
-                sub_vecs, timestamps, qualities, is_blanks, duration_ms, self._pooling_cfg
-            )
-            thumb_bytes = encode_thumbnail(frames[thumb_local]) if self._generate_thumbnails else None
-            self._scene_outputs[s_idx] = (pooled, thumb_bytes)
-            self._done += 1
+        eff_batch = max(1, int(batch_size))
+        pending_frames: list = []
+        pending_meta: list[tuple[int, int]] = []
+        in_flight: dict[int, dict] = {}
 
-    def _run(self, device: Optional[str], max_patches: int, batch_size: int) -> None:
-        bundles: list = []
-        frame_count = 0
+        def _dispatch_chunk(chunk_frames: list, chunk_meta: list[tuple[int, int]]) -> None:
+            if not chunk_frames:
+                return
+            vecs = embed_frames(chunk_frames, device=device, max_patches=max_patches, batch_size=eff_batch)
+            for row_idx, (s_idx, local_idx) in enumerate(chunk_meta):
+                state = in_flight[s_idx]
+                state["vecs"][local_idx] = vecs[row_idx]
+                state["remaining"] -= 1
+                if state["remaining"] == 0:
+                    in_flight.pop(s_idx)
+                    pooled, thumb_local = cluster_and_pool_scene(
+                        np.vstack(state["vecs"]),
+                        state["timestamps"],
+                        state["qualities"],
+                        state["is_blanks"],
+                        state["duration_ms"],
+                        self._pooling_cfg,
+                    )
+                    thumb_fut = (
+                        self._thumb_pool.submit(encode_thumbnail, state["frames"][thumb_local])
+                        if self._thumb_pool is not None
+                        else None
+                    )
+                    self._scene_outputs[s_idx] = (pooled, thumb_fut)
+                    self._done += 1
+
         try:
             while True:
                 item = self._queue.get()
                 if self._abandoned:
                     return
                 if item is not _END:
-                    bundles.append(item)
-                    frame_count += len(item[3])
-                if bundles and (item is _END or frame_count >= batch_size):
-                    self._flush_bundles(bundles, device=device, max_patches=max_patches, batch_size=batch_size)
-                    bundles = []
-                    frame_count = 0
+                    s_idx, duration_ms, timestamps, frames, qualities, is_blanks = item
+                    n_frames = len(frames)
+                    if n_frames > 0:
+                        in_flight[s_idx] = {
+                            "duration_ms": duration_ms,
+                            "timestamps": timestamps,
+                            "frames": frames,
+                            "qualities": qualities,
+                            "is_blanks": is_blanks,
+                            "vecs": [None] * n_frames,
+                            "remaining": n_frames,
+                        }
+                        pending_frames.extend(frames)
+                        pending_meta.extend((s_idx, local_idx) for local_idx in range(n_frames))
+                while len(pending_frames) >= eff_batch:
+                    chunk_frames = pending_frames[:eff_batch]
+                    chunk_meta = pending_meta[:eff_batch]
+                    del pending_frames[:eff_batch]
+                    del pending_meta[:eff_batch]
+                    _dispatch_chunk(chunk_frames, chunk_meta)
                 if item is _END:
+                    if pending_frames:
+                        _dispatch_chunk(pending_frames, pending_meta)
+                        pending_frames.clear()
+                        pending_meta.clear()
                     return
         except BaseException as exc:  # noqa: BLE001
             self._error = exc
@@ -451,32 +489,36 @@ class _AdaptiveBackgroundEmbedder:
 
         self._queue.put(_END)
         reported = 0
-        while self._thread.is_alive():
-            self._thread.join(timeout=0.2)
-            if self._done != reported:
-                reported = self._done
-                on_progress(reported, total_scenes)
-        if self._error is not None:
-            raise self._error
-        if reported != self._done:
-            on_progress(self._done, total_scenes)
+        try:
+            while self._thread.is_alive():
+                self._thread.join(timeout=0.2)
+                if self._done != reported:
+                    reported = self._done
+                    on_progress(reported, total_scenes)
+            if self._error is not None:
+                raise self._error
+            if reported != self._done:
+                on_progress(self._done, total_scenes)
 
-        if not self._scene_outputs:
-            return np.empty((0, 0), dtype=np.float32), np.empty(0, dtype=np.uint32), []
+            if not self._scene_outputs:
+                return np.empty((0, 0), dtype=np.float32), np.empty(0, dtype=np.uint32), []
 
-        ordered_vecs = []
-        ordered_map: list[int] = []
-        ordered_thumbs: list[Optional[bytes]] = []
-        for s_idx in sorted(self._scene_outputs):
-            pooled, thumb = self._scene_outputs[s_idx]
-            ordered_vecs.append(pooled)
-            ordered_map.extend([s_idx] * int(pooled.shape[0]))
-            ordered_thumbs.append(thumb)
-        return (
-            np.vstack(ordered_vecs),
-            np.asarray(ordered_map, dtype=np.uint32),
-            ordered_thumbs,
-        )
+            ordered_vecs = []
+            ordered_map: list[int] = []
+            ordered_thumbs: list[Optional[bytes]] = []
+            for s_idx in sorted(self._scene_outputs):
+                pooled, thumb_fut = self._scene_outputs[s_idx]
+                ordered_vecs.append(pooled)
+                ordered_map.extend([s_idx] * int(pooled.shape[0]))
+                ordered_thumbs.append(thumb_fut.result() if thumb_fut is not None else None)
+            return (
+                np.vstack(ordered_vecs),
+                np.asarray(ordered_map, dtype=np.uint32),
+                ordered_thumbs,
+            )
+        finally:
+            if self._thumb_pool is not None:
+                self._thumb_pool.shutdown(wait=True)
 
     def abandon(self) -> None:
         self._abandoned = True
@@ -489,6 +531,8 @@ class _AdaptiveBackgroundEmbedder:
             self._queue.put_nowait(_END)
         except queue.Full:
             pass
+        if self._thumb_pool is not None:
+            self._thumb_pool.shutdown(wait=False, cancel_futures=True)
 
 
 def backfill_motion(

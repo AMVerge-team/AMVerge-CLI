@@ -13,24 +13,24 @@ BLANK_DETAIL_THRESHOLD = 1.5
 
 INDEXING_PRESETS: dict[str, dict[str, Any]] = {
     "fast": {
-        "slot_schedule": ((800, 1), (3000, 2), (8000, 3)),
-        "max_slots": 4,
+        "slot_schedule": ((2000, 1), (6000, 2)),
+        "max_slots": 3,
         "max_vectors_schedule": ((3000, 1), (8000, 2)),
         "max_vectors_long": 3,
         "similarity_threshold": 0.82,
         "window_frames": 1,
     },
     "balanced": {
-        "slot_schedule": ((500, 1), (1500, 2), (4000, 3), (8000, 5)),
-        "max_slots": 8,
+        "slot_schedule": ((800, 1), (3000, 2), (7000, 3), (14000, 4)),
+        "max_slots": 6,
         "max_vectors_schedule": ((3000, 2), (8000, 3)),
         "max_vectors_long": 4,
         "similarity_threshold": 0.85,
         "window_frames": 3,
     },
     "thorough": {
-        "slot_schedule": ((500, 1), (1500, 3), (4000, 5), (8000, 7)),
-        "max_slots": 10,
+        "slot_schedule": ((500, 1), (1500, 2), (4000, 3), (8000, 5)),
+        "max_slots": 8,
         "max_vectors_schedule": ((2000, 2), (6000, 3)),
         "max_vectors_long": 4,
         "similarity_threshold": 0.88,
@@ -125,7 +125,7 @@ def plan_scene_slots(
 
     if k <= 1 or duration < 300:
         mid = s_ms + duration // 2
-        hw = min(60, duration // 4) if (cfg.window_frames > 1 and duration >= 120) else 0
+        hw = min(45, duration // 4) if (cfg.window_frames > 1 and duration >= 120) else 0
         return [(max(s_ms, mid - hw), mid, min(e_ms, mid + hw))]
 
     margin = min(150, int(duration * 0.10))
@@ -135,7 +135,7 @@ def plan_scene_slots(
     centers = [int(round(trim_start + span * i / (k - 1))) for i in range(k)]
 
     slot_gap = span / max(1, k - 1)
-    half_win = min(85, max(20, int(slot_gap // 3))) if cfg.window_frames > 1 else 0
+    half_win = min(45, max(20, int(slot_gap // 4))) if cfg.window_frames > 1 else 0
 
     slots: list[tuple[int, int, int]] = []
     for c in centers:
@@ -182,6 +182,94 @@ def score_frame_quality(rgb_array: np.ndarray) -> tuple[float, bool]:
     lap_var = max(0.0, float(lap.var()))
     quality = float(gray.std()) * float(np.sqrt(lap_var))
     return quality, is_blank
+
+
+_LUMA_8BIT_FORMATS = frozenset({
+    "yuv420p",
+    "yuvj420p",
+    "yuv422p",
+    "yuvj422p",
+    "yuv444p",
+    "yuvj444p",
+    "yuv410p",
+    "yuv411p",
+    "yuv440p",
+    "yuvj440p",
+    "yuva420p",
+    "yuva422p",
+    "yuva444p",
+    "nv12",
+    "nv21",
+    "gray",
+    "gray8",
+})
+
+_LUMA_16BIT_SCALES: dict[str, float] = {
+    # 10-bit right-aligned (0..1023)
+    "yuv420p10le": 1.0 / 4.0,
+    "yuv422p10le": 1.0 / 4.0,
+    "yuv444p10le": 1.0 / 4.0,
+    "yuva420p10le": 1.0 / 4.0,
+    "yuva422p10le": 1.0 / 4.0,
+    "yuva444p10le": 1.0 / 4.0,
+    "gray10le": 1.0 / 4.0,
+    # 12-bit right-aligned (0..4095)
+    "yuv420p12le": 1.0 / 16.0,
+    "yuv422p12le": 1.0 / 16.0,
+    "yuv444p12le": 1.0 / 16.0,
+    "gray12le": 1.0 / 16.0,
+    # 16-bit & left-aligned 10-bit HW surfaces (p010le stores 10-bit in upper bits)
+    "p010le": 1.0 / 256.0,
+    "p016le": 1.0 / 256.0,
+    "yuv420p16le": 1.0 / 256.0,
+    "yuv422p16le": 1.0 / 256.0,
+    "yuv444p16le": 1.0 / 256.0,
+    "gray16le": 1.0 / 256.0,
+}
+
+
+def score_av_frame_quality(frame: Any) -> tuple[float, bool]:
+    """Score a PyAV ``VideoFrame`` using its raw luma plane with zero RGB24 conversion."""
+    if hasattr(frame, "planes") and hasattr(frame, "format"):
+        fmt = getattr(frame.format, "name", "") or ""
+        w = int(getattr(frame, "width", 0) or 0)
+        h = int(getattr(frame, "height", 0) or 0)
+        if w <= 0 or h <= 0:
+            return 0.0, True
+
+        planes = frame.planes
+        if fmt in _LUMA_8BIT_FORMATS and len(planes) >= 1:
+            plane = planes[0]
+            stride_bytes = int(plane.line_size)
+            buf = np.frombuffer(plane, dtype=np.uint8)
+            if stride_bytes >= w and buf.size >= h * stride_bytes:
+                y = buf[: h * stride_bytes].reshape(h, stride_bytes)[:, :w]
+                return score_frame_quality(y)
+
+        if fmt in _LUMA_16BIT_SCALES and len(planes) >= 1:
+            plane = planes[0]
+            stride_bytes = int(plane.line_size)
+            row_u16 = stride_bytes // 2
+            buf = np.frombuffer(plane, dtype=np.uint16)
+            if stride_bytes % 2 == 0 and row_u16 >= w and buf.size >= h * row_u16:
+                y = buf[: h * row_u16].reshape(h, row_u16)[:, :w]
+                px_stride = max(1, w // 320)
+                sub = y[::px_stride, ::px_stride].astype(np.float32) * np.float32(_LUMA_16BIT_SCALES[fmt])
+                return score_frame_quality(sub)
+
+        if hasattr(frame, "reformat"):
+            if w > 320:
+                gray_nd = frame.reformat(
+                    width=320,
+                    height=max(1, round(h * 320 / w)),
+                    format="gray",
+                    interpolation="FAST_BILINEAR",
+                ).to_ndarray()
+            else:
+                gray_nd = frame.reformat(format="gray").to_ndarray()
+            return score_frame_quality(gray_nd)
+
+    return score_frame_quality(np.asarray(frame))
 
 
 def _l2_normalize_rows(mat: np.ndarray) -> np.ndarray:
@@ -326,6 +414,7 @@ __all__ = [
     "quantize_embeddings_fp16",
     "reduce_maxsim",
     "resolve_pooling_config",
+    "score_av_frame_quality",
     "score_frame_quality",
     "select_opening_indices",
 ]
