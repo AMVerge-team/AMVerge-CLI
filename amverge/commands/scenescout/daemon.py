@@ -64,6 +64,13 @@ def _search(req: dict, root: Optional[Path], device: Optional[str]) -> dict:
     query = req.get("query")
     image = req.get("image")
     flow = req.get("flow_from")
+    focus = query if query else (f"image={Path(image).name}" if image else "")
+    if flow:
+        focus = f"{focus} flow-from={Path(str(flow['path'])).name}".strip()
+    log(
+        f"[diag] daemon search start | {focus} databases={len(targets)} "
+        f"top_k={options.top_k} threshold={options.similarity_threshold}"
+    )
     started = time.perf_counter()
     reply: dict = {"status": "ok"}
     try:
@@ -234,6 +241,7 @@ def run_daemon(
             else:
                 reply = {"status": "error", "error": f"Unknown action: {action}"}
         except Exception as exc:
+            log(f"[diag] daemon {action or 'request'} error: {type(exc).__name__}: {exc}")
             reply = {"status": "error", "error": str(exc)}
 
         _reply({"id": req_id, **reply})

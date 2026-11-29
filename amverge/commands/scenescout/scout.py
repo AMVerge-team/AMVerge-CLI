@@ -510,7 +510,8 @@ def search(
             hits = scoutsearch.search_image(str(image), options)
         else:
             hits = scoutsearch.search_text(query or "", options)
-    except (NotImplementedError, SceneScoutModelUnavailable, ValueError) as exc:
+    except Exception as exc:
+        log(f"[diag] scene scout search error: {type(exc).__name__}: {exc}")
         if as_json:
             _emit({"results": [], "error": str(exc)}, True)
             raise typer.Exit(1)
