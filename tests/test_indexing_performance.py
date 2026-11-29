@@ -271,3 +271,42 @@ def test_fused_detect_and_sample_e2e_writes_cache_and_indexes(tmp_path, monkeypa
     hits = scoutsearch.search(q_blue, SearchOptions(databases=[str(db_file)], include_thumbnails=True))
     assert hits[0].scene_index == 1
     assert hits[0].score > 0.99
+
+
+def test_resized_cuvid_decoder_and_cpu_fallback(tmp_path, monkeypatch):
+    import av
+    from amverge.core.scenescout import decode, sampling
+
+    video_path = tmp_path / "cuvid_10bit.mkv"
+    rng = np.random.default_rng(31)
+    base = rng.integers(30, 220, (720, 1280, 3), dtype=np.uint8)
+    with av.open(str(video_path), "w") as out_c:
+        st = out_c.add_stream("libx265", rate=24)
+        st.width, st.height, st.pix_fmt = 1280, 720, "yuv420p10le"
+        st.options = {"preset": "ultrafast", "crf": "28", "log-level": "none", "x265-params": "keyint=24:min-keyint=24:no-scenecut=1"}
+        for i in range(48):
+            arr = np.roll(base, i * 4, axis=1)
+            f = av.VideoFrame.from_ndarray(arr, format="rgb24").reformat(format="yuv420p10le")
+            for p in st.encode(f):
+                out_c.mux(p)
+        for p in st.encode():
+            out_c.mux(p)
+
+    # Disabled env var -> returns None
+    monkeypatch.setenv("AMVERGE_SCOUT_HWACCEL", "0")
+    with av.open(str(video_path), "r") as c:
+        assert decode.ResizedCuvidDecoder.try_create(c.streams.video[0], 336, 192) is None
+    monkeypatch.delenv("AMVERGE_SCOUT_HWACCEL", raising=False)
+
+    # Run sparse adaptive sampling across both GOPs (exercises ResizedCuvidDecoder if CUDA present, else CPU)
+    from amverge.core.scenescout.pooling import resolve_pooling_config
+
+    bundles = sampling.sample_scene_frames_adaptive(
+        video_path,
+        [(0, 1000), (1000, 2000)],
+        pooling_config=resolve_pooling_config("fast"),
+        max_patches=256,
+    )
+    assert len(bundles) == 2
+    assert bundles[0][3][0].shape[:2] == (192, 336)
+    assert bundles[1][3][0].shape[:2] == (192, 336)

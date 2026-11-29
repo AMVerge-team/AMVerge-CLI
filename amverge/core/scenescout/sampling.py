@@ -406,6 +406,8 @@ def sample_scene_frames_adaptive(
         if max_patches is None:
             return frame.to_ndarray(format="rgb24")
         width, height = _sample_size(frame.width, frame.height, max_patches)
+        if frame.width == width and frame.height == height:
+            return frame.to_ndarray(format="rgb24")
         return frame.reformat(width=width, height=height, format="rgb24", interpolation="BILINEAR").to_ndarray()
 
     def _consider_candidate(
@@ -462,26 +464,53 @@ def sample_scene_frames_adaptive(
                 return True
         return slot_ptr < total_slots and all_slots[slot_ptr][0] < limit_ms
 
-    container = open_video(video)
+    from .decode import ResizedCuvidDecoder, close_video, open_video
+
+    container = av.open(str(video), options={"err_detect": "ignore_err"})
     stream = container.streams.video[0]
-    stream.thread_type = "AUTO"
+    cuvid_dec = None
+    if max_patches is not None and stream.codec_context.width and stream.codec_context.height:
+        tw, th = _sample_size(stream.codec_context.width, stream.codec_context.height, max_patches)
+        cuvid_dec = ResizedCuvidDecoder.try_create(stream, tw, th)
+    if cuvid_dec is None:
+        container.close()
+        container = open_video(video)
+        stream = container.streams.video[0]
+        stream.thread_type = "AUTO"
     last_raw = None
+
+    def _decode_pkt(packet):
+        nonlocal cuvid_dec
+        if cuvid_dec is None:
+            return packet.decode()
+        try:
+            return cuvid_dec.decode_packet(packet)
+        except (av.FFmpegError, ValueError):
+            if not cuvid_dec.decoded_any:
+                cuvid_dec = None
+                return packet.decode()
+            return []
 
     def fetch(time_ms: int):
         try:
             container.seek(max(0, int(time_ms)) * 1000, backward=True)
+            if cuvid_dec is not None:
+                cuvid_dec.reset()
             best_nd = None
             best_diff = float("inf")
-            for frame in container.decode(stream):
-                if frame.pts is None:
+            for packet in container.demux(stream):
+                if packet.size == 0:
                     continue
-                f_ms = _frame_ms(frame.pts, stream.time_base)
-                diff = abs(f_ms - time_ms)
-                if diff < best_diff:
-                    best_diff = diff
-                    best_nd = to_rgb(frame)
-                if f_ms >= time_ms:
-                    return best_nd
+                for frame in _decode_pkt(packet):
+                    if frame.pts is None:
+                        continue
+                    f_ms = _frame_ms(frame.pts, stream.time_base)
+                    diff = abs(f_ms - time_ms)
+                    if diff < best_diff:
+                        best_diff = diff
+                        best_nd = to_rgb(frame)
+                    if f_ms >= time_ms:
+                        return best_nd
             return best_nd
         except (av.FFmpegError, ValueError):
             return None
@@ -499,6 +528,8 @@ def sample_scene_frames_adaptive(
                     if next_t > 1000:
                         try:
                             container.seek(max(0, int(next_t)) * 1000, backward=True)
+                            if cuvid_dec is not None:
+                                cuvid_dec.reset()
                             last_frame_ms = -1
                         except (av.FFmpegError, ValueError):
                             pass
@@ -518,7 +549,7 @@ def sample_scene_frames_adaptive(
                     decoding = _slots_pending_before(next_key + bframe_guard_ms)
                 if not decoding and packet.size:
                     continue
-                for frame in packet.decode():
+                for frame in _decode_pkt(packet):
                     last_raw = frame
                     if frame.pts is None:
                         continue
@@ -539,6 +570,16 @@ def sample_scene_frames_adaptive(
                 if need_reseek or (slot_ptr >= total_slots and not active):
                     break
             else:
+                if cuvid_dec is not None and not need_reseek and (slot_ptr < total_slots or active):
+                    for frame in cuvid_dec.flush():
+                        last_raw = frame
+                        if frame.pts is None:
+                            continue
+                        t_ms = _frame_ms(frame.pts, stream.time_base)
+                        try:
+                            _advance_slots(t_ms, frame)
+                        except (av.FFmpegError, ValueError):
+                            continue
                 hit_eof = True
 
             if hit_eof:

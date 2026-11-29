@@ -181,7 +181,8 @@ def _probe_stream_details(video: str | Path) -> tuple[Optional[str], bool, bool]
             pix_fmt = (ctx.pix_fmt or "").lower()
             bits = getattr(ctx, "bits_per_raw_sample", 0) or 0
             high_bit_depth = any(t in pix_fmt for t in ("10", "12", "16", "p010", "p016")) or int(bits) > 8
-            has_rot = any("display" in str(getattr(sd, "type", "")).lower() for sd in (stream.side_data or ()))
+            rot = (stream.metadata or {}).get("rotate")
+            has_rot = bool(rot and float(rot) % 360 != 0)
             return codec, high_bit_depth, has_rot
     except Exception:
         return None, False, False
