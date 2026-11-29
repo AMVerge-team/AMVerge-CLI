@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import os
 import queue
 import threading
 from pathlib import Path
@@ -166,6 +167,26 @@ def load_precut_scenes(path: str | Path) -> list[tuple[int, int]]:
     return precut_scenes(json.loads(Path(path).read_text(encoding="utf-8")))
 
 
+def _probe_stream_details(video: str | Path) -> tuple[Optional[str], bool, bool]:
+    """Read ``(codec, high_bit_depth, has_rotation)`` from container stream headers."""
+    import av
+
+    try:
+        with av.open(str(video), options={"err_detect": "ignore_err"}) as container:
+            stream = next(iter(container.streams.video), None)
+            if stream is None:
+                return None, False, False
+            ctx = stream.codec_context
+            codec = ctx.name or None
+            pix_fmt = (ctx.pix_fmt or "").lower()
+            bits = getattr(ctx, "bits_per_raw_sample", 0) or 0
+            high_bit_depth = any(t in pix_fmt for t in ("10", "12", "16", "p010", "p016")) or int(bits) > 8
+            has_rot = any("display" in str(getattr(sd, "type", "")).lower() for sd in (stream.side_data or ()))
+            return codec, high_bit_depth, has_rot
+    except Exception:
+        return None, False, False
+
+
 def index_video(
     database: str | Path,
     video: str | Path,
@@ -198,54 +219,128 @@ def index_video(
         if on_progress:
             on_progress(stage, done, total)
 
-    if scenes:
-        effective_detector = "precut"
-        log(f"[diag] scene scout {video_path.name} | using {len(scenes)} pre-cut scenes, detection skipped")
-    else:
-        report("detecting", 0, 1)
-        log(f"[diag] scene scout {video_path.name} | detecting scenes using {method}...")
-        scenes, effective_detector = _detect_scenes_with_label(
-            video_path,
-            method=method,
-            accurate=accurate,
-            merge_short=merge_short,
-            scene_cache_dir=scene_cache_dir,
-        )
-        if not scenes:
-            log(f"[diag] scene scout {video_path.name} | no scenes detected")
-            return 0
-        log(f"[diag] scene scout {video_path.name} | detected {len(scenes)} scenes ({effective_detector})")
-
-    if out_scenes is not None:
-        out_scenes.extend(scenes)
-
     file_size, content_fp = compute_content_fingerprint(video_path)
     duration_ms, fps, width, height = probe_video_metadata(video_path)
 
-    keyframes, times, rate = _packet_times(video_path)
-    # embed & cluster scenes on a worker thread as decode streams scene bundles
-    embedder = _AdaptiveBackgroundEmbedder(
-        device=device,
-        max_patches=max_patches,
-        batch_size=batch_size,
-        pooling_config=pooling_cfg,
-        generate_thumbnails=generate_thumbnails,
-    )
-    report("sampling", 0, len(scenes))
-    try:
-        sample_scene_frames_adaptive(
-            video_path,
-            scenes,
-            pooling_config=pooling_cfg,
-            on_progress=lambda done, total: report("sampling", done, total),
+    fused_embedder: Optional[_AdaptiveBackgroundEmbedder] = None
+    fused_scenes: Optional[list[tuple[int, int]]] = None
+    want_ai = not scenes and (accurate or method in (DETECTOR_AI, "transnetv2"))
+
+    if want_ai and os.environ.get("AMVERGE_SCOUT_FUSED", "1").strip() != "0" and width and height and fps:
+        from ..detection.ai_scene_detection import TRANSNET_AVAILABLE
+        from .fused_decode import stream_detect_and_sample
+
+        if TRANSNET_AVAILABLE:
+            codec, high_bit_depth, has_rot = _probe_stream_details(video_path)
+            if not has_rot:
+                report("detecting", 0, 100)
+                log(f"[diag] scene scout {video_path.name} | fused TransNetV2+sampling start ({pooling_cfg.preset})")
+                fused_embedder = _AdaptiveBackgroundEmbedder(
+                    device=device,
+                    max_patches=max_patches,
+                    batch_size=batch_size,
+                    pooling_config=pooling_cfg,
+                    generate_thumbnails=generate_thumbnails,
+                )
+                last_detect_pct = -1
+
+                def _on_detect_prog(done_f: int, total_f: int) -> None:
+                    nonlocal last_detect_pct
+                    pct = int(min(50, round(50 * done_f / max(1, total_f))))
+                    if pct != last_detect_pct:
+                        last_detect_pct = pct
+                        report("detecting", pct, 100)
+
+                try:
+                    fused_res = stream_detect_and_sample(
+                        video_path,
+                        pooling_config=pooling_cfg,
+                        max_patches=max_patches,
+                        generate_thumbnails=generate_thumbnails,
+                        merge_short=merge_short,
+                        device=device,
+                        fps=fps,
+                        width=width,
+                        height=height,
+                        codec=codec,
+                        high_bit_depth=high_bit_depth,
+                        scene_cache_dir=scene_cache_dir,
+                        on_detect_progress=_on_detect_prog,
+                        on_scene_ready=lambda s_idx, dur, ts, fr, q, b: fused_embedder.add_scene(
+                            s_idx, dur, ts, fr, q, b
+                        ),
+                    )
+                except BaseException as exc:
+                    fused_embedder.abandon()
+                    fused_embedder = None
+                    if not isinstance(exc, Exception):
+                        raise
+                    log(f"[diag] fused decode fallback to 2-pass ({type(exc).__name__}: {exc})")
+                    fused_res = None
+
+                if fused_res is not None and fused_embedder is not None:
+                    fused_scenes, _, _ = fused_res
+                    scenes = fused_scenes
+                    effective_detector = "transnetv2"
+                    log(
+                        f"[diag] scene scout {video_path.name} | fused detected & sampled "
+                        f"{len(scenes)} scenes ({pooling_cfg.preset})"
+                    )
+                elif fused_embedder is not None:
+                    fused_embedder.abandon()
+                    fused_embedder = None
+
+    if fused_embedder is not None and scenes:
+        embedder = fused_embedder
+        if out_scenes is not None:
+            out_scenes.extend(scenes)
+    else:
+        if scenes:
+            effective_detector = "precut"
+            log(f"[diag] scene scout {video_path.name} | using {len(scenes)} pre-cut scenes, detection skipped")
+        else:
+            report("detecting", 0, 1)
+            log(f"[diag] scene scout {video_path.name} | detecting scenes using {method}...")
+            scenes, effective_detector = _detect_scenes_with_label(
+                video_path,
+                method=method,
+                accurate=accurate,
+                merge_short=merge_short,
+                scene_cache_dir=scene_cache_dir,
+                fps=fps,
+            )
+            if not scenes:
+                log(f"[diag] scene scout {video_path.name} | no scenes detected")
+                return 0
+            log(f"[diag] scene scout {video_path.name} | detected {len(scenes)} scenes ({effective_detector})")
+
+        if out_scenes is not None:
+            out_scenes.extend(scenes)
+
+        keyframes, times, rate = _packet_times(video_path)
+        # embed & cluster scenes on a worker thread as decode streams scene bundles
+        embedder = _AdaptiveBackgroundEmbedder(
+            device=device,
             max_patches=max_patches,
-            on_scene_ready=embedder.add_scene,
-            packet_info=(keyframes, times, rate),
+            batch_size=batch_size,
+            pooling_config=pooling_cfg,
+            generate_thumbnails=generate_thumbnails,
         )
-    except BaseException:
-        embedder.abandon()
-        raise
-    log(f"[diag] scene scout {video_path.name} | sampled {len(scenes)} scenes ({pooling_cfg.preset})")
+        report("sampling", 0, len(scenes))
+        try:
+            sample_scene_frames_adaptive(
+                video_path,
+                scenes,
+                pooling_config=pooling_cfg,
+                on_progress=lambda done, total: report("sampling", done, total),
+                max_patches=max_patches,
+                on_scene_ready=embedder.add_scene,
+                packet_info=(keyframes, times, rate),
+            )
+        except BaseException:
+            embedder.abandon()
+            raise
+        log(f"[diag] scene scout {video_path.name} | sampled {len(scenes)} scenes ({pooling_cfg.preset})")
 
     # announce model loading only after decode so it doesn't overwrite sampling progress
     unsub_load = None

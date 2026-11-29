@@ -136,3 +136,138 @@ def test_decode_skips_discrete_hwaccel_for_10bit():
     assert res == "cpu_container"
     assert mock_open.call_count == 1
     assert "hwaccel" not in mock_open.call_args.kwargs
+
+
+def test_streaming_scene_tracker_matches_predictions_to_scenes():
+    from transnetv2_pytorch import TransNetV2
+    from amverge.core.scenescout.fused_decode import _StreamingSceneTracker
+
+    cases = [
+        np.zeros(120, dtype=np.float32),
+        np.ones(80, dtype=np.float32),
+        np.array([0.0] * 30 + [0.9, 0.9] + [0.1] * 40 + [0.8] + [0.2] * 25, dtype=np.float32),
+        np.array([0.8] + [0.1] * 19 + [0.9], dtype=np.float32),
+    ]
+    rng = np.random.default_rng(7)
+    cases.append(rng.random(350, dtype=np.float32))
+
+    for probs in cases:
+        expected = TransNetV2.predictions_to_scenes(probs, threshold=0.5).tolist()
+        tracker = _StreamingSceneTracker(threshold=0.5)
+        got: list[list[int]] = []
+        for start in range(0, len(probs), 17):
+            for sf, ef in tracker.push_probs(probs[start : start + 17]):
+                got.append([sf, ef])
+        for sf, ef in tracker.finish():
+            got.append([sf, ef])
+        assert got == expected
+
+
+def test_scene_ring_buffer_compacts_long_scenes_and_samples_sharpest():
+    from amverge.core.scenescout.fused_decode import _SceneRingBuffer
+    from amverge.core.scenescout.pooling import resolve_pooling_config
+
+    ring = _SceneRingBuffer(fps=24.0, max_frames=120, compact_bin_ms=200)
+    rng = np.random.default_rng(5)
+    sharp = rng.integers(10, 245, (192, 336, 3), dtype=np.uint8)
+    blank = np.full((192, 336, 3), 240, dtype=np.uint8)
+
+    # Feed 300 frames (> max_frames=120) simulating a 12.5s single uncut scene
+    for idx in range(0, 300, 30):
+        chunk = np.stack([sharp if (idx + j) % 3 == 0 else blank for j in range(30)], axis=0)
+        ring.append_chunk(idx, chunk)
+
+    assert len(ring._frames) <= 120
+    sampled = ring.sample_scene(0, 299, 0, 12500, resolve_pooling_config("balanced"))
+    assert sampled is not None
+    ts_list, fr_list, q_list, b_list = sampled
+    assert len(fr_list) == 4  # balanced <14s -> 4 slots
+    assert not any(b_list)
+
+
+def test_fused_detect_and_sample_e2e_writes_cache_and_indexes(tmp_path, monkeypatch):
+    import sqlite3
+    import av
+    from amverge.core.scenescout import db as scoutdb
+    from amverge.core.scenescout import indexing
+    from amverge.core.scenescout import search as scoutsearch
+    from amverge.core.scenescout.types import SearchOptions
+
+    video_path = tmp_path / "fused_test.mp4"
+    fps = 24
+    width, height = 320, 180
+    rng = np.random.default_rng(99)
+    tex = rng.integers(0, 60, (height, width, 3), dtype=np.uint8)
+
+    with av.open(str(video_path), "w") as container:
+        stream = container.add_stream("libx264", rate=fps)
+        stream.width, stream.height, stream.pix_fmt = width, height, "yuv420p"
+        stream.options = {"crf": "12", "x264-params": "keyint=24:min-keyint=24:scenecut=0"}
+        # 96 frames = 4s: 0..47 red, 48..95 blue (plus a single ultra-short cut test via probs)
+        for idx in range(96):
+            frame = tex.copy()
+            if idx < 48:
+                frame[:, :, 0] += 180
+            else:
+                frame[:, :, 2] += 180
+            for pkt in stream.encode(av.VideoFrame.from_ndarray(frame, format="rgb24")):
+                container.mux(pkt)
+        for pkt in stream.encode():
+            container.mux(pkt)
+
+    # Dummy TransNetV2 model that fires a cut probability > 0.5 at frame 48 based on blue dominance
+    class _ColorCutTransNet:
+        def __call__(self, tensor):
+            import torch
+            # tensor: [B, 100, 27, 48, 3] uint8
+            blue_dom = (tensor[..., 2].float().mean(dim=(2, 3)) > tensor[..., 0].float().mean(dim=(2, 3)))
+            logits = torch.full(blue_dom.shape, -5.0, dtype=torch.float32, device=tensor.device)
+            # Mark boundary transition frames where blue turns on
+            prev = torch.cat([blue_dom[:, :1], blue_dom[:, :-1]], dim=1)
+            transition = blue_dom & (~prev)
+            logits[transition] = 5.0
+            return logits.unsqueeze(-1), None
+
+    def fake_embed_frames(frames, **_kw):
+        out = []
+        for f in frames:
+            dom = int(np.argmax(f.mean(axis=(0, 1))))
+            v = np.zeros(8, dtype=np.float32)
+            v[dom] = 1.0
+            out.append(v)
+        return np.vstack(out)
+
+    monkeypatch.setattr("amverge.core.detection.ai_scene_detection.get_transnet_model", lambda _d: _ColorCutTransNet())
+    monkeypatch.setattr("amverge.core.scenescout.embedding.embed_frames", fake_embed_frames)
+    monkeypatch.setattr("amverge.core.scenescout.embedding.is_model_loaded", lambda: True)
+    monkeypatch.setenv("AMVERGE_SCOUT_HWACCEL", "0")
+    monkeypatch.setenv("AMVERGE_SCOUT_FUSED", "1")
+
+    cache_dir = tmp_path / "cache"
+    db_file = scoutdb.create_database("fused_e2e", root=tmp_path)
+    out_scenes: list[tuple[int, int]] = []
+    written = indexing.index_video(
+        db_file,
+        video_path,
+        method=indexing.DETECTOR_AI,
+        indexing_quality="balanced",
+        batch_size=4,
+        merge_short=True,
+        scene_cache_dir=cache_dir,
+        out_scenes=out_scenes,
+        generate_thumbnails=True,
+    )
+    assert written == 2
+    assert len(out_scenes) == 2
+    assert len(list(cache_dir.glob("*_transnet_secs.npy"))) == 1
+    assert len(list(cache_dir.glob("*_transnet_frames.npy"))) == 1
+
+    with sqlite3.connect(str(db_file)) as conn:
+        det = conn.execute("SELECT detector FROM preprocessing_configs LIMIT 1").fetchone()[0]
+        assert det == "transnetv2"
+
+    q_blue = np.zeros(8, dtype=np.float32)
+    q_blue[2] = 1.0
+    hits = scoutsearch.search(q_blue, SearchOptions(databases=[str(db_file)], include_thumbnails=True))
+    assert hits[0].scene_index == 1
+    assert hits[0].score > 0.99
