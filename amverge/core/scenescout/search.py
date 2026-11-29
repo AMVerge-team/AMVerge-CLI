@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Optional
 
@@ -17,6 +18,7 @@ import numpy as np
 from . import db as scoutdb
 from . import motion as scoutmotion
 from .cache import CachedVideoEmbeddings, EMBEDDING_CACHE
+from .pooling import reduce_maxsim, select_opening_indices
 from .types import SceneHit, SearchOptions
 
 
@@ -58,7 +60,9 @@ def _load_db_videos(db_path: Path) -> list[CachedVideoEmbeddings]:
         conn.execute(f"PRAGMA mmap_size={scoutdb.MMAP_SIZE}")
         rows = conn.execute(
             """
-            SELECT v.id, v.filepath, v.duration_ms, ve.scene_count, ve.dim, ve.dtype, ve.embeddings
+            SELECT v.id, v.filepath, v.duration_ms, ve.scene_count,
+                   COALESCE(ve.vector_count, ve.scene_count),
+                   ve.dim, ve.dtype, ve.embeddings, ve.scene_map
             FROM video_embeddings ve
             JOIN processed_videos v ON v.id = ve.video_id
             WHERE v.status = 'completed'
@@ -67,11 +71,14 @@ def _load_db_videos(db_path: Path) -> list[CachedVideoEmbeddings]:
         ).fetchall()
     finally:
         conn.close()
-    for vid, filepath, duration_ms, scene_count, dim, dtype, blob in rows:
-        if not blob or scene_count <= 0 or dim <= 0:
+    for vid, filepath, duration_ms, scene_count, vector_count, dim, dtype, blob, scene_map in rows:
+        if not blob or scene_count <= 0 or vector_count <= 0 or dim <= 0:
             continue
         itemsize = 2 if dtype == "float16" else 4
-        if len(blob) != int(scene_count) * int(dim) * itemsize:
+        if len(blob) != int(vector_count) * int(dim) * itemsize:
+            continue
+        smap_bytes = bytes(scene_map) if scene_map is not None else None
+        if smap_bytes is not None and len(smap_bytes) != int(vector_count) * 4:
             continue
         out.append(
             CachedVideoEmbeddings(
@@ -80,9 +87,11 @@ def _load_db_videos(db_path: Path) -> list[CachedVideoEmbeddings]:
                 norm_filepath=_norm_raw(filepath),
                 duration_ms=int(duration_ms) if duration_ms is not None else None,
                 scene_count=int(scene_count),
+                vector_count=int(vector_count),
                 dim=int(dim),
                 dtype=str(dtype),
                 blob=bytes(blob),
+                scene_map=smap_bytes,
             )
         )
     return out
@@ -180,8 +189,21 @@ def _search_one_v4(
                     continue
 
             np_dtype = np.float16 if ep.dtype == "float16" else np.float32
-            mat = np.frombuffer(ep.blob, dtype=np_dtype).reshape(ep.scene_count, ep.dim)
-            scores = (mat if mat.dtype == np.float32 else mat.astype(np.float32)) @ query
+            mat = np.frombuffer(ep.blob, dtype=np_dtype).reshape(ep.vector_count, ep.dim)
+            if options.match_opening_only and ep.scene_map is not None:
+                sel = select_opening_indices(ep.scene_count, ep.scene_map)
+                if sel is None:
+                    raw_scores = (mat if mat.dtype == np.float32 else mat.astype(np.float32)) @ query
+                    scores = reduce_maxsim(raw_scores, ep.scene_count, ep.scene_map)
+                else:
+                    scene_ids, first_rows = sel
+                    open_mat = mat[first_rows]
+                    open_scores = (open_mat if open_mat.dtype == np.float32 else open_mat.astype(np.float32)) @ query
+                    scores = np.full(ep.scene_count, -np.inf, dtype=np.float32)
+                    scores[scene_ids] = open_scores
+            else:
+                raw_scores = (mat if mat.dtype == np.float32 else mat.astype(np.float32)) @ query
+                scores = reduce_maxsim(raw_scores, ep.scene_count, ep.scene_map)
 
             if keep_mask is not None:
                 scores = scores.copy()
@@ -324,10 +346,12 @@ def search_flow(
 
     if text:
         query = embed_text(text, device=options.device, max_patches=options.max_patches)
+        eff_options = replace(options, match_opening_only=False)
     elif measured["lastFrame"] is not None:
         query = embed_frames(
             [measured["lastFrame"]], device=options.device, max_patches=options.max_patches, batch_size=1
         )[0]
+        eff_options = replace(options, match_opening_only=True)
     else:
         raise ValueError("Could not read a frame from the clip to search with")
-    return search(query, options), clip_tags
+    return search(query, eff_options), clip_tags

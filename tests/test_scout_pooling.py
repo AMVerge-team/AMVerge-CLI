@@ -189,3 +189,72 @@ def test_quantize_fp16_and_maxsim_opening_helpers():
     scene_ids, first_rows = pooling.select_opening_indices(3, smap)
     assert scene_ids.tolist() == [0, 1, 2]
     assert first_rows.tolist() == [0, 2, 3]
+
+
+def test_multivec_maxsim_search_and_flow_opening_beat(tmp_path, monkeypatch):
+    from amverge.core.scenescout import db as scoutdb
+    from amverge.core.scenescout import search as scoutsearch
+    from amverge.core.scenescout.types import SearchOptions
+
+    db_file = scoutdb.create_database("multivec_flow", root=tmp_path)
+    dim = 16
+    v_open = np.zeros(dim, dtype=np.float32)
+    v_open[0] = 1.0
+    v_late = np.zeros(dim, dtype=np.float32)
+    v_late[1] = 1.0
+    v_other = np.zeros(dim, dtype=np.float32)
+    v_other[2] = 1.0
+
+    # Scene 0: opens on v_other, transitions to v_late (chronological: [v_other, v_late])
+    # Scene 1: opens on v_late, transitions to v_other (chronological: [v_late, v_other])
+    vid = scoutdb.upsert_video(db_file, "D:/Anime/ep1.mkv", 1.0, status="completed")
+    vectors = np.vstack([v_other, v_late, v_late, v_other])
+    scoutdb.insert_video_scenes(
+        db_file,
+        vid,
+        [(0, 3000), (3000, 6000)],
+        vectors,
+        scene_map=[0, 0, 1, 1],
+    )
+    scoutdb.mark_video_complete(db_file, vid)
+
+    # Normal MaxSim search for v_late scores 1.0 on BOTH scenes
+    hits_maxsim = scoutsearch.search(v_late, SearchOptions(databases=[str(db_file)], include_thumbnails=False))
+    assert len(hits_maxsim) == 2
+    assert hits_maxsim[0].score == pytest.approx(1.0, abs=1e-3)
+    assert hits_maxsim[1].score == pytest.approx(1.0, abs=1e-3)
+
+    # Visual-only search_flow scores ONLY opening beat (cluster 0): Scene 1 wins (1.0 vs 0.0)
+    monkeypatch.setattr(
+        scoutsearch.scoutmotion,
+        "measure_clip",
+        lambda *_a, **_kw: {"start": {}, "end": {}, "lastFrame": np.zeros((16, 16, 3), dtype=np.uint8)},
+    )
+    monkeypatch.setattr(scoutsearch.scoutmotion, "scene_tags", lambda s, e: {"start": {}, "end": {}})
+    monkeypatch.setattr(
+        "amverge.core.scenescout.embedding.embed_frames",
+        lambda *_a, **_kw: v_late.reshape(1, -1),
+    )
+    monkeypatch.setattr(
+        "amverge.core.scenescout.embedding.embed_text",
+        lambda *_a, **_kw: v_late,
+    )
+
+    flow_hits, _ = scoutsearch.search_flow(
+        "clip.mp4",
+        SearchOptions(databases=[str(db_file)], include_thumbnails=False),
+    )
+    assert len(flow_hits) == 2
+    assert flow_hits[0].scene_index == 1
+    assert flow_hits[0].score == pytest.approx(1.0, abs=1e-3)
+    assert flow_hits[1].scene_index == 0
+    assert flow_hits[1].score == pytest.approx(0.0, abs=1e-3)
+
+    # Text-guided search_flow uses full MaxSim across all clusters
+    text_flow_hits, _ = scoutsearch.search_flow(
+        "clip.mp4",
+        SearchOptions(databases=[str(db_file)], include_thumbnails=False),
+        text="find late beat",
+    )
+    assert text_flow_hits[0].score == pytest.approx(1.0, abs=1e-3)
+    assert text_flow_hits[1].score == pytest.approx(1.0, abs=1e-3)
