@@ -37,7 +37,7 @@ DETECTOR_AI = "transnetv2_gpu"
 DETECTOR_KEYFRAME = "keyframe_detection"
 
 
-def __detect_scenes_with_label_with_label(
+def _detect_scenes_with_label(
     video: str | Path,
     *,
     method: str = DETECTOR_KEYFRAME,
@@ -133,18 +133,6 @@ def probe_video_metadata(video: str | Path) -> tuple[Optional[int], Optional[flo
             return duration_ms, round(fps, 4) if fps else None, width, height
     except Exception:
         return None, None, None, None
-    return [(int(s * 1000), int(e * 1000)) for s, e in keyframe_scenes], "keyframe"
-
-
-def detect_scenes(
-    video: str | Path,
-    *,
-    method: str = DETECTOR_KEYFRAME,
-    accurate: bool = False,
-) -> list[tuple[int, int]]:
-    """Scene boundaries as ``(start_ms, end_ms)`` pairs."""
-    scenes, _ = _detect_scenes_with_label(video, method=method, accurate=accurate)
-    return scenes
 
 
 def _sample_size(width: int, height: int, max_patches: int) -> tuple[int, int]:
@@ -534,7 +522,7 @@ def index_video(
     else:
         report("detecting", 0, 1)
         log(f"[diag] scene scout {video_path.name} | detecting scenes using {method}...")
-        scenes, effective_detector, effective_detector = __detect_scenes_with_label_with_label(
+        scenes, effective_detector = _detect_scenes_with_label(
             video_path,
             method=method,
             accurate=accurate,
@@ -548,6 +536,9 @@ def index_video(
 
     if out_scenes is not None:
         out_scenes.extend(scenes)
+
+    file_size, content_fp = compute_content_fingerprint(video_path)
+    duration_ms, fps, width, height = probe_video_metadata(video_path)
 
     keyframes, times, rate = _packet_times(video_path)
     # embeds batches as they are sampled, so the gpu works while the decode runs
