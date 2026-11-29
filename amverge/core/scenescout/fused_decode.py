@@ -216,28 +216,25 @@ class _SceneRingBuffer:
         return timestamps, frames, qualities, is_blanks
 
 
-def _downsample_chunk_for_transnet(frames_u8: np.ndarray, device: str) -> np.ndarray:
-    """Downsample ``(K, H, W, 3)`` uint8 chunk cleanly to ``(K, 27, 48, 3)`` uint8."""
-    import torch
-    import torch.nn.functional as F
-
+def _downsample_chunk_for_transnet(frames_u8: np.ndarray, device: str = "cpu") -> np.ndarray:
+    """Downsample ``(K, H, W, 3)`` uint8 chunk cleanly to ``(K, 27, 48, 3)`` uint8 on CPU."""
     if frames_u8.ndim != 4 or len(frames_u8) == 0:
         return np.empty((0, 27, 48, 3), dtype=np.uint8)
-    if frames_u8.shape[1] == 27 and frames_u8.shape[2] == 48:
+    h, w = int(frames_u8.shape[1]), int(frames_u8.shape[2])
+    if h == 27 and w == 48:
         return np.ascontiguousarray(frames_u8)
-
-    t = torch.from_numpy(frames_u8)
-    dev_str = str(device)
-    if dev_str.startswith("cuda"):
-        t = t.pin_memory().to(device, non_blocking=True)
-    elif dev_str in ("mps", "xpu"):
-        t = t.to(device)
-
-    with torch.inference_mode():
-        x = t.permute(0, 3, 1, 2).float()
-        y = F.interpolate(x, size=(27, 48), mode="bilinear", align_corners=False)
-        out = y.round().clamp_(0, 255).to(torch.uint8).permute(0, 2, 3, 1)
-        return out.cpu().numpy()
+    y0 = np.clip(((np.arange(27) + 0.25) * h / 27.0).astype(np.intp), 0, h - 1)
+    y1 = np.clip(((np.arange(27) + 0.75) * h / 27.0).astype(np.intp), 0, h - 1)
+    x0 = np.clip(((np.arange(48) + 0.25) * w / 48.0).astype(np.intp), 0, w - 1)
+    x1 = np.clip(((np.arange(48) + 0.75) * w / 48.0).astype(np.intp), 0, w - 1)
+    acc = (
+        frames_u8[:, y0[:, None], x0[None, :]].astype(np.uint16)
+        + frames_u8[:, y0[:, None], x1[None, :]]
+        + frames_u8[:, y1[:, None], x0[None, :]]
+        + frames_u8[:, y1[:, None], x1[None, :]]
+        + 2
+    ) >> 2
+    return np.ascontiguousarray(acc.astype(np.uint8))
 
 
 def _scaled_ffmpeg_candidates(
@@ -287,8 +284,6 @@ def _scaled_ffmpeg_candidates(
                 ffmpeg,
                 "-nostdin",
                 "-y",
-                "-hwaccel",
-                "cuda",
                 "-c:v",
                 f"{codec}_cuvid",
                 "-resize",
@@ -502,6 +497,15 @@ def stream_detect_and_sample(
     chunk_queue: queue.Queue = queue.Queue(maxsize=4)
     stop_reader = threading.Event()
 
+    def _put_chunk(val) -> bool:
+        while not stop_reader.is_set():
+            try:
+                chunk_queue.put(val, timeout=0.25)
+                return True
+            except queue.Full:
+                continue
+        return False
+
     def _reader() -> None:
         leftover = b""
         try:
@@ -520,18 +524,23 @@ def stream_detect_and_sample(
                 arr = np.frombuffer(buf[:usable], dtype=np.uint8).reshape(
                     -1, target_h, target_w, 3
                 ).copy()
-                chunk_queue.put(arr)
+                if not _put_chunk(arr):
+                    break
         except BaseException as exc:  # noqa: BLE001
-            chunk_queue.put(exc)
+            _put_chunk(exc)
         finally:
-            chunk_queue.put(None)
+            try:
+                chunk_queue.put(None, timeout=0.5)
+            except queue.Full:
+                pass
 
     reader_thread = threading.Thread(target=_reader, name="scout-fused-reader", daemon=True)
     reader_thread.start()
 
     scorer = _WindowedScorer(model, eff_device)
     tracker = _StreamingSceneTracker(threshold=float(threshold or DEFAULT_THRESHOLD))
-    ring = _SceneRingBuffer(eff_fps)
+    ring_max = max(520, int(scorer._window_batch) * int(scorer._stride) + 160)
+    ring = _SceneRingBuffer(eff_fps, max_frames=ring_max)
 
     raw_scenes_frames_list: list[tuple[int, int]] = []
     emitted_scenes_ms: list[tuple[int, int]] = []
@@ -662,13 +671,30 @@ def stream_detect_and_sample(
                 on_detect_progress(total_decoded, max(total_decoded, est_total_frames))
     finally:
         stop_reader.set()
+        while True:
+            try:
+                chunk_queue.get_nowait()
+            except queue.Empty:
+                break
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
         if proc.stdout:
             try:
                 proc.stdout.close()
             except Exception:
                 pass
-        reader_thread.join(timeout=5.0)
-        proc.wait()
+        reader_thread.join(timeout=3.0)
+        try:
+            proc.wait(timeout=3.0)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+                proc.wait(timeout=3.0)
+            except Exception:
+                pass
 
     if cancelled or total_decoded == 0:
         return None

@@ -119,13 +119,13 @@ def _default_window_batch(device: str) -> int:
 
             if torch.cuda.is_available():
                 props = torch.cuda.get_device_properties(0)
-                if getattr(props, "total_memory", 0) >= 5 * 1024**3:
-                    return 32
+                if getattr(props, "total_memory", 0) >= 12 * 1024**3:
+                    return 16
         except Exception:
             pass
-        return 16
+        return 8
     if device == "mps":
-        return 16
+        return 8
     return 4
 
 
@@ -182,8 +182,8 @@ class _WindowedScorer:
         self._pad = (window_size - stride) // 2
         self._window_batch = window_batch if window_batch is not None else _default_window_batch(device)
         self._amp_dtype = _transnet_amp_dtype(device)
-        self._pin_cuda = self._dev_type == "cuda"
-        if self._pin_cuda:
+        self._pin_cuda = False
+        if self._dev_type == "cuda":
             try:
                 import torch
 
@@ -254,17 +254,20 @@ class _WindowedScorer:
     def _score_windows(self, windows_arr: np.ndarray) -> None:
         import torch
 
+        from ..infra.cuda_lock import cuda_forward_guard
+
         t = torch.from_numpy(windows_arr)
-        tensor = t.pin_memory().to(self._device, non_blocking=True) if self._pin_cuda else t.to(self._device)
-        with torch.inference_mode():
-            if self._amp_dtype is not None:
-                with torch.amp.autocast(self._dev_type, dtype=self._amp_dtype):
+        with cuda_forward_guard(self._device):
+            tensor = t.to(self._device)
+            with torch.inference_mode():
+                if self._amp_dtype is not None:
+                    with torch.amp.autocast(self._dev_type, dtype=self._amp_dtype):
+                        logits, _ = self._model(tensor)
+                        preds = torch.sigmoid(logits)
+                else:
                     logits, _ = self._model(tensor)
                     preds = torch.sigmoid(logits)
-            else:
-                logits, _ = self._model(tensor)
-                preds = torch.sigmoid(logits)
-        preds_np = preds.float().detach().cpu().numpy()
+            preds_np = preds.float().detach().cpu().numpy()
         if preds_np.ndim == 3 and preds_np.shape[-1] == 1:
             preds_np = preds_np[..., 0]
         elif preds_np.ndim == 1:
@@ -327,7 +330,7 @@ def _transnet_ffmpeg_candidates(input_video: str | Path, codec: str | None, devi
             f"cuvid:{codec}",
             [
                 ffmpeg, "-nostdin", "-y",
-                "-hwaccel", "cuda", "-c:v", f"{codec}_cuvid", "-resize", "96x54",
+                "-c:v", f"{codec}_cuvid", "-resize", "96x54",
                 "-i", src, "-an", "-sn", "-dn",
                 "-vf", f"scale={FRAME_WIDTH}:{FRAME_HEIGHT}:flags=fast_bilinear",
                 *out_tail,

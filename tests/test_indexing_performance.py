@@ -310,3 +310,126 @@ def test_resized_cuvid_decoder_and_cpu_fallback(tmp_path, monkeypatch):
     assert len(bundles) == 2
     assert bundles[0][3][0].shape[:2] == (192, 336)
     assert bundles[1][3][0].shape[:2] == (192, 336)
+
+
+def test_default_window_batch_vram_budget(monkeypatch):
+    import types
+    import torch
+    from amverge.core.detection.ai_scene_detection import _default_window_batch
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _idx=0: types.SimpleNamespace(total_memory=8 * 1024**3),
+    )
+    assert _default_window_batch("cuda") == 8
+
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _idx=0: types.SimpleNamespace(total_memory=16 * 1024**3),
+    )
+    assert _default_window_batch("cuda") == 16
+    assert _default_window_batch("mps") == 8
+    assert _default_window_batch("cpu") == 4
+
+
+def test_downsample_chunk_for_transnet_cpu_accuracy_and_shapes():
+    from amverge.core.scenescout.fused_decode import _downsample_chunk_for_transnet
+
+    empty = _downsample_chunk_for_transnet(np.empty((0, 192, 336, 3), dtype=np.uint8), "cuda")
+    assert empty.shape == (0, 27, 48, 3)
+    assert empty.dtype == np.uint8
+
+    exact = np.full((3, 27, 48, 3), 77, dtype=np.uint8)
+    assert np.array_equal(_downsample_chunk_for_transnet(exact, "cpu"), exact)
+
+    const = np.full((4, 192, 336, 3), 123, dtype=np.uint8)
+    const_out = _downsample_chunk_for_transnet(const, "cuda")
+    assert const_out.shape == (4, 27, 48, 3)
+    assert const_out.dtype == np.uint8
+    assert np.all(const_out == 123)
+
+    small = np.full((2, 16, 20, 3), 45, dtype=np.uint8)
+    small_out = _downsample_chunk_for_transnet(small, "cpu")
+    assert small_out.shape == (2, 27, 48, 3)
+    assert np.all(small_out == 45)
+
+    grad = np.broadcast_to(np.linspace(0, 255, 336, dtype=np.uint8)[None, None, :, None], (2, 192, 336, 3)).copy()
+    grad_out = _downsample_chunk_for_transnet(grad, "cpu")
+    assert grad_out.shape == (2, 27, 48, 3)
+    assert np.all(np.diff(grad_out[0, 10, :, 0].astype(np.int16)) >= 0)
+
+
+def test_adaptive_embedder_add_scene_propagates_error_without_deadlock(monkeypatch):
+    import pytest
+    from amverge.core.scenescout.indexing import _AdaptiveBackgroundEmbedder
+    from amverge.core.scenescout.pooling import resolve_pooling_config
+
+    def _boom(*_a, **_kw):
+        raise RuntimeError("boom-embed")
+
+    monkeypatch.setattr("amverge.core.scenescout.embedding.embed_frames", _boom)
+    embedder = _AdaptiveBackgroundEmbedder(
+        device="cpu",
+        max_patches=256,
+        batch_size=1,
+        pooling_config=resolve_pooling_config("fast"),
+        generate_thumbnails=False,
+    )
+    frame = np.zeros((32, 32, 3), dtype=np.uint8)
+    with pytest.raises(RuntimeError, match="boom-embed"):
+        for idx in range(100):
+            embedder.add_scene(idx, 500, [250], [frame], [10.0], [False])
+        embedder.finish(100, lambda _d, _t: None)
+    embedder.abandon()
+
+
+def test_stream_detect_and_sample_clean_shutdown_on_callback_error(tmp_path, monkeypatch):
+    import av
+    import pytest
+    from amverge.core.scenescout import fused_decode
+    from amverge.core.scenescout.pooling import resolve_pooling_config
+
+    video_path = tmp_path / "abort_test.mp4"
+    rng = np.random.default_rng(17)
+    frame_base = rng.integers(0, 80, (180, 320, 3), dtype=np.uint8)
+    with av.open(str(video_path), "w") as c:
+        st = c.add_stream("libx264", rate=24)
+        st.width, st.height, st.pix_fmt = 320, 180, "yuv420p"
+        st.options = {"crf": "18"}
+        for idx in range(72):
+            f = frame_base.copy()
+            if idx >= 36:
+                f[:, :, 2] += 150
+            else:
+                f[:, :, 0] += 150
+            for p in st.encode(av.VideoFrame.from_ndarray(f, format="rgb24")):
+                c.mux(p)
+        for p in st.encode():
+            c.mux(p)
+
+    class _ColorCutTransNet:
+        def __call__(self, tensor):
+            import torch
+
+            blue_dom = tensor[..., 2].float().mean(dim=(2, 3)) > tensor[..., 0].float().mean(dim=(2, 3))
+            logits = torch.full(blue_dom.shape, -5.0, dtype=torch.float32, device=tensor.device)
+            prev = torch.cat([blue_dom[:, :1], blue_dom[:, :-1]], dim=1)
+            logits[blue_dom & (~prev)] = 5.0
+            return logits.unsqueeze(-1), None
+
+    def _abort_callback(*_args):
+        raise RuntimeError("abort-callback")
+
+    monkeypatch.setenv("AMVERGE_SCOUT_HWACCEL", "0")
+    with pytest.raises(RuntimeError, match="abort-callback"):
+        fused_decode.stream_detect_and_sample(
+            video_path,
+            pooling_config=resolve_pooling_config("fast"),
+            transnet_model=_ColorCutTransNet(),
+            device="cpu",
+            chunk_frames=16,
+            on_scene_ready=_abort_callback,
+        )

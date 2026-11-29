@@ -409,6 +409,42 @@ def index_video(
 _END = object()
 
 
+def _put_worker_item(
+    q: queue.Queue,
+    item,
+    *,
+    get_error: Callable[[], Optional[BaseException]],
+    is_abandoned: Callable[[], bool],
+    thread: Optional[threading.Thread] = None,
+) -> bool:
+    """Enqueue an item with bounded waits, aborting immediately if the worker errored or died."""
+    while True:
+        err = get_error()
+        if err is not None:
+            raise err
+        if is_abandoned():
+            return False
+        if thread is not None and not thread.is_alive():
+            return False
+        try:
+            q.put(item, timeout=0.5)
+            return True
+        except queue.Full:
+            continue
+
+
+def _drain_and_end_worker(q: queue.Queue) -> None:
+    while not q.empty():
+        try:
+            q.get_nowait()
+        except queue.Empty:
+            break
+    try:
+        q.put_nowait(_END)
+    except queue.Full:
+        pass
+
+
 class _BackgroundEmbedder:
     """embed sampled frames in batches on a worker thread while decode runs."""
 
@@ -423,7 +459,13 @@ class _BackgroundEmbedder:
         self._thread.start()
 
     def add(self, index: int, frame) -> None:
-        self._queue.put((index, frame))
+        _put_worker_item(
+            self._queue,
+            (index, frame),
+            get_error=lambda: self._error,
+            is_abandoned=lambda: self._abandoned,
+            thread=self._thread,
+        )
 
     def _run(self, device: Optional[str], max_patches: int, batch_size: int) -> None:
         from .embedding import embed_frames
@@ -450,7 +492,13 @@ class _BackgroundEmbedder:
         """wait for remaining batches and return ordered (n, d) vectors."""
         import numpy as np
 
-        self._queue.put(_END)
+        _put_worker_item(
+            self._queue,
+            _END,
+            get_error=lambda: self._error,
+            is_abandoned=lambda: self._abandoned,
+            thread=self._thread,
+        )
         reported = 0
         while self._thread.is_alive():
             self._thread.join(timeout=0.2)
@@ -468,7 +516,7 @@ class _BackgroundEmbedder:
     def abandon(self) -> None:
         """stop worker after a failed decode without embedding remaining frames."""
         self._abandoned = True
-        self._queue.put(_END)
+        _drain_and_end_worker(self._queue)
 
 
 class _AdaptiveBackgroundEmbedder:
@@ -507,7 +555,13 @@ class _AdaptiveBackgroundEmbedder:
         qualities: list[float],
         is_blanks: list[bool],
     ) -> None:
-        self._queue.put((scene_idx, duration_ms, timestamps, frames, qualities, is_blanks))
+        _put_worker_item(
+            self._queue,
+            (scene_idx, duration_ms, timestamps, frames, qualities, is_blanks),
+            get_error=lambda: self._error,
+            is_abandoned=lambda: self._abandoned,
+            thread=self._thread,
+        )
 
     def _run(self, device: Optional[str], max_patches: int, batch_size: int) -> None:
         import numpy as np
@@ -583,9 +637,15 @@ class _AdaptiveBackgroundEmbedder:
     def finish(self, total_scenes: int, on_progress: Callable[[int, int], None]):
         import numpy as np
 
-        self._queue.put(_END)
-        reported = 0
         try:
+            _put_worker_item(
+                self._queue,
+                _END,
+                get_error=lambda: self._error,
+                is_abandoned=lambda: self._abandoned,
+                thread=self._thread,
+            )
+            reported = 0
             while self._thread.is_alive():
                 self._thread.join(timeout=0.2)
                 if self._done != reported:
@@ -618,15 +678,7 @@ class _AdaptiveBackgroundEmbedder:
 
     def abandon(self) -> None:
         self._abandoned = True
-        while not self._queue.empty():
-            try:
-                self._queue.get_nowait()
-            except queue.Empty:
-                break
-        try:
-            self._queue.put_nowait(_END)
-        except queue.Full:
-            pass
+        _drain_and_end_worker(self._queue)
         if self._thumb_pool is not None:
             self._thumb_pool.shutdown(wait=False, cancel_futures=True)
 

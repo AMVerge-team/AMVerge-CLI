@@ -470,11 +470,7 @@ def _batch_preprocess_fast(
     from .pooling import compute_naflex_target_size
 
     arr = np.stack(frames, axis=0)
-    t = torch.from_numpy(arr)
-    if str(device).startswith("cuda"):
-        t = t.pin_memory().to(device, non_blocking=True)
-    else:
-        t = t.to(device)
+    t = torch.from_numpy(arr).to(device)
 
     # (B, H, W, 3) uint8 -> (B, 3, H, W) float32
     x = t.permute(0, 3, 1, 2).contiguous().to(torch.float32)
@@ -551,25 +547,28 @@ def embed_text(query: str, *, device: str | None = None, max_patches: int = 256)
     """
     import torch
 
+    from ..infra.cuda_lock import cuda_forward_guard
+
     model, processor, device_str = _load(device)
 
-    inputs = processor(
-        text=[query.lower()],
-        return_tensors="pt",
-        padding="max_length",
-        max_length=64,
-    ).to(device_str)
+    with cuda_forward_guard(device_str):
+        inputs = processor(
+            text=[query.lower()],
+            return_tensors="pt",
+            padding="max_length",
+            max_length=64,
+        ).to(device_str)
 
-    with torch.inference_mode():
-        features = _extract_features(model.get_text_features(**inputs))
+        with torch.inference_mode():
+            features = _extract_features(model.get_text_features(**inputs))
 
-    return (
-        _normalize(features)
-        .float()
-        .cpu()
-        .numpy()
-        .astype(np.float32)[0]
-    )
+        return (
+            _normalize(features)
+            .float()
+            .cpu()
+            .numpy()
+            .astype(np.float32)[0]
+        )
 
 
 def embed_image(image_path: str, *, device: str | None = None, max_patches: int = 256) -> np.ndarray:
@@ -581,39 +580,46 @@ def embed_image(image_path: str, *, device: str | None = None, max_patches: int 
     """
     from PIL import Image
 
+    from ..infra.cuda_lock import cuda_forward_guard
+
     model, processor, device_str = _load(device)
 
     with Image.open(image_path) as image:
         pil_image = image.convert("RGB")
 
-    features = _encode_images(
-        [pil_image], model, processor, device_str, max_num_patches=max_patches
-    )
+    with cuda_forward_guard(device_str):
+        features = _encode_images(
+            [pil_image], model, processor, device_str, max_num_patches=max_patches
+        )
 
-    return (
-        _normalize(features)
-        .float()
-        .cpu()
-        .numpy()
-        .astype(np.float32)[0]
-    )
+        return (
+            _normalize(features)
+            .float()
+            .cpu()
+            .numpy()
+            .astype(np.float32)[0]
+        )
 
 
 def _encode_frame_chunk(batch: list[np.ndarray], model, processor, device_str: str, max_patches: int) -> np.ndarray:
     """Encode one chunk of RGB ndarrays using GPU preprocessing when uniform, else PIL fallback."""
     import torch
 
-    fast_inputs = _batch_preprocess_fast(batch, processor, max_patches, device_str, model.dtype)
-    if fast_inputs is not None:
-        with torch.inference_mode():
-            features = _extract_features(model.get_image_features(**fast_inputs))
-        return _normalize(features).float().cpu().numpy().astype(np.float32)
+    from ..infra.cuda_lock import cuda_forward_guard
+
+    with cuda_forward_guard(device_str):
+        fast_inputs = _batch_preprocess_fast(batch, processor, max_patches, device_str, model.dtype)
+        if fast_inputs is not None:
+            with torch.inference_mode():
+                features = _extract_features(model.get_image_features(**fast_inputs))
+            return _normalize(features).float().cpu().numpy().astype(np.float32)
 
     from PIL import Image
 
     images = [Image.fromarray(f) for f in batch]
-    features = _encode_images(images, model, processor, device_str, max_num_patches=max_patches)
-    return _normalize(features).float().cpu().numpy().astype(np.float32)
+    with cuda_forward_guard(device_str):
+        features = _encode_images(images, model, processor, device_str, max_num_patches=max_patches)
+        return _normalize(features).float().cpu().numpy().astype(np.float32)
 
 
 def _encode_with_oom_retry(batch: list[np.ndarray], model, processor, device_str: str, max_patches: int) -> np.ndarray:
