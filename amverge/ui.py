@@ -1,4 +1,4 @@
-﻿"""Shared Rich UI components styled to match the AMVerge app.
+"""Shared Rich UI components styled to match the AMVerge app.
 
 Color palette (from frontend/src/styles/variables.css):
   accent       #22c55e  - main green
@@ -26,9 +26,7 @@ from rich import box
 
 from .__version__ import __version__
 
-# ---------------------------------------------------------------------------
-# Theme
-# ---------------------------------------------------------------------------
+# theme
 
 THEME = Theme(
     {
@@ -49,9 +47,7 @@ THEME = Theme(
 console = Console(theme=THEME, highlight=False)
 err     = Console(theme=THEME, stderr=True, highlight=False)
 
-# ---------------------------------------------------------------------------
-# Banner
-# ---------------------------------------------------------------------------
+# banner
 
 def banner(command: str) -> None:
     """Print the AMVerge CLI header panel with the active command name."""
@@ -67,9 +63,7 @@ def banner(command: str) -> None:
     )
     err.print()
 
-# ---------------------------------------------------------------------------
-# Progress factory
-# ---------------------------------------------------------------------------
+# progress factory
 
 def make_progress(
     show_count: bool = False,
@@ -94,9 +88,7 @@ def make_progress(
         transient=transient,
     )
 
-# ---------------------------------------------------------------------------
-# Table factory
-# ---------------------------------------------------------------------------
+# table factory
 
 def make_table(*columns: tuple[str, str | None, dict], title: str | None = None) -> Table:
     """Return an AMVerge-styled Rich Table.
@@ -116,9 +108,7 @@ def make_table(*columns: tuple[str, str | None, dict], title: str | None = None)
         t.add_column(header, style=style or "", **kw)
     return t
 
-# ---------------------------------------------------------------------------
-# Small helpers
-# ---------------------------------------------------------------------------
+# small helpers
 
 def ok(msg: str) -> None:
     """Print a success line to stdout."""

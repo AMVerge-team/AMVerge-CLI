@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
 
-DEFAULT_MAX_CACHE_BYTES = 512 * 1024 * 1024  # 512 MiB ceiling (0 bytes reserved initially)
+DEFAULT_MAX_CACHE_BYTES = 512 * 1024 * 1024  # 512 mib ceiling (0 bytes reserved initially)
 
 
 @dataclass(frozen=True)

@@ -357,7 +357,6 @@ def detect_scenes(
             for s in raw_scenes
         ]
     else:
-        # --- Stage: detect cuts ---
         _progress("detect", 0, f"Starting {method} detection...")
 
         def _kf_cb(pct: int, msg: str) -> None:
@@ -383,7 +382,6 @@ def detect_scenes(
 
         _progress("detect", 100, f"Detection done - {len(cut_points)} cuts")
 
-        # --- Stage: segment ---
         _progress("segment", 0, f"Cutting {len(cut_points)} scenes...")
 
         seg_stem = video_stem.replace("%", "%%")
@@ -411,7 +409,6 @@ def detect_scenes(
 
     similar_pairs: list[tuple[int, int]] = []
 
-    # --- Stage: thumbnails ---
     if thumbnails and scenes:
         _progress("thumbnails", 0, f"Generating {len(scenes)} thumbnails...")
         total = len(scenes)
@@ -459,7 +456,6 @@ def detect_scenes(
 
         _progress("thumbnails", 100, "Thumbnails done")
 
-        # --- Stage: similarity ---
         if similarity:
             _progress("similarity", 0, "Checking adjacent scene similarity...")
             total_pairs = max(len(scenes) - 1, 1)
@@ -475,7 +471,6 @@ def detect_scenes(
 
             _progress("similarity", 100, f"Found {len(similar_pairs)} similar pairs")
 
-    # --- Save JSON ---
     scenes_json_path = os.path.join(output_dir, f"{video_stem}_scenes.json")
     payload = {
         "scenes": [s.to_dict() for s in scenes],

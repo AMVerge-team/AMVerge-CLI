@@ -20,10 +20,10 @@ from pathlib import Path
 
 from ..infra.binaries import get_ffprobe
 
-# Keeps ffprobe from flashing a console window under the windowed app sidecar.
+# keeps ffprobe from flashing a console window under the windowed app sidecar
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 
-# -- Codec profile tables --------------------------------------------------
+# codec profile tables
 
 VALID_CODECS = {
     "copy",

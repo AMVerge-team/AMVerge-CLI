@@ -22,8 +22,8 @@ import av
 
 from ..infra.binaries import get_ffprobe
 
-# Without this every ffprobe call flashes its own console window when the CLI
-# runs inside the windowed (--noconsole) app sidecar.
+# without this every ffprobe call flashes its own console window when the cli
+# runs inside the windowed (--noconsole) app sidecar
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 
 

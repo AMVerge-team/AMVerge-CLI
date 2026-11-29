@@ -443,7 +443,7 @@ def split_exact_copy_scenes(
 
         start_exact = abs(clip_start - start) <= half
         if clip_end is None:
-            # copies through EOF, exact only for a last scene that ends there
+            # copies through eof, exact only for a last scene that ends there
             end_exact = pos == len(scenes) - 1 and duration is not None and abs(duration - end) <= half
         else:
             end_exact = abs(clip_end - end) <= half and not any(abs(clip_end - k) <= half for k in open_gop)

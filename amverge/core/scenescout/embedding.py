@@ -256,7 +256,7 @@ def _model_snapshot(
                     if not total_bytes or total_bytes <= 0:
                         return
                     frac = max(0.0, min(1.0, done_bytes / float(total_bytes)))
-                    # Reserve 2% -> 85% for the network download; remaining 15% is local load.
+                    # reserve 2% -> 85% for the network download; remaining 15% is local load
                     on_download_progress(2 + int(frac * 83))
 
                 online_kwargs["tqdm_class"] = _make_snapshot_tqdm_class(_on_bytes)
@@ -322,7 +322,7 @@ def _load(device: str | None = None):
             _emit_load_progress(2, force=True)
 
             # transformers' lazy __getattr__ is not thread-safe on first import; keep it inside _LOAD_LOCK
-            # so daemon._prewarm and _BackgroundEmbedder cannot race on AutoModel/AutoProcessor.
+            # so daemon._prewarm and _backgroundembedder cannot race on AutoModel/AutoProcessor
             import warnings
             warnings.filterwarnings("ignore")
 

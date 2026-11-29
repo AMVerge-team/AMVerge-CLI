@@ -14,7 +14,7 @@ import struct
 from pathlib import Path
 
 FINGERPRINT_ALGO = "blake2b_sample_v1"
-SAMPLE_CHUNK_BYTES = 1_048_576  # 1 MiB
+SAMPLE_CHUNK_BYTES = 1_048_576  # 1 mib
 
 
 def compute_content_fingerprint(path: str | Path) -> tuple[int, str]:

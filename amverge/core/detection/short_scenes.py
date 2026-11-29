@@ -21,11 +21,11 @@ from ..infra.binaries import get_ffmpeg
 
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 
-# Below this a scene is a handful of frames and not worth its own clip.
+# below this a scene is a handful of frames and not worth its own clip
 MIN_SCENE_SEC = 0.25
 
-# Comparison frames are tiny: this is a "which of these two is closer" test, and
-# a thumbnail-sized grab would cost far more than the answer is worth.
+# comparison frames are tiny: this is a "which of these two is closer" test, and
+# a thumbnail-sized grab would cost far more than the answer is worth
 _SAMPLE_W = 32
 _SAMPLE_H = 18
 _SAMPLE_BYTES = _SAMPLE_W * _SAMPLE_H * 3

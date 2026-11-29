@@ -23,7 +23,7 @@ def _emit(payload: dict) -> None:
 
 
 def preview_proxy(
-    # not `exists=True`: one missing path should not fail a whole batch
+    # not `exists=true`: one missing path should not fail a whole batch
     clips: List[Path] = typer.Argument(..., help="Clips to make playable"),
     height: int = typer.Option(480, "--height", help="Proxy height in pixels"),
     crf: int = typer.Option(30, "--crf", help="Quality, 0-51, lower is better"),

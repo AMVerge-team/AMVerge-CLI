@@ -21,8 +21,8 @@ os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 
 from .__version__ import __version__
 
-# Attribute -> (submodule, name in that submodule). Resolved on first access
-# so that `import amverge` does not pull torch and the ML stack; see __getattr__.
+# attribute -> (submodule, name in that submodule). resolved on first access
+# so that `import amverge` does not pull torch and the ml stack; see __getattr__
 _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     # .__version__
     '__version__': ('.__version__', '__version__'),
@@ -193,8 +193,8 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     'is_model_downloaded': ('.core.depth', 'is_model_downloaded'),
 }
 
-# Names whose import is optional: on ImportError they degrade to these
-# values instead of propagating, matching the old try/except blocks.
+# names whose import is optional: on importerror they degrade to these
+# values instead of propagating, matching the old try/except blocks
 _OPTIONAL_FALLBACKS: dict[str, Any] = {
     'ANIME4K_MODE_PRESETS': {},
     'COLMAPS': {},
@@ -219,9 +219,9 @@ _OPTIONAL_FALLBACKS: dict[str, Any] = {
 }
 
 
-# Subpackages that used to become attributes of `amverge` as a side effect of
+# subpackages that used to become attributes of `amverge` as a side effect of
 # the eager `from .core... import ...` lines. `import amverge; amverge.core...`
-# is a normal way to use the library, so resolve them on demand.
+# is a normal way to use the library, so resolve them on demand
 _LAZY_SUBMODULES: frozenset[str] = frozenset({
     'core',
 })
@@ -254,67 +254,67 @@ def __dir__() -> list[str]:
 
 __all__ = [
     "__version__",
-    # Pipeline
+    # pipeline
     "detect_scenes", "DetectResult", "Scene", "DetectionMethod", "DecodeMethod",
-    # Video object
+    # video object
     "AmvergeVideo",
-    # Scene detector
+    # scene detector
     "SceneDetector",
-    # Scene exporter
+    # scene exporter
     "SceneExporter",
-    # Scene cache
+    # scene cache
     "SceneCache",
-    # Thumbnail generator
+    # thumbnail generator
     "ThumbnailGenerator",
-    # Similarity checker
+    # similarity checker
     "SimilarityChecker",
-    # Image crop
+    # image crop
     "ImageCrop",
-    # TransNetV2 config
+    # transnetv2 config
     "TransNetConfig",
-    # Binaries
+    # binaries
     "get_binary", "get_ffmpeg", "get_ffprobe",
-    # Video
+    # video
     "get_video_duration", "get_video_info", "merge_short_scenes",
     "probe_video_fps", "probe_video_dimensions",
     "probe_video_duration", "probe_video_total_frames",
-    # Keyframes
+    # keyframes
     "generate_keyframes",
     "get_keyframe_timestamps_pyav",
-    # Scene detection V1
+    # scene detection v1
     "detect_cuts_by_keyframe", "detect_cuts_by_edge",
-    # Scene detection V2
+    # scene detection v2
     "TRANSNET_AVAILABLE", "decode_and_detect_scenes",
     "decode_video_frames_nelux", "run_model_one_pass", "nelux_available",
-    # Scene cutting
+    # scene cutting
     "cut_scene", "cut_all_scenes", "snap_range_to_keyframes",
     "run_ffmpeg_segment", "collect_scenes",
-    # Scene utils
+    # scene utils
     "scenes_frames_to_seconds", "convert_scenes_to_timestamps",
     "scenes_to_objects",
-    # Thumbnails
+    # thumbnails
     "make_thumbnail", "generate_thumbnails",
-    # Similarity
+    # similarity
     "check_pair_similar", "find_similar_pairs",
-    # Codec
+    # codec
     "check_if_hevc", "is_hevc",
     "VALID_CODECS", "VALID_AUDIO", "VALID_CONTAINERS", "VALID_HARDWARE",
     "CODEC_ALIASES", "CODEC_PROFILES", "PRORES_CODECS", "AUDIO_FFMPEG",
     "resolve_gpu",
-    # Image
+    # image
     "CropData", "crop_image",
-    # Diagnostics
+    # diagnostics
     "get_gpu_info", "get_versions",
     "check_environment", "EnvironmentCheck", "CheckResult",
-    # IPC
+    # ipc
     "emit_progress", "emit_event", "log",
     "check_if_path_exists", "build_video_cache_prefix",
-    # Discord RPC
+    # discord rpc
     "RPC_AVAILABLE", "DiscordRPC",
-    # TransNetV2 constants
+    # transnetv2 constants
     "FRAME_WIDTH", "FRAME_HEIGHT", "FRAME_CHANNELS",
     "FRAME_BYTES", "WINDOW_SIZE", "STRIDE",
-    # Upscaling
+    # upscaling
     "UPSCALE_AVAILABLE", "QUALITY_PRESETS", "UPSCALE_MODEL_KEYS",
     "MODEL_FILES", "upscale_model",
     "download_weights", "is_weight_downloaded", "get_weight_path",
@@ -326,7 +326,7 @@ __all__ = [
     "get_all_model_keys", "get_model_scales", "get_model_credit",
     "download_anime4k_shaders", "is_anime4k_downloaded", "libplacebo_available",
     "download_artcnn", "is_artcnn_downloaded", "get_artcnn_path",
-    # Interpolation
+    # interpolation
     "flowframes_available", "run_flowframes", "cancel_flowframes",
     "set_flowframes_path", "get_flowframes_path", "FLOWFRAMES_VERSION",
     "INTERPOLATION_REGISTRY", "interpolate_video",
@@ -334,7 +334,7 @@ __all__ = [
     "get_interp_model_credit", "download_interp_weights",
     "is_interp_weight_downloaded", "get_interp_weight_path",
     "verify_interp_weight_hash", "load_interp_weights_if_available",
-    # Depth
+    # depth
     "DEPTH_AVAILABLE", "generate_depth_map",
     "download_model", "is_model_downloaded",
     "MODEL_CONFIGS", "COLMAPS",

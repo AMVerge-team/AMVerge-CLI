@@ -43,7 +43,7 @@ class AmvergeVideo:
         if not self._path.exists():
             raise FileNotFoundError(f"Video not found: {self._path}")
 
-    # -- basic accessors -------------------------------------------------
+    # basic accessors
 
     @property
     def path(self) -> Path:
@@ -60,7 +60,7 @@ class AmvergeVideo:
     def __repr__(self) -> str:
         return f"AmvergeVideo({self.name!r})"
 
-    # -- metadata (PyAV) ------------------------------------------------
+    # metadata (pyav)
 
     @cached_property
     def _metadata(self) -> dict:
@@ -107,21 +107,21 @@ class AmvergeVideo:
     def audio_streams(self) -> list[dict]:
         return [s for s in self._metadata["streams"] if s["type"] == "audio"]
 
-    # -- HEVC detection --------------------------------------------------
+    # hevc detection
 
     @cached_property
     def is_hevc(self) -> bool:
         from ..codec.codec_utils import check_if_hevc
         return check_if_hevc(str(self._path))
 
-    # -- keyframes -------------------------------------------------------
+    # keyframes
 
     @cached_property
     def keyframes(self) -> list[float]:
         from ..keyframes.keyframe_align import get_keyframe_timestamps_pyav
         return get_keyframe_timestamps_pyav(str(self._path))
 
-    # -- ffmpeg helper ----------------------------------------------------
+    # ffmpeg helper
 
     @cached_property
     def _ffmpeg(self) -> str:
@@ -136,7 +136,7 @@ class AmvergeVideo:
             raise RuntimeError(f"ffmpeg failed (exit {p.returncode}): {tail}")
         return p
 
-    # -- cutting ---------------------------------------------------------
+    # cutting
 
     def cut_scene(
         self,
@@ -257,7 +257,7 @@ class AmvergeVideo:
         self._run_ffmpeg(cmd)
         return out
 
-    # -- thumbnails ------------------------------------------------------
+    # thumbnails
 
     def extract_thumbnail(
         self,
@@ -330,7 +330,7 @@ class AmvergeVideo:
                 results.append(future.result())
         return sorted(results)
 
-    # -- frame decoding --------------------------------------------------
+    # frame decoding
 
     def decode_frames(self) -> "np.ndarray":
         """Decode all frames for TransNetV2 processing.
@@ -371,7 +371,7 @@ class AmvergeVideo:
                 )
             return frames
 
-    # -- detection -------------------------------------------------------
+    # detection
 
     def detect_scenes(
         self,

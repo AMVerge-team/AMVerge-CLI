@@ -116,7 +116,7 @@ def _search_one_v4(
     filter_motion = bool(options.start_subjects)
     skip_ms = max(0, int(options.skip_edges_ms))
 
-    # Candidate tuple: (score, video_id, scene_index, filepath, precomputed_motion)
+    # candidate tuple: (score, video_id, scene_index, filepath, precomputed_motion)
     candidates: list[tuple[float, int, int, str, Optional[dict[str, Any]]]] = []
 
     ro_conn = None
@@ -214,7 +214,7 @@ def _search_one_v4(
             ro_conn.execute(f"PRAGMA mmap_size={scoutdb.MMAP_SIZE}")
             has_motion = scoutdb.has_motion_table(ro_conn)
 
-        # Batch fetch metadata/thumbnails/motion per video_id instead of top_k separate queries
+        # batch fetch metadata/thumbnails/motion per video_id instead of top_k separate queries
         by_video: dict[int, list[int]] = {}
         for _score, vid, s_idx, _filepath, _pre_motion in top:
             by_video.setdefault(vid, []).append(s_idx)
