@@ -12,6 +12,14 @@ DEFAULT_PRESET = "balanced"
 BLANK_DETAIL_THRESHOLD = 1.5
 
 INDEXING_PRESETS: dict[str, dict[str, Any]] = {
+    "instant": {
+        "slot_schedule": (),
+        "max_slots": 1,
+        "max_vectors_schedule": (),
+        "max_vectors_long": 1,
+        "similarity_threshold": 0.80,
+        "window_frames": 3,
+    },
     "fast": {
         "slot_schedule": ((2000, 1), (6000, 2)),
         "max_slots": 3,

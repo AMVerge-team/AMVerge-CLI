@@ -339,7 +339,7 @@ def add(
     ),
     merge_short: bool = typer.Option(False, "--merge-short", hidden=True),
     scene_cache_dir: Optional[Path] = typer.Option(None, "--scene-cache-dir", hidden=True),
-    quality: str = typer.Option("balanced", "--quality", help="Indexing quality preset: fast, balanced, or thorough"),
+    quality: str = typer.Option("balanced", "--quality", help="Indexing quality preset: instant, fast, balanced, or thorough"),
     as_json: bool = typer.Option(False, "--json", help="Emit progress and result as JSON lines"),
 ) -> None:
     """Index a video into a database.

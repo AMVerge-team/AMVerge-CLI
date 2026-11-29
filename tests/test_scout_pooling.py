@@ -27,6 +27,13 @@ def test_resolve_pooling_config_presets_and_overrides():
     assert fast_cfg.max_vectors_for(5000) == 2
     assert fast_cfg.max_vectors_for(12000) == 3
 
+    instant_cfg = pooling.resolve_pooling_config("instant")
+    assert instant_cfg.preset == "instant"
+    assert instant_cfg.window_frames == 3
+    for dur in (500, 5000, 20000):
+        assert instant_cfg.slot_count_for(dur) == 1
+        assert instant_cfg.max_vectors_for(dur) == 1
+
     thorough_cfg = pooling.resolve_pooling_config(
         "THOROUGH",
         clustering_threshold=0.999,  # clamped to 0.99
@@ -76,6 +83,15 @@ def test_plan_scene_slots_edge_trimming_and_non_overlapping_windows():
     assert len(fast_slots) == 2
     for ws, c, we in fast_slots:
         assert ws == c == we
+
+    # Instant mode places 1 midpoint slot with a tight <=90ms luma-quality window
+    instant_cfg = pooling.resolve_pooling_config("instant")
+    for dur in (500, 5000, 20000):
+        i_slots = pooling.plan_scene_slots(0, dur, instant_cfg)
+        assert len(i_slots) == 1
+        ws, c, we = i_slots[0]
+        assert c == dur // 2
+        assert (we - ws) <= 90
 
 
 def test_score_frame_quality_ranks_sharp_above_blurred_and_blank():
@@ -401,6 +417,29 @@ def test_adaptive_sampling_and_index_video_multibeat_e2e(tmp_path, monkeypatch):
     )
     assert len(bundles) == 2
     assert len(bundles[0][3]) == 2  # fast: 2 slots for 2000ms scene
+
+    # Verify instant preset indexes 1 midpoint vector per scene with 1:1 scene_map (NULL)
+    instant_db = scoutdb.create_database("e2e_instant", root=tmp_path)
+    written_instant = indexing.index_video(
+        instant_db,
+        video_path,
+        scenes=[(0, 2000), (2000, 4000)],
+        indexing_quality="instant",
+        batch_size=4,
+        generate_thumbnails=False,
+    )
+    assert written_instant == 2
+    with sqlite3.connect(str(instant_db)) as conn:
+        ve_i = conn.execute(
+            "SELECT scene_count, vector_count, scene_map FROM video_embeddings"
+        ).fetchone()
+        assert ve_i[0] == 2
+        assert ve_i[1] == 2
+        assert ve_i[2] is None
+        cfg_i = conn.execute(
+            "SELECT sampling_config FROM preprocessing_configs LIMIT 1"
+        ).fetchone()[0]
+        assert '"preset":"instant"' in cfg_i
 
 
 def test_adaptive_background_embedder_exact_batching_and_async_thumbnails(monkeypatch):
