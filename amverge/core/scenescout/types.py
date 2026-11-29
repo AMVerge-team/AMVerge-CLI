@@ -14,7 +14,7 @@ from typing import Any, Literal, Optional
 # bump when the model or preprocessing changes, so older databases are re-indexed, not compared across spaces
 EMBEDDING_MODEL_VERSION = "google/siglip2-so400m-patch16-naflex"
 
-# shared SQLite PRAGMA user_version across AMVerge-CLI and standalone Scene Scout
+# shared sqlite pragma user_version across amverge-cli and standalone scene scout
 SCHEMA_VERSION = 4
 
 SchemaStatus = Literal["ready", "needs_upgrade", "unsupported_newer"]
@@ -79,7 +79,7 @@ class SceneHit:
     database: str
     # base64 webp/jpeg, only when thumbnails are asked for
     thumbnail_b64: Optional[str] = None
-    # {"start": tags, "end": tags}; None when indexed without motion
+    # {"start": tags, "end": tags}; none when indexed without motion
     motion: Optional[dict[str, Any]] = None
 
     def to_json(self) -> dict[str, Any]:

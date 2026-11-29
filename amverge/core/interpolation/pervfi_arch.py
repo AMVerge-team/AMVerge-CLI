@@ -19,9 +19,7 @@ except ImportError:
     _ACCELERATOR = None
 
 
-# ---------------------------------------------------------------------------
 # thops helpers
-# ---------------------------------------------------------------------------
 
 def thops_sum(tensor, dim=None, keepdim=False):
     if dim is None:
@@ -53,9 +51,7 @@ def thops_pixels(tensor):
     return int(tensor.size(2) * tensor.size(3))
 
 
-# ---------------------------------------------------------------------------
-# Pure-PyTorch softsplat (no cupy / CUDA)
-# ---------------------------------------------------------------------------
+# pure-pytorch softsplat (no cupy / cuda)
 
 def softsplat(tenIn, tenFlow, tenMetric=None, strMode='avg'):
     B, Cin, H, W = tenIn.shape
@@ -99,9 +95,7 @@ def softsplat(tenIn, tenFlow, tenMetric=None, strMode='avg'):
     return warped
 
 
-# ---------------------------------------------------------------------------
 # warp helper (backward warp)
-# ---------------------------------------------------------------------------
 
 _WARP_GRID_CACHE: dict[tuple, torch.Tensor] = {}
 _MAX_WARP_CACHE = 16
@@ -134,9 +128,7 @@ def warp(img: torch.Tensor, flow: torch.Tensor) -> torch.Tensor:
     )
 
 
-# ---------------------------------------------------------------------------
 # resize, binary_hole, warp_pyramid helpers
-# ---------------------------------------------------------------------------
 
 def resize(x, scale_factor):
     return F.interpolate(x, scale_factor=scale_factor, mode='bilinear', align_corners=False)
@@ -151,9 +143,7 @@ def warp_pyramid(img, flow):
     return warped
 
 
-# ---------------------------------------------------------------------------
 # normalizing_flow classes
-# ---------------------------------------------------------------------------
 
 def squeeze2d(input, factor=2):
     assert factor >= 1
@@ -469,9 +459,7 @@ class CondFlowNet(nn.Module):
         return None
 
 
-# ---------------------------------------------------------------------------
 # msfusion classes
-# ---------------------------------------------------------------------------
 
 _HRNET_STAGE2 = {
     'NUM_MODULES': 1,
@@ -829,9 +817,7 @@ class MultiscaleFuse(nn.Module):
         return x
 
 
-# ---------------------------------------------------------------------------
 # softsplatnet helpers (only classes used by generators)
-# ---------------------------------------------------------------------------
 
 class CropParameters:
     def __init__(self, height, width):
@@ -910,9 +896,7 @@ class Basic(nn.Module):
         return tensor_conv5
 
 
-# ---------------------------------------------------------------------------
-# Generator Components
-# ---------------------------------------------------------------------------
+# generator components
 
 class FeaturePyramid(nn.Module):
     def __init__(self, in_channels=3, num_levels=4):
@@ -1005,9 +989,7 @@ class AttentionMerge(nn.Module):
         return fused
 
 
-# ---------------------------------------------------------------------------
-# NetworkV0 -- Generator with CondFlowNet (normalizing flow)
-# ---------------------------------------------------------------------------
+# networkv0 -- generator with condflownet (normalizing flow)
 
 class NetworkV0(nn.Module):
     def __init__(self, dilate_size=9):
@@ -1094,9 +1076,7 @@ class NetworkV0(nn.Module):
         return None, None
 
 
-# ---------------------------------------------------------------------------
-# NetworkVb -- Generator with multi-scale Decoder
-# ---------------------------------------------------------------------------
+# networkvb -- generator with multi-scale decoder
 
 class NetworkVb(nn.Module):
     def __init__(self, dilate_size=9):
@@ -1165,9 +1145,7 @@ class NetworkVb(nn.Module):
         return torch.clamp(pred, 0.0, 1.0), None
 
 
-# ---------------------------------------------------------------------------
-# Pipeline wrapper
-# ---------------------------------------------------------------------------
+# pipeline wrapper
 
 def build_generator_arch(version):
     if version.lower() == "v00":

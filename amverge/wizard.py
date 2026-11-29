@@ -16,9 +16,7 @@ from .ui import console, err, make_progress, make_table, ok, fail, dim
 from .__version__ import __version__
 
 
-# ---------------------------------------------------------------------------
-# Low-level input helpers
-# ---------------------------------------------------------------------------
+# low-level input helpers
 
 def _ask(label: str, default: str = "", password: bool = False) -> str:
     hint = f" [muted]\\[{default}][/]" if default else ""
@@ -87,9 +85,7 @@ def _ask_choice(label: str, choices: list[str], default: str) -> str:
         err.print(f"  [error]  choose: {' / '.join(choices)}[/]")
 
 
-# ---------------------------------------------------------------------------
-# Visual helpers
-# ---------------------------------------------------------------------------
+# visual helpers
 
 def _header() -> None:
     os.system("cls" if os.name == "nt" else "clear")
@@ -121,9 +117,7 @@ def _summary_panel(rows: list[tuple[str, str]]) -> None:
     err.print()
 
 
-# ---------------------------------------------------------------------------
-# Command wizards
-# ---------------------------------------------------------------------------
+# command wizards
 
 def _wizard_detect() -> None:
     from .pipeline import detect_scenes, DetectResult
@@ -471,9 +465,6 @@ def _wizard_info() -> None:
             console.print(t)
 
 
-
-
-
 def _wizard_upscale() -> None:
     os.system("cls" if os.name == "nt" else "clear")
     from .ui import banner, console, err, ok, fail, make_progress
@@ -689,9 +680,7 @@ def _wizard_depth_map() -> None:
             fail(str(e))
 
 
-# ---------------------------------------------------------------------------
-# Info pages
-# ---------------------------------------------------------------------------
+# info pages
 
 def _wizard_help() -> None:
     os.system("cls" if os.name == "nt" else "clear")
@@ -717,9 +706,7 @@ def _wizard_changelog() -> None:
     changelog()
 
 
-# ---------------------------------------------------------------------------
-# Main menu + session loop
-# ---------------------------------------------------------------------------
+# main menu + session loop
 
 _WORKFLOW: list[tuple[str, str, object]] = [
     ("detect",      "split video into scenes at cut boundaries", _wizard_detect),

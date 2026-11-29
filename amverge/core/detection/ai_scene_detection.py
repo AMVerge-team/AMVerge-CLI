@@ -541,7 +541,7 @@ def decode_video_frames_nelux(input_video: str | Path) -> np.ndarray:
         raise RuntimeError(f"NVDEC does not decode {codec or 'this video'} reliably")
 
     VideoReader = _get_nelux_video_reader()
-    # labelled separately because Nelux silently drops to CPU without CUDA
+    # labelled separately because nelux silently drops to cpu without cuda
     decode_accelerator = "nvdec" if torch.cuda.is_available() else "cpu"
     label = "Nelux NVDEC" if decode_accelerator == "nvdec" else "Nelux CPU"
 
@@ -610,7 +610,7 @@ def _nelux_frame_to_array(frame, torch) -> np.ndarray:
 
     # sources deeper than 8-bit come back as full-range uint16 (0-65535). a
     # plain uint8 cast keeps only the low byte, which turned 10-bit decodes
-    # into noise; the high byte is the 8-bit value FFmpeg would give
+    # into noise; the high byte is the 8-bit value ffmpeg would give
     if frame_np.dtype == np.uint16:
         frame_np = frame_np >> 8
     frame_np = frame_np.astype(np.uint8, copy=False)

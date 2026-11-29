@@ -20,12 +20,12 @@ from typing import Callable, Iterable, Iterator, Optional
 
 from ..infra.binaries import get_ffmpeg, get_ffprobe
 
-# What a Chromium-based viewer can decode. HEVC is absent on purpose: the
-# bundled builds carry no licence for it.
+# what a chromium-based viewer can decode. hevc is absent on purpose: the
+# bundled builds carry no licence for it
 PLAYABLE_CODECS = {"h264", "vp8", "vp9", "av1", "theora"}
 
-# 8-bit only. H.264 High 10 reports as `h264` and still will not decode, which
-# makes the codec name alone an unreliable test.
+# 8-bit only. H.264 high 10 reports as `h264` and still will not decode, which
+# makes the codec name alone an unreliable test
 PLAYABLE_PIX_FMTS = {"yuv420p", "yuvj420p", "yuv422p", "yuvj422p", "rgb24", "bgr24"}
 
 DEFAULT_HEIGHT = 480
@@ -70,7 +70,7 @@ def is_browser_playable(path: str | Path) -> bool:
 
     if codec not in PLAYABLE_CODECS:
         return False
-    # catches High 10 and any other >8-bit format under a playable codec name
+    # catches high 10 and any other >8-bit format under a playable codec name
     return pix_fmt in PLAYABLE_PIX_FMTS
 
 

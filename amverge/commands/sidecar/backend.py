@@ -84,7 +84,7 @@ def backend(
         detector_name = "run_model_one_pass"
 
         from ...core.detection.nelux_runtime import nelux_available
-        # nelux exists for NVDEC; without CUDA it is no better than the ffmpeg path
+        # nelux exists for nvdec; without cuda it is no better than the ffmpeg path
         use_nelux = use_cuda and nelux_available()
         if device == "cuda":
             _gpu_name = torch.cuda.get_device_name(0)
@@ -166,7 +166,7 @@ def backend(
                         scenes_secs, scenes_frames = run_model_one_pass(decoded_frames, input_video, device=device)
                         used_nelux = True
                     except Exception as exc:
-                        # per-file, not per-machine: NVDEC cannot do 10-bit H.264 at all
+                        # per-file, not per-machine: nvdec cannot do 10-bit H.264 at all
                         log(f"NVDEC decode unavailable for this file ({exc}), using FFmpeg")
                         emit_progress(20, "Decoding frames for TransNetV2 (FFmpeg)...")
                 if not used_nelux:
@@ -188,7 +188,7 @@ def backend(
             scenes_secs = transnet_scenes_to_seconds(scenes_frames, input_video_fps)
         input_video_width, input_video_height = probe_video_dimensions(input_video)
         scenes = scenes_to_objects(scenes_secs=scenes_secs, scenes_frames=scenes_frames)
-        # a few-frame scene stream-copies to a whole GOP, so it plays far too fast
+        # a few-frame scene stream-copies to a whole gop, so it plays far too fast
         before_merge = len(scenes)
         scenes = merge_short_scenes(
             scenes, str(input_video), decoded_frames=decoded_frames, fps=input_video_fps

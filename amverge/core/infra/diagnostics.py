@@ -14,7 +14,7 @@ import subprocess
 import sys
 import tempfile
 
-# `doctor` runs from the app too, where a console window would flash.
+# `doctor` runs from the app too, where a console window would flash
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 from dataclasses import dataclass, field
 from pathlib import Path

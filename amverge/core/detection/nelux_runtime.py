@@ -39,7 +39,7 @@ def _get_nelux_video_reader():
     except ModuleNotFoundError as exc:
         raise ImportError("Nelux is not installed") from exc
     except ImportError as exc:
-        # nelux's own message names the PyTorch mismatch when there is one
+        # nelux's own message names the pytorch mismatch when there is one
         raise ImportError(f"Nelux could not be loaded: {exc}") from exc
 
     return VideoReader

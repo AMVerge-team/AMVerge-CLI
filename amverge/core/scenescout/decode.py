@@ -16,7 +16,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Optional
 
-# tried in order; the first one this PyAV build offers is used
+# tried in order; the first one this pyav build offers is used
 _PREFERRED = {
     "win32": ("cuda", "d3d11va"),
     "darwin": ("videotoolbox",),
@@ -65,8 +65,8 @@ def open_video(path: str | Path):
 
     options = {"err_detect": "ignore_err"}
     device = _hw_device()
-    # On discrete PCIe GPUs, 10-bit HW decode forces 6.2 MB/frame p010le readback over PCIe,
-    # making sparse CPU decode with thread_type="AUTO" ~1.8x faster and bit-exact.
+    # on discrete pcie gpus, 10-bit hw decode forces 6.2 MB/frame p010le readback over pcie,
+    # making sparse cpu decode with thread_type="auto" ~1.8x faster and bit-exact
     if device is not None and not (device in _DISCRETE_HW_BACKENDS and _is_high_bit_depth(path)):
         try:
             from av.codec.hwaccel import HWAccel

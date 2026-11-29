@@ -10,8 +10,8 @@ from typing import Callable, Optional
 from ..infra.binaries import get_ffmpeg, get_ffprobe
 from ..infra.config import get_amverge_config_dir
 from ..infra.model_store import download_with_resume
-# Re-exported: the registry is kept torch-free so listing models does not pay
-# for importing the ML stack.
+# re-exported: the registry is kept torch-free so listing models does not pay
+# for importing the ml stack
 from .registry import (  # noqa: F401
     MODEL_CONFIGS,
     _get_depth_models_dir,
@@ -23,7 +23,7 @@ CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 
 DEPTH_AVAILABLE = False
 try:
-    # Let unsupported ops silently fall back to CPU instead of crashing.
+    # let unsupported ops silently fall back to cpu instead of crashing
     os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
     import numpy as np
     import torch

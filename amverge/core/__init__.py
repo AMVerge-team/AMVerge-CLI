@@ -10,8 +10,8 @@ from __future__ import annotations
 import importlib
 from typing import Any
 
-# Attribute -> (submodule, name in that submodule). Resolved on first access so
-# that importing any amverge.core.* leaf does not pull torch via this package.
+# attribute -> (submodule, name in that submodule). resolved on first access so
+# that importing any amverge.core.* leaf does not pull torch via this package
 _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     # .wrappers.amverge_video
     'AmvergeVideo': ('.wrappers.amverge_video', 'AmvergeVideo'),
@@ -104,15 +104,15 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     'merge_short_scenes': ('.video', 'merge_short_scenes'),
 }
 
-# Bound as attributes by the eager imports this module used to perform; kept
-# reachable so `amverge.core.video` still works after `import amverge.core`.
+# bound as attributes by the eager imports this module used to perform; kept
+# reachable so `amverge.core.video` still works after `import amverge.core`
 _LAZY_SUBMODULES: frozenset[str] = frozenset({
     'codec',
     'cutting',
-    # depth/interpolation/upscaling pull an ML stack, but they must still be
+    # depth/interpolation/upscaling pull an ml stack, but they must still be
     # reachable as attributes (`amverge.core.upscaling`) the way they were when
-    # this package imported them eagerly. Listing them here keeps that working
-    # while still deferring the import until someone actually asks.
+    # this package imported them eagerly. listing them here keeps that working
+    # while still deferring the import until someone actually asks
     'depth',
     'detection',
     'discord',
@@ -149,8 +149,8 @@ def __dir__() -> list[str]:
     return sorted(__all__)
 
 
-# Mirrors the names the previous eager imports left on this module, so that
-# `from amverge.core import *` still yields exactly the same surface.
+# mirrors the names the previous eager imports left on this module, so that
+# `from amverge.core import *` still yields exactly the same surface
 __all__ = [
     'AmvergeVideo',
     'CheckResult',

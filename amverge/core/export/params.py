@@ -19,9 +19,9 @@ def normalize_codec(codec: str) -> str:
     return _CODEC_ALIASES.get(codec, codec)
 
 
-# Per-codec video encode parameters. ``cpu`` is always present; ``gpu`` is set
-# only where an NVENC path exists (else None → falls back to CPU). Each value is
-# ``(encoder, [extra ffmpeg args])``.
+# per-codec video encode parameters. ``cpu`` is always present; ``gpu`` is set
+# only where an nvenc path exists (else none → falls back to cpu). each value is
+# ``(encoder, [extra ffmpeg args])``
 VIDEO_PARAMS: dict[str, dict[str, tuple[str, list[str]] | None]] = {
     "h264_main": {
         "cpu": ("libx264", ["-profile:v", "main", "-pix_fmt", "yuv420p", "-preset", "medium", "-crf", "18"]),
@@ -96,7 +96,7 @@ def audio_args(mode: str) -> list[str]:
     return list(AUDIO_ARGS.get(mode, AUDIO_ARGS["aac"]))
 
 
-# -- compatibility ---------------------------------------------------------
+# compatibility
 
 def codec_family(codec: str) -> str:
     c = normalize_codec(codec)
@@ -226,7 +226,7 @@ def stream_copy_bsf(source_video_codec: str | None, target_container: str) -> st
     return None
 
 
-# -- mixed-size merges -------------------------------------------------------
+# mixed-size merges
 
 def _round_even(value: Fraction) -> int:
     """Nearest even integer: yuv420 encoders reject odd dimensions."""
@@ -260,7 +260,7 @@ def fit_filter(geometry: tuple[int, int, Fraction], canvas: tuple[int, int]) -> 
     return ",".join(chain)
 
 
-# -- frame-accurate ranges ---------------------------------------------------
+# frame-accurate ranges
 
 GRID_TOLERANCE_SEC = 0.001
 
@@ -338,7 +338,7 @@ def _sec_str(value: Fraction | float) -> str:
     return f"{float(value):.9f}".rstrip("0").rstrip(".") or "0"
 
 
-# -- arg builders ----------------------------------------------------------
+# arg builders
 
 def _time_str(ms: int) -> str:
     value = f"{ms / 1000.0:.6f}"
@@ -401,10 +401,10 @@ def build_copy_args(
     ext = Path(out).suffix.lstrip(".").lower()
     args = ["-y"]
     if seek_ms and seek_ms > 0:
-        # Input-side -ss with -c:v copy snaps to the keyframe <= target.
-        # Include seek_origin (non-zero container start_time) plus a 10ms epsilon
+        # input-side -ss with -c:v copy snaps to the keyframe <= target
+        # include seek_origin (non-zero container start_time) plus a 10ms epsilon
         # (< 1 frame even at 60fps) so millisecond rounding never undershoots the
-        # target keyframe and snaps back to the previous scene.
+        # target keyframe and snaps back to the previous scene
         args += ["-ss", _sec_str(Fraction(seek_ms + 10, 1000) + seek_origin)]
     args += ["-i", inp, "-map", "0:v:0"]
     args += audio_map_args(audio, audio_track, audio_count, audio_single)
@@ -464,8 +464,8 @@ def build_reencode_args(
     args += ["-vf", f"setpts=PTS-STARTPTS,{video_filter}" if video_filter else "setpts=PTS-STARTPTS"]
     if audio not in ("none", "copy"):
         # aresample pins the first sample to 0 and fills or trims to keep audio
-        # against video. Without it a segment whose audio starts a fraction late
-        # keeps that offset, and concatenating segments accumulates the drift.
+        # against video. without it a segment whose audio starts a fraction late
+        # keeps that offset, and concatenating segments accumulates the drift
         chain = "asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0"
         args += ["-af", cut.audio_filters(chain) if cut else chain]
     if frame_rate:

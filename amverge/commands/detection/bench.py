@@ -18,7 +18,7 @@ def bench(
     video = video.resolve()
     results: list[tuple[str, str, str]] = []
 
-    # Keyframe scan
+    # keyframe scan
     with make_progress(transient=True) as progress:
         progress.add_task("Scanning keyframes...", total=None)
         t0 = time.perf_counter()
@@ -40,7 +40,7 @@ def bench(
     total_frames = int(duration * fps)
     results.append(("ffprobe", f"{probe_elapsed:.2f}s", f"{duration:.1f}s video  {fps:.3f} fps  ~{total_frames:,} frames"))
 
-    # TransNetV2
+    # transnetv2
     if not skip_ml:
         try:
             import torch

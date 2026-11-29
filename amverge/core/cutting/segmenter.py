@@ -213,7 +213,7 @@ def _run_chunk_streaming(
     )
 
     # with no cut points there's one plain output file, not a segment-muxer
-    # stream whose "Opening ... for writing" lines name each one as it lands
+    # stream whose "opening ... for writing" lines name each one as it lands
     current: tuple[int, str] | None = (
         None if cut_points else (start_num, output_pattern % start_num)
     )
