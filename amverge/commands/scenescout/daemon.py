@@ -115,6 +115,7 @@ def _add(req: dict, root: Optional[Path], device: Optional[str], on_progress: Ca
         merge_short=bool(req.get("merge_short", False)),
         scene_cache_dir=req.get("scene_cache_dir"),
         out_scenes=detected_ranges,
+        indexing_quality=str(req.get("indexing_quality") or "balanced"),
     )
     return {
         "status": "ok",

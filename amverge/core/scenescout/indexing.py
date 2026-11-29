@@ -9,6 +9,13 @@ from typing import Callable, Optional
 
 from . import db as scoutdb
 from .fingerprint import compute_content_fingerprint
+from .pooling import (
+    DEFAULT_PRESET,
+    PoolingConfig,
+    SAMPLING_STRATEGY_ADAPTIVE_V1,
+    cluster_and_pool_scene,
+    resolve_pooling_config,
+)
 from .sampling import (
     BLANK_CHECK_WIDTH,
     BLANK_DETAIL_THRESHOLD,
@@ -21,6 +28,7 @@ from .sampling import (
     is_blank_frame,
     sample_frames,
     sample_scene_frames,
+    sample_scene_frames_adaptive,
 )
 from .thumbnails import (
     THUMBNAIL_QUALITY,
@@ -172,6 +180,8 @@ def index_video(
     merge_short: bool = False,
     scene_cache_dir: Optional[str | Path] = None,
     out_scenes: Optional[list[tuple[int, int]]] = None,
+    indexing_quality: str = DEFAULT_PRESET,
+    pooling_config: Optional[PoolingConfig] = None,
 ) -> int:
     """index one video into a database and return scenes written."""
     from ..infra.ipc import log
@@ -180,6 +190,8 @@ def index_video(
     video_path = Path(video).resolve()
     if not video_path.is_file():
         raise FileNotFoundError(f"No such video: {video_path}")
+
+    pooling_cfg = pooling_config or resolve_pooling_config(indexing_quality)
 
     def report(stage: str, done: int, total: int) -> None:
         if on_progress:
@@ -210,22 +222,29 @@ def index_video(
     duration_ms, fps, width, height = probe_video_metadata(video_path)
 
     keyframes, times, rate = _packet_times(video_path)
-    # embed batches as frames are sampled so gpu overlaps with decode
-    embedder = _BackgroundEmbedder(device=device, max_patches=max_patches, batch_size=batch_size)
+    # embed & cluster scenes on a worker thread as decode streams scene bundles
+    embedder = _AdaptiveBackgroundEmbedder(
+        device=device,
+        max_patches=max_patches,
+        batch_size=batch_size,
+        pooling_config=pooling_cfg,
+        generate_thumbnails=generate_thumbnails,
+    )
     report("sampling", 0, len(scenes))
     try:
-        frames = sample_scene_frames(
+        sample_scene_frames_adaptive(
             video_path,
             scenes,
+            pooling_config=pooling_cfg,
             on_progress=lambda done, total: report("sampling", done, total),
             max_patches=max_patches,
-            on_frame=embedder.add,
+            on_scene_ready=embedder.add_scene,
             packet_info=(keyframes, times, rate),
         )
     except BaseException:
         embedder.abandon()
         raise
-    log(f"[diag] scene scout {video_path.name} | sampled {len(frames)} frames")
+    log(f"[diag] scene scout {video_path.name} | sampled {len(scenes)} scenes ({pooling_cfg.preset})")
 
     # announce model loading only after decode so it doesn't overwrite sampling progress
     unsub_load = None
@@ -248,16 +267,12 @@ def index_video(
                 log(f"[diag] scene scout {video_path.name} | embedding {done}/{total} ({pct}%)")
 
     try:
-        vectors = embedder.finish(len(frames), on_embed_progress)
+        vectors, scene_map, thumbnails = embedder.finish(len(scenes), on_embed_progress)
     finally:
         if unsub_load is not None:
             unsub_load()
 
-    sampling_cfg = {
-        "frames_per_scene": 1,
-        "pooling": "none",
-        "max_patches": int(max_patches),
-    }
+    sampling_cfg = pooling_cfg.to_sampling_config(max_patches)
     video_id = scoutdb.upsert_video(
         database,
         str(video_path),
@@ -265,7 +280,7 @@ def index_video(
         status="indexing",
         model_id=EMBEDDING_MODEL_VERSION,
         detector=effective_detector,
-        sampling_strategy=SAMPLING_STRATEGY_V1,
+        sampling_strategy=SAMPLING_STRATEGY_ADAPTIVE_V1,
         sampling_config=sampling_cfg,
         file_size=file_size,
         content_fingerprint=content_fp,
@@ -275,11 +290,21 @@ def index_video(
         height=height,
     )
 
-    thumbnails = [encode_thumbnail(f) for f in frames] if generate_thumbnails else None
-    scoutdb.insert_video_scenes(database, video_id, scenes, vectors, thumbnails)
+    scoutdb.insert_video_scenes(
+        database,
+        video_id,
+        scenes,
+        vectors,
+        thumbnails if generate_thumbnails else None,
+        scene_map=scene_map,
+        dtype=pooling_cfg.dtype,
+    )
     scoutdb.mark_video_complete(database, video_id)
     report("done", len(scenes), len(scenes))
-    log(f"[diag] scene scout {video_path.name} | indexed {len(scenes)} scenes successfully")
+    log(
+        f"[diag] scene scout {video_path.name} | indexed {len(scenes)} scenes "
+        f"({len(vectors)} vectors, preset={pooling_cfg.preset}) successfully"
+    )
 
     return len(scenes)
 
@@ -347,6 +372,123 @@ class _BackgroundEmbedder:
         """stop worker after a failed decode without embedding remaining frames."""
         self._abandoned = True
         self._queue.put(_END)
+
+
+class _AdaptiveBackgroundEmbedder:
+    """Batch sampled multi-frame scene bundles onto GPU, cluster-pool, and encode thumbnails."""
+
+    def __init__(
+        self,
+        *,
+        device: Optional[str],
+        max_patches: int,
+        batch_size: int,
+        pooling_config: PoolingConfig,
+        generate_thumbnails: bool = True,
+    ):
+        self._queue: queue.Queue = queue.Queue(maxsize=max(16, batch_size * 2))
+        self._pooling_cfg = pooling_config
+        self._generate_thumbnails = generate_thumbnails
+        self._scene_outputs: dict[int, tuple] = {}
+        self._done = 0
+        self._error: Optional[BaseException] = None
+        self._abandoned = False
+        self._thread = threading.Thread(target=self._run, args=(device, max_patches, batch_size), daemon=True)
+        self._thread.start()
+
+    def add_scene(
+        self,
+        scene_idx: int,
+        duration_ms: int,
+        timestamps: list[int],
+        frames: list,
+        qualities: list[float],
+        is_blanks: list[bool],
+    ) -> None:
+        self._queue.put((scene_idx, duration_ms, timestamps, frames, qualities, is_blanks))
+
+    def _flush_bundles(self, bundles: list, *, device: Optional[str], max_patches: int, batch_size: int) -> None:
+        from .embedding import embed_frames
+
+        if not bundles:
+            return
+        flat_frames = [f for b in bundles for f in b[3]]
+        vecs = embed_frames(flat_frames, device=device, max_patches=max_patches, batch_size=batch_size)
+        offset = 0
+        for s_idx, duration_ms, timestamps, frames, qualities, is_blanks in bundles:
+            count = len(frames)
+            sub_vecs = vecs[offset : offset + count]
+            offset += count
+            pooled, thumb_local = cluster_and_pool_scene(
+                sub_vecs, timestamps, qualities, is_blanks, duration_ms, self._pooling_cfg
+            )
+            thumb_bytes = encode_thumbnail(frames[thumb_local]) if self._generate_thumbnails else None
+            self._scene_outputs[s_idx] = (pooled, thumb_bytes)
+            self._done += 1
+
+    def _run(self, device: Optional[str], max_patches: int, batch_size: int) -> None:
+        bundles: list = []
+        frame_count = 0
+        try:
+            while True:
+                item = self._queue.get()
+                if self._abandoned:
+                    return
+                if item is not _END:
+                    bundles.append(item)
+                    frame_count += len(item[3])
+                if bundles and (item is _END or frame_count >= batch_size):
+                    self._flush_bundles(bundles, device=device, max_patches=max_patches, batch_size=batch_size)
+                    bundles = []
+                    frame_count = 0
+                if item is _END:
+                    return
+        except BaseException as exc:  # noqa: BLE001
+            self._error = exc
+
+    def finish(self, total_scenes: int, on_progress: Callable[[int, int], None]):
+        import numpy as np
+
+        self._queue.put(_END)
+        reported = 0
+        while self._thread.is_alive():
+            self._thread.join(timeout=0.2)
+            if self._done != reported:
+                reported = self._done
+                on_progress(reported, total_scenes)
+        if self._error is not None:
+            raise self._error
+        if reported != self._done:
+            on_progress(self._done, total_scenes)
+
+        if not self._scene_outputs:
+            return np.empty((0, 0), dtype=np.float32), np.empty(0, dtype=np.uint32), []
+
+        ordered_vecs = []
+        ordered_map: list[int] = []
+        ordered_thumbs: list[Optional[bytes]] = []
+        for s_idx in sorted(self._scene_outputs):
+            pooled, thumb = self._scene_outputs[s_idx]
+            ordered_vecs.append(pooled)
+            ordered_map.extend([s_idx] * int(pooled.shape[0]))
+            ordered_thumbs.append(thumb)
+        return (
+            np.vstack(ordered_vecs),
+            np.asarray(ordered_map, dtype=np.uint32),
+            ordered_thumbs,
+        )
+
+    def abandon(self) -> None:
+        self._abandoned = True
+        while not self._queue.empty():
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                break
+        try:
+            self._queue.put_nowait(_END)
+        except queue.Full:
+            pass
 
 
 def backfill_motion(

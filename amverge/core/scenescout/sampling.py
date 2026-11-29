@@ -294,3 +294,229 @@ def sample_scene_frames(
         close_video(container, stream)
 
     return out
+
+
+def sample_scene_frames_adaptive(
+    video: str | Path,
+    scenes: list[tuple[int, int]],
+    *,
+    pooling_config=None,
+    on_progress: Optional[Callable[[int, int], None]] = None,
+    max_patches: Optional[int] = None,
+    on_scene_ready: Optional[Callable[[int, int, list[int], list, list[float], list[bool]], None]] = None,
+    packet_info: Optional[tuple[list[int], list[int], float]] = None,
+) -> list[tuple[int, int, list[int], list, list[float], list[bool]]]:
+    """Sample duration-adaptive sharpest-in-window frames per scene in a single forward pass."""
+    import av
+
+    from .decode import close_video, open_video
+    from .pooling import plan_scene_slots, resolve_pooling_config, score_frame_quality
+
+    if not scenes:
+        return []
+
+    cfg = pooling_config or resolve_pooling_config()
+    if packet_info is not None:
+        keyframes, _times, rate = packet_info
+    else:
+        keyframes, _times, rate = _packet_times(video)
+
+    rate = float(rate) if rate and rate > 0 else 24.0
+    frame_pad_ms = max(25, int(round(1000.0 / rate)) + 4)
+
+    total = len(scenes)
+    step = max(1, total // 100)
+    done = reported = 0
+
+    def report() -> None:
+        nonlocal reported
+        if on_progress and done != reported and (done - reported >= step or done == total):
+            reported = done
+            on_progress(done, total)
+
+    # Plan slots per scene and sort all slots chronologically by match window start
+    scene_durations: list[int] = []
+    scene_slot_counts: list[int] = []
+    # slot_records[scene_idx][slot_idx] = (rank_key, t_ms, rgb_nd, quality, is_blank)
+    slot_records: list[list[Optional[tuple[tuple, int, object, float, bool]]]] = []
+    all_slots: list[tuple[int, int, int, int, int]] = []  # (m_start, m_end, center, scene_idx, slot_idx)
+
+    for s_idx, (s_ms, e_ms) in enumerate(scenes):
+        dur = max(1, int(e_ms) - int(s_ms))
+        scene_durations.append(dur)
+        planned = plan_scene_slots(s_ms, e_ms, cfg)
+        scene_slot_counts.append(len(planned))
+        slot_records.append([None] * len(planned))
+        for sl_idx, (w_start, center, w_end) in enumerate(planned):
+            if cfg.window_frames <= 1:
+                m_start = max(0, center - frame_pad_ms)
+                m_end = center + frame_pad_ms
+            else:
+                m_start = max(0, w_start)
+                m_end = max(w_end, m_start + frame_pad_ms)
+            all_slots.append((m_start, m_end, center, s_idx, sl_idx))
+
+    all_slots.sort(key=lambda item: (item[0], item[1], item[3], item[4]))
+    scene_final_end = [0] * total
+    for _ms, m_end, _c, s_idx, _sl_idx in all_slots:
+        if m_end > scene_final_end[s_idx]:
+            scene_final_end[s_idx] = m_end
+
+    emitted = [False] * total
+    results: list[Optional[tuple[int, int, list[int], list, list[float], list[bool]]]] = (
+        [] if on_scene_ready is not None else [None] * total
+    )
+
+    def _emit_scene(s_idx: int) -> None:
+        nonlocal done
+        if emitted[s_idx]:
+            return
+        recs = slot_records[s_idx]
+        if any(r is None for r in recs):
+            return
+        emitted[s_idx] = True
+        ts_list = [r[1] for r in recs if r is not None]
+        fr_list = [r[2] for r in recs if r is not None]
+        q_list = [r[3] for r in recs if r is not None]
+        b_list = [r[4] for r in recs if r is not None]
+        bundle = (s_idx, scene_durations[s_idx], ts_list, fr_list, q_list, b_list)
+        if on_scene_ready is not None:
+            on_scene_ready(*bundle)
+        else:
+            results[s_idx] = bundle
+        # Free raw numpy buffers as soon as scene is handed off
+        slot_records[s_idx] = []
+        done += 1
+        report()
+
+    def to_rgb(frame):
+        if max_patches is None:
+            return frame.to_ndarray(format="rgb24")
+        width, height = _sample_size(frame.width, frame.height, max_patches)
+        return frame.reformat(width=width, height=height, format="rgb24", interpolation="AREA").to_ndarray()
+
+    def _consider_candidate(s_idx: int, sl_idx: int, center: int, t_ms: int, nd) -> None:
+        quality, is_blank = score_frame_quality(nd)
+        if cfg.window_frames <= 1:
+            rank_key = (1 if is_blank else 0, abs(t_ms - center), -quality)
+        else:
+            rank_key = (1 if is_blank else 0, -quality, abs(t_ms - center))
+        prev = slot_records[s_idx][sl_idx]
+        if prev is None or rank_key < prev[0]:
+            slot_records[s_idx][sl_idx] = (rank_key, t_ms, nd, quality, is_blank)
+
+    active: list[tuple[int, int, int, int, int]] = []
+    slot_ptr = 0
+    total_slots = len(all_slots)
+
+    def _advance_slots(t_ms: int, frame) -> None:
+        nonlocal slot_ptr
+        while slot_ptr < total_slots and all_slots[slot_ptr][0] <= t_ms:
+            active.append(all_slots[slot_ptr])
+            slot_ptr += 1
+
+        still_active: list[tuple[int, int, int, int, int]] = []
+        finished_scenes: set[int] = set()
+        matched_nd = None
+
+        for slot in active:
+            m_start, m_end, center, s_idx, sl_idx = slot
+            if t_ms <= m_end:
+                if t_ms >= m_start:
+                    if matched_nd is None:
+                        matched_nd = to_rgb(frame)
+                    _consider_candidate(s_idx, sl_idx, center, t_ms, matched_nd)
+                still_active.append(slot)
+            else:
+                if t_ms > scene_final_end[s_idx]:
+                    finished_scenes.add(s_idx)
+
+        active[:] = still_active
+        for s_idx in sorted(finished_scenes):
+            _emit_scene(s_idx)
+
+    def _slots_pending_before(limit_ms: float) -> bool:
+        for slot in active:
+            if slot[0] < limit_ms:
+                return True
+        return slot_ptr < total_slots and all_slots[slot_ptr][0] < limit_ms
+
+    container = open_video(video)
+    stream = container.streams.video[0]
+    stream.thread_type = "AUTO"
+    last_raw = None
+
+    def fetch(time_ms: int):
+        try:
+            container.seek(max(0, int(time_ms)) * 1000, backward=True)
+            best_nd = None
+            best_diff = float("inf")
+            for frame in container.decode(stream):
+                if frame.pts is None:
+                    continue
+                f_ms = _frame_ms(frame.pts, stream.time_base)
+                diff = abs(f_ms - time_ms)
+                if diff < best_diff:
+                    best_diff = diff
+                    best_nd = to_rgb(frame)
+                if f_ms >= time_ms:
+                    return best_nd
+            return best_nd
+        except (av.FFmpegError, ValueError):
+            return None
+
+    try:
+        decoding = True
+        next_key = float("inf")
+        bframe_guard_ms = frame_pad_ms * 2
+
+        for packet in container.demux(stream):
+            if slot_ptr >= total_slots and not active:
+                break
+            if packet.is_keyframe and packet.pts is not None:
+                key_ms = _frame_ms(packet.pts, stream.time_base)
+                at = bisect.bisect_left(keyframes, key_ms)
+                next_key = keyframes[at + 1] if at + 1 < len(keyframes) else float("inf")
+                decoding = _slots_pending_before(next_key + bframe_guard_ms)
+            if not decoding and packet.size:
+                continue
+            for frame in packet.decode():
+                last_raw = frame
+                if frame.pts is None:
+                    continue
+                t_ms = _frame_ms(frame.pts, stream.time_base)
+                try:
+                    _advance_slots(t_ms, frame)
+                except (av.FFmpegError, ValueError):
+                    continue
+                if not active and slot_ptr < total_slots:
+                    decoding = _slots_pending_before(next_key + bframe_guard_ms)
+
+        # Fallback for any slots that missed the forward pass (e.g. near/past EOF or PTS gaps)
+        fallback_last = None
+        for s_idx in range(total):
+            if emitted[s_idx]:
+                continue
+            recs = slot_records[s_idx]
+            planned = plan_scene_slots(scenes[s_idx][0], scenes[s_idx][1], cfg)
+            for sl_idx, (_ws, center, _we) in enumerate(planned):
+                if recs[sl_idx] is not None:
+                    continue
+                nd = fetch(center)
+                if nd is None:
+                    if fallback_last is None and last_raw is not None:
+                        try:
+                            fallback_last = to_rgb(last_raw)
+                        except (av.FFmpegError, ValueError):
+                            fallback_last = None
+                    nd = fallback_last
+                if nd is None:
+                    raise ValueError(f"No decodable frames in {video}")
+                _consider_candidate(s_idx, sl_idx, center, center, nd)
+            _emit_scene(s_idx)
+
+        report()
+    finally:
+        close_video(container, stream)
+
+    return [r for r in results if r is not None]

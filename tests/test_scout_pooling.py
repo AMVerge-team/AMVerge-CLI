@@ -258,3 +258,97 @@ def test_multivec_maxsim_search_and_flow_opening_beat(tmp_path, monkeypatch):
     )
     assert text_flow_hits[0].score == pytest.approx(1.0, abs=1e-3)
     assert text_flow_hits[1].score == pytest.approx(1.0, abs=1e-3)
+
+
+def test_adaptive_sampling_and_index_video_multibeat_e2e(tmp_path, monkeypatch):
+    import sqlite3
+    import av
+    from amverge.core.scenescout import db as scoutdb
+    from amverge.core.scenescout import indexing
+    from amverge.core.scenescout import sampling
+    from amverge.core.scenescout import search as scoutsearch
+    from amverge.core.scenescout.types import SearchOptions
+
+    # Build a synthetic 24fps, 96-frame (4000ms) video with 2 scenes:
+    # Scene 0 (0..2000ms, frames 0..47): red texture in first half, blue texture in second half
+    # Scene 1 (2000..4000ms, frames 48..95): steady green texture throughout
+    video_path = tmp_path / "multibeat.mp4"
+    fps = 24
+    width, height = 160, 90
+    rng = np.random.default_rng(123)
+    tex = rng.integers(0, 60, (height, width, 3), dtype=np.uint8)
+
+    with av.open(str(video_path), "w") as container:
+        stream = container.add_stream("libx264", rate=fps)
+        stream.width, stream.height, stream.pix_fmt = width, height, "yuv420p"
+        stream.options = {"crf": "10", "x264-params": "keyint=24:min-keyint=24:scenecut=0"}
+        for idx in range(96):
+            frame = tex.copy()
+            if idx < 24:
+                frame[:, :, 0] += 180  # Red opening beat
+            elif idx < 48:
+                frame[:, :, 2] += 180  # Blue late beat
+            else:
+                frame[:, :, 1] += 180  # Green steady scene
+            for pkt in stream.encode(av.VideoFrame.from_ndarray(frame, format="rgb24")):
+                container.mux(pkt)
+        for pkt in stream.encode():
+            container.mux(pkt)
+
+    # Mock embed_frames to map dominant RGB color channel to orthogonal 8-dim unit vector
+    def fake_embed_frames(frames, **_kw):
+        out = []
+        for f in frames:
+            means = f.mean(axis=(0, 1))
+            dom = int(np.argmax(means))
+            v = np.zeros(8, dtype=np.float32)
+            v[dom] = 1.0
+            out.append(v)
+        return np.vstack(out)
+
+    monkeypatch.setattr("amverge.core.scenescout.embedding.embed_frames", fake_embed_frames)
+    monkeypatch.setattr("amverge.core.scenescout.embedding.is_model_loaded", lambda: True)
+
+    db_file = scoutdb.create_database("e2e_multibeat", root=tmp_path)
+    written = indexing.index_video(
+        db_file,
+        video_path,
+        scenes=[(0, 2000), (2000, 4000)],
+        indexing_quality="balanced",
+        batch_size=4,
+        generate_thumbnails=True,
+    )
+    assert written == 2
+
+    with sqlite3.connect(str(db_file)) as conn:
+        ve = conn.execute(
+            "SELECT scene_count, vector_count, dim, dtype, scene_map FROM video_embeddings"
+        ).fetchone()
+        assert ve[0] == 2
+        assert ve[1] == 3  # Scene 0 split into 2 vectors (Red + Blue); Scene 1 collapsed to 1 (Green)
+        assert ve[2] == 8
+        assert ve[3] == "float16"
+        assert np.frombuffer(ve[4], dtype=np.uint32).tolist() == [0, 0, 1]
+
+        strat, cfg_json = conn.execute(
+            "SELECT sampling_strategy, sampling_config FROM preprocessing_configs LIMIT 1"
+        ).fetchone()
+        assert strat == pooling.SAMPLING_STRATEGY_ADAPTIVE_V1
+        assert '"preset":"balanced"' in cfg_json
+
+    # Querying for Blue (dim 2) MUST find Scene 0 (late beat that old single-frame missed!)
+    q_blue = np.zeros(8, dtype=np.float32)
+    q_blue[2] = 1.0
+    hits = scoutsearch.search(q_blue, SearchOptions(databases=[str(db_file)], include_thumbnails=True))
+    assert hits[0].scene_index == 0
+    assert hits[0].score == pytest.approx(1.0, abs=1e-3)
+    assert hits[0].thumbnail_b64 is not None
+
+    # Verify sample_scene_frames_adaptive handles fast preset (window_frames=1) too
+    bundles = sampling.sample_scene_frames_adaptive(
+        video_path,
+        [(0, 2000), (2000, 4000)],
+        pooling_config=pooling.resolve_pooling_config("fast"),
+    )
+    assert len(bundles) == 2
+    assert len(bundles[0][3]) == 2  # fast: 2 slots for 2000ms scene
