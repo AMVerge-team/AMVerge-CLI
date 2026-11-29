@@ -172,7 +172,7 @@ def export(
             raise typer.Exit(1)
         jobs = _build_jobs(selected, video)
 
-    # if 'copy' would fail the muxer (e.g. Opus to mp4), switch to a container-safe encoder up front.
+    # if 'copy' would fail the muxer (e.g. opus to mp4), switch to a container-safe encoder up front.
     if audio == "copy":
         acodec = probe_audio_codec(fp, jobs[0].input)
         if acodec and not xparams.audio_copy_safe(acodec, container):
@@ -210,7 +210,7 @@ def export(
         except CopyContainerError as e:
             print(json.dumps({"schema_version": "1.0", "outputs": [], "error": e.details}), flush=True)
             raise typer.Exit(1)
-        except Exception as e:  # if BLE001 report structured error to the app
+        except Exception as e:  # if ble001 report structured error to the app
             log(f"EXPORT FATAL: {e}")
             print(json.dumps({"schema_version": "1.0", "outputs": [],
                               "error": {"message": str(e), "type": type(e).__name__}}), flush=True)

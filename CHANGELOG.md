@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.4.0
+
+- **Scene Scout database schema v4**: Packed per-video embedding matrices (`video_embeddings`), normalized `scenes` and `scene_thumbnails` tables, media roots, content-fingerprint relinking, read-only schema inspection, automatic `.v3.bak` backups on upgrade, and WAL-aware in-memory embedding caching.
+- **Faster TransNetV2 detection & scene sampling**: Accelerated AI scene detection and keyframe-aware frame sampling.
+- **Stream-copy export seek fix**: Included `seek_origin` and 10ms epsilon when seeking stream-copy clip cuts.
+- **Scene Scout diagnostics & error logging**: Surface underlying model download failures and log daemon/CLI search errors cleanly to diagnostics.
+- **Codebase modularization**: Split monolithic Scene Scout database, indexing, and export engine modules into isolated submodules and simplified comments.
+
 ## v1.3.4
 
 - **Interpolation architecture & verification**: Swapped backward warping to canonical `hzwer/Practical-RIFE` implementation and added SHA-256 verification hashes for all 19 interpolation models.

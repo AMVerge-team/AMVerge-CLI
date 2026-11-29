@@ -136,6 +136,9 @@ def is_model_loaded() -> bool:
 
 def standby_model() -> bool:
     global _MODEL, _DEVICE
+    from .cache import clear_embedding_cache
+
+    clear_embedding_cache()
     with _LOAD_LOCK:
         if _MODEL is None:
             return False
@@ -166,6 +169,9 @@ def activate_model() -> bool:
 
 def unload_model() -> bool:
     global _MODEL, _PROCESSOR, _DEVICE
+    from .cache import clear_embedding_cache
+
+    clear_embedding_cache()
     with _LOAD_LOCK:
         if _MODEL is None and _PROCESSOR is None:
             return False
@@ -250,18 +256,21 @@ def _model_snapshot(
                     if not total_bytes or total_bytes <= 0:
                         return
                     frac = max(0.0, min(1.0, done_bytes / float(total_bytes)))
-                    # Reserve 2% -> 85% for the network download; remaining 15% is local load.
+                    # reserve 2% -> 85% for the network download; remaining 15% is local load
                     on_download_progress(2 + int(frac * 83))
 
                 online_kwargs["tqdm_class"] = _make_snapshot_tqdm_class(_on_bytes)
             path = snapshot_download(**online_kwargs, local_files_only=False)
             return (path, True) if on_download_progress is not None else path
         except Exception as exc:
+            from ..infra.ipc import log
+            detail = f"{type(exc).__name__}: {exc}"
+            log(f"[error] SigLIP 2 snapshot_download failed: {detail}")
             raise SceneScoutModelUnavailable(
-                "Scene Scout's SigLIP 2 model cache is incomplete. Connect to the internet "
-                "and retry so the missing files can download. If it keeps failing, delete "
-                "the models--google--siglip2-so400m-patch16-naflex folder inside your "
-                "Hugging Face cache and retry."
+                f"Failed to download Scene Scout's SigLIP 2 model ({detail}). "
+                "Check your internet connection and folder permissions, then retry. "
+                "If it keeps failing, delete the models--google--siglip2-so400m-patch16-naflex "
+                "folder inside your Hugging Face cache and retry."
             ) from exc
 
 
@@ -313,7 +322,7 @@ def _load(device: str | None = None):
             _emit_load_progress(2, force=True)
 
             # transformers' lazy __getattr__ is not thread-safe on first import; keep it inside _LOAD_LOCK
-            # so daemon._prewarm and _BackgroundEmbedder cannot race on AutoModel/AutoProcessor.
+            # so daemon._prewarm and _backgroundembedder cannot race on AutoModel/AutoProcessor
             import warnings
             warnings.filterwarnings("ignore")
 

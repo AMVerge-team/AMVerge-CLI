@@ -234,7 +234,7 @@ def _detect_ipc(
         )
 
         # `decode_method` has already been downgraded to ffmpeg by the caller if
-        # Nelux is not importable, so reaching here with "nelux" means it loaded
+        # nelux is not importable, so reaching here with "nelux" means it loaded
         decode_label = "Nelux" if decode_method == "nelux" else "FFmpeg"
         emit_progress(0, f"Starting TransNetV2 detection ({decode_label} decode)...")
 
@@ -254,8 +254,8 @@ def _detect_ipc(
         scenes_out_dir = Path(output_dir) / "scenes"
         scenes_out_dir.mkdir(parents=True, exist_ok=True)
 
-        # ai cuts that already sit on closed-GOP keyframes stream-copy with no
-        # bleed; only off-keyframe / open-GOP scenes fall through to re-encode
+        # ai cuts that already sit on closed-gop keyframes stream-copy with no
+        # bleed; only off-keyframe / open-gop scenes fall through to re-encode
         keyframes: list[float] = []
         phase1_scenes: list[dict] = []
         phase2_scenes: list[dict] = raw_scenes

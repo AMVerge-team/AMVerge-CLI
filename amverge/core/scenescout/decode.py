@@ -16,7 +16,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Optional
 
-# tried in order; the first one this PyAV build offers is used
+# tried in order; the first one this pyav build offers is used
 _PREFERRED = {
     "win32": ("cuda", "d3d11va"),
     "darwin": ("videotoolbox",),
@@ -37,13 +37,37 @@ def _hw_device() -> Optional[str]:
     return next((d for d in _PREFERRED.get(sys.platform, _OTHER) if d in available), None)
 
 
+_DISCRETE_HW_BACKENDS = frozenset({"cuda", "d3d11va", "vaapi"})
+
+
+def _is_high_bit_depth(path: str | Path) -> bool:
+    """True when the first video stream is 10-bit or deeper (e.g. yuv420p10le)."""
+    import av
+
+    try:
+        with av.open(str(path), options={"err_detect": "ignore_err"}) as container:
+            stream = next(iter(container.streams.video), None)
+            if stream is None:
+                return False
+            ctx = stream.codec_context
+            pix_fmt = (ctx.pix_fmt or "").lower()
+            if any(tag in pix_fmt for tag in ("10", "12", "16", "p010", "p016")):
+                return True
+            bits = getattr(ctx, "bits_per_raw_sample", 0) or 0
+            return int(bits) > 8
+    except Exception:
+        return False
+
+
 def open_video(path: str | Path):
-    """``av.open`` for a full decode, with a GPU decoder attached when one is available."""
+    """``av.open`` for a decode, using a GPU decoder when it is actually faster."""
     import av
 
     options = {"err_detect": "ignore_err"}
     device = _hw_device()
-    if device is not None:
+    # on discrete pcie gpus, 10-bit hw decode forces 6.2 MB/frame p010le readback over pcie,
+    # making sparse cpu decode with thread_type="auto" ~1.8x faster and bit-exact
+    if device is not None and not (device in _DISCRETE_HW_BACKENDS and _is_high_bit_depth(path)):
         try:
             from av.codec.hwaccel import HWAccel
 

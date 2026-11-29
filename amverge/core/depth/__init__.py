@@ -3,8 +3,8 @@ from __future__ import annotations
 import importlib
 from typing import Any
 
-# Attribute -> (submodule, name in that submodule). Resolved on first access so
-# that importing this package does not eagerly pull the ML stack.
+# attribute -> (submodule, name in that submodule). resolved on first access so
+# that importing this package does not eagerly pull the ml stack
 _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     # .depth_map
     'COLMAPS': ('.depth_map', 'COLMAPS'),
@@ -15,8 +15,8 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     'is_model_downloaded': ('.registry', 'is_model_downloaded'),
 }
 
-# Optional imports: on ImportError these degrade to the values the previous
-# try/except blocks used, instead of propagating.
+# optional imports: on importerror these degrade to the values the previous
+# try/except blocks used, instead of propagating
 _OPTIONAL_FALLBACKS: dict[str, Any] = {
     'COLMAPS': {},
     'DEPTH_AVAILABLE': False,
@@ -26,7 +26,7 @@ _OPTIONAL_FALLBACKS: dict[str, Any] = {
     'is_model_downloaded': None,
 }
 
-# Kept reachable as attributes, matching the old eager imports.
+# kept reachable as attributes, matching the old eager imports
 _LAZY_SUBMODULES: frozenset[str] = frozenset({
     'depth_map',
     'registry',

@@ -3,8 +3,8 @@ from __future__ import annotations
 import importlib
 from typing import Any
 
-# Attribute -> (submodule, name in that submodule). Resolved on first access so
-# that importing this package does not eagerly pull the ML stack.
+# attribute -> (submodule, name in that submodule). resolved on first access so
+# that importing this package does not eagerly pull the ml stack
 _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     # .flowframes
     'FLOWFRAMES_MODELS': ('.flowframes', 'FLOWFRAMES_MODELS'),
@@ -34,14 +34,14 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     'interpolate_video': ('.engine', 'interpolate_video'),
 }
 
-# Optional imports: on ImportError these degrade to the values the previous
-# try/except blocks used, instead of propagating.
+# optional imports: on importerror these degrade to the values the previous
+# try/except blocks used, instead of propagating
 _OPTIONAL_FALLBACKS: dict[str, Any] = {
     'INTERPOLATION_AVAILABLE': False,
     'interpolate_video': None,
 }
 
-# Kept reachable as attributes, matching the old eager imports.
+# kept reachable as attributes, matching the old eager imports
 _LAZY_SUBMODULES: frozenset[str] = frozenset({
     'engine',
     'flowframes',

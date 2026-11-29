@@ -14,10 +14,10 @@ import os
 from ..infra.config import get_amverge_config_dir
 
 
-# `size_bytes` and `label`/`summary` are metadata for the app's model manager.
-# The size is the real download size, so it can be shown before the file exists
+# `size_bytes` and `label`/`summary` are metadata for the app's model manager
+# the size is the real download size, so it can be shown before the file exists
 # rather than only after; reading it off disk meant the row said nothing until
-# the download had already finished.
+# the download had already finished
 MODEL_CONFIGS: dict[str, dict] = {
     "vits": {
         "encoder": "vits",

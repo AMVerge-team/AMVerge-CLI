@@ -142,8 +142,8 @@ def mux_audio(video_path, audio_source_path):
                 pass
         return False
 
-    # Copy the original audio untouched when the codec fits MP4; only
-    # re-encode to AAC as a fallback for incompatible source codecs.
+    # copy the original audio untouched when the codec fits mp4; only
+    # re-encode to aac as a fallback for incompatible source codecs
     if _mux(["-c:a", "copy"]):
         return True
     return _mux(["-c:a", "aac", "-b:a", "192k"])

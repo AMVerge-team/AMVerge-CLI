@@ -171,8 +171,8 @@ class IFNetConfig:
         return len(self.channels)
 
 
-# Coarse-to-fine scales; sliced from the tail so a 4-block net uses [8,4,2,1]
-# and a 5-block net uses [16,8,4,2,1].
+# coarse-to-fine scales; sliced from the tail so a 4-block net uses [8,4,2,1]
+# and a 5-block net uses [16,8,4,2,1]
 _SCALES = [16, 8, 4, 2, 1]
 
 
@@ -181,7 +181,7 @@ class IFNet(nn.Module):
         super().__init__()
         self.cfg = cfg
 
-        # Context encoder (optional). Its feature width is fixed at 4 channels.
+        # context encoder (optional). its feature width is fixed at 4 channels.
         encode_feat = 0
         if cfg.encode == "head":
             self.encode = Head()
@@ -306,8 +306,8 @@ def infer_config(state_dict) -> IFNetConfig:
     block1_in = state_dict.get("block1.conv0.0.0.weight")
     if block1_in is None:
         raise ValueError("missing block1.conv0 weights")
-    # Feat is propagated when block1 takes more than the no-feat baseline
-    # (imgs 6 + warped encode feats 2*ef + timestep 1 + mask 1 + flow 4).
+    # feat is propagated when block1 takes more than the no-feat baseline
+    # (imgs 6 + warped encode feats 2*ef + timestep 1 + mask 1 + flow 4)
     no_prop_in = 6 + 2 * encode_feat + 1 + 1 + 4
     propagate_feat = int(block1_in.shape[1]) > no_prop_in
 

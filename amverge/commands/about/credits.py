@@ -35,7 +35,7 @@ _EXTENSION_TEAM = [
     ("Moongetsu", "Auto-update · source pill sync"),
 ]
 
-# third-party projects AMVerge builds on, credited by their authors
+# third-party projects amverge builds on, credited by their authors
 _BUILT_WITH = [
     ("Scene Scout", "scene search · Mark-Shun (Sonicfreak1111) · GPL-3.0"),
     ("Practical-RIFE", "RIFE optical-flow warp · hzwer / Megvii Research · MIT"),

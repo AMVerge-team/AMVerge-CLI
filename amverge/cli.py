@@ -1,4 +1,4 @@
-﻿import typer
+import typer
 
 from .core.infra.config import configure_app_storage
 
@@ -41,7 +41,7 @@ app = typer.Typer(
     pretty_exceptions_show_locals=False,
 )
 
-# Workflow
+# workflow
 app.command()(detect)
 app.command()(export)
 app.command()(merge)
@@ -55,35 +55,35 @@ app.command()(cache)
 app.command()(keyframes)
 app.command()(scenes)
 
-# App backend replacement (hidden - called by Rust sidecar)
+# app backend replacement (hidden - called by rust sidecar)
 app.command(hidden=True)(backend)
 app.command(name="materialize-clips", hidden=True)(materialize_clips)
 app.command(name="rpc-server", hidden=True)(rpc_server)
 
-# Upscale
+# upscale
 app.command()(upscale)
 app.command()(models)
 
-# Interpolation
+# interpolation
 app.command()(interpolate)
 app.command(name="flowframes")(flowframes)
 app.command(name="flowframes-path")(flowframes_path_cmd)
 
-# Depth
+# depth
 app.command(name="depth-map")(depth_map)
 
-# Deadframes
+# deadframes
 app.command()(deadframes)
 
-# Pipeline
+# pipeline
 app.command(name="preview-proxy")(preview_proxy)
 app.command()(pipeline)
 
-# Scene Scout: a sub-app rather than a command, since its verbs share one
+# scene scout: a sub-app rather than a command, since its verbs share one
 # storage root and are namespaced under `amverge scout ...`
 app.add_typer(scout)
 
-# Info
+# info
 app.command()(usage)
 app.command()(about)
 app.command()(credits)

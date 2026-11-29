@@ -62,7 +62,7 @@ def gpu() -> None:
         _get_nelux_video_reader()
         t2.add_row("nelux",              "[accent]available[/]")
     except ImportError as e:
-        # installed but refusing, usually a PyTorch version mismatch. worth printing
+        # installed but refusing, usually a pytorch version mismatch. worth printing
         if "could not be loaded" in str(e):
             t2.add_row("nelux",          f"[warn]unusable[/]  {e}")
         else:

@@ -191,9 +191,9 @@ def interpolate_video(
     try:
         ret, prev_frame = cap.read()
         if not ret:
-            # The container opened but nothing decoded: either the codec is one
-            # OpenCV can't read, or an upstream pass emitted an empty file. Name
-            # both the file and what was probed so it's actionable.
+            # the container opened but nothing decoded: either the codec is one
+            # opencv can't read, or an upstream pass emitted an empty file. name
+            # both the file and what was probed so it's actionable
             raise RuntimeError(
                 f"No decodable frames in {os.path.basename(str(input_path))} "
                 f"(codec reported {w}x{h} @ {fps_val:.3f}fps, {total_frames} frames). "
