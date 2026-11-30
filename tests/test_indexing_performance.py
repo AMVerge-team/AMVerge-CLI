@@ -433,3 +433,123 @@ def test_stream_detect_and_sample_clean_shutdown_on_callback_error(tmp_path, mon
             chunk_frames=16,
             on_scene_ready=_abort_callback,
         )
+
+
+def test_stream_detect_and_sample_never_drops_eof_when_queue_full(tmp_path, monkeypatch):
+    import time
+    import av
+    from amverge.core.scenescout import fused_decode
+    from amverge.core.scenescout.pooling import resolve_pooling_config
+
+    video_path = tmp_path / "eof_full_queue.mp4"
+    rng = np.random.default_rng(23)
+    base = rng.integers(0, 80, (180, 320, 3), dtype=np.uint8)
+    with av.open(str(video_path), "w") as c:
+        st = c.add_stream("libx264", rate=24)
+        st.width, st.height, st.pix_fmt = 320, 180, "yuv420p"
+        st.options = {"crf": "18"}
+        for idx in range(64):
+            f = base.copy()
+            if idx >= 32:
+                f[:, :, 2] += 150
+            else:
+                f[:, :, 0] += 150
+            for p in st.encode(av.VideoFrame.from_ndarray(f, format="rgb24")):
+                c.mux(p)
+        for p in st.encode():
+            c.mux(p)
+
+    class _SlowFirstCallTransNet:
+        def __init__(self):
+            self.calls = 0
+
+        def __call__(self, tensor):
+            import torch
+
+            if self.calls == 0:
+                time.sleep(0.75)
+            self.calls += 1
+            blue_dom = tensor[..., 2].float().mean(dim=(2, 3)) > tensor[..., 0].float().mean(dim=(2, 3))
+            logits = torch.full(blue_dom.shape, -5.0, dtype=torch.float32, device=tensor.device)
+            prev = torch.cat([blue_dom[:, :1], blue_dom[:, :-1]], dim=1)
+            logits[blue_dom & (~prev)] = 5.0
+            return logits.unsqueeze(-1), None
+
+    monkeypatch.setenv("AMVERGE_SCOUT_HWACCEL", "0")
+    emitted: list[int] = []
+    res = fused_decode.stream_detect_and_sample(
+        video_path,
+        pooling_config=resolve_pooling_config("fast"),
+        transnet_model=_SlowFirstCallTransNet(),
+        device="cpu",
+        chunk_frames=4,
+        on_scene_ready=lambda s_idx, *_rest: emitted.append(s_idx),
+    )
+    assert res is not None
+    assert len(res[0]) == 2
+    assert emitted == [0, 1]
+
+
+def test_stream_detect_and_sample_raises_on_ffmpeg_stall(tmp_path, monkeypatch):
+    import threading
+    import pytest
+    from amverge.core.scenescout import fused_decode
+    from amverge.core.scenescout.pooling import resolve_pooling_config
+
+    stop_event = threading.Event()
+    first_frame = np.zeros((192, 336, 3), dtype=np.uint8).tobytes()
+
+    class _StallingStdout:
+        def read(self, _n: int) -> bytes:
+            stop_event.wait(timeout=10.0)
+            return b""
+
+        def close(self) -> None:
+            stop_event.set()
+
+    class _StallingProc:
+        def __init__(self):
+            self.stdout = _StallingStdout()
+            self.terminated = False
+
+        def poll(self):
+            return 0 if self.terminated else None
+
+        def terminate(self) -> None:
+            self.terminated = True
+            stop_event.set()
+
+        def kill(self) -> None:
+            self.terminated = True
+            stop_event.set()
+
+        def wait(self, timeout=None) -> int:
+            return 0
+
+    proc = _StallingProc()
+
+    class _DummyTransNet:
+        def __call__(self, tensor):
+            import torch
+
+            return torch.zeros((*tensor.shape[:2], 1), dtype=torch.float32, device=tensor.device), None
+
+    monkeypatch.setattr(
+        fused_decode,
+        "_open_scaled_ffmpeg_stream",
+        lambda *_a, **_kw: ("cpu", proc, first_frame),
+    )
+    with pytest.raises(TimeoutError, match="stalled"):
+        fused_decode.stream_detect_and_sample(
+            tmp_path / "dummy.mkv",
+            pooling_config=resolve_pooling_config("fast"),
+            transnet_model=_DummyTransNet(),
+            device="cpu",
+            width=336,
+            height=192,
+            fps=24.0,
+            codec="hevc",
+            chunk_frames=1,
+            stall_timeout_sec=0.4,
+        )
+    assert proc.terminated is True

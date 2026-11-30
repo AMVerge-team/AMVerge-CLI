@@ -428,12 +428,22 @@ def decode_and_detect_scenes(
     log(f"[diag] TransNetV2 FFmpeg stream ({hw_label}, device={device})")
 
     chunk_queue: queue.Queue = queue.Queue(maxsize=16)
+    stop_reader = threading.Event()
+
+    def _put_chunk(val) -> bool:
+        while not stop_reader.is_set():
+            try:
+                chunk_queue.put(val, timeout=0.25)
+                return True
+            except queue.Full:
+                continue
+        return False
 
     def _reader() -> None:
         leftover = b""
         try:
             pending = first_chunk
-            while True:
+            while not stop_reader.is_set():
                 if not pending:
                     pending = process.stdout.read(chunk_bytes)
                     if not pending:
@@ -447,11 +457,12 @@ def decode_and_detect_scenes(
                 arr = np.frombuffer(buf[:usable], dtype=np.uint8).reshape(
                     -1, FRAME_HEIGHT, FRAME_WIDTH, FRAME_CHANNELS
                 ).copy()
-                chunk_queue.put(arr)
+                if not _put_chunk(arr):
+                    break
         except BaseException as exc:
-            chunk_queue.put(exc)
+            _put_chunk(exc)
         finally:
-            chunk_queue.put(None)
+            _put_chunk(None)
 
     reader_thread = threading.Thread(target=_reader, name="transnet-ffmpeg-reader", daemon=True)
     reader_thread.start()
@@ -460,14 +471,25 @@ def decode_and_detect_scenes(
     processed = 0
     last_progress = 19
     collected: list[np.ndarray] = []
+    last_chunk_at = time.monotonic()
 
     try:
         while True:
-            item = chunk_queue.get()
+            try:
+                item = chunk_queue.get(timeout=0.5)
+            except queue.Empty:
+                if not reader_thread.is_alive() and chunk_queue.empty():
+                    break
+                if (time.monotonic() - last_chunk_at) >= 60.0:
+                    raise TimeoutError(
+                        f"TransNetV2 FFmpeg stream ({hw_label}) stalled for 60.0s with no frames"
+                    )
+                continue
             if item is None:
                 break
             if isinstance(item, BaseException):
                 raise item
+            last_chunk_at = time.monotonic()
             if return_frames:
                 collected.append(item)
             scorer.push_batch(item)
@@ -476,10 +498,31 @@ def decode_and_detect_scenes(
                 processed, total_frames, 20, 30, "Decoding video (FFmpeg)...", last_progress
             )
     finally:
-        reader_thread.join(timeout=5.0)
+        stop_reader.set()
+        while True:
+            try:
+                chunk_queue.get_nowait()
+            except queue.Empty:
+                break
+        if process.poll() is None:
+            try:
+                process.terminate()
+            except Exception:
+                pass
         if process.stdout:
-            process.stdout.close()
-        process.wait()
+            try:
+                process.stdout.close()
+            except Exception:
+                pass
+        reader_thread.join(timeout=3.0)
+        try:
+            process.wait(timeout=3.0)
+        except subprocess.TimeoutExpired:
+            try:
+                process.kill()
+                process.wait(timeout=3.0)
+            except Exception:
+                pass
 
     emit_progress(50, f"Decoding video (FFmpeg)... ({processed}/{_safe_total(total_frames)})")
 

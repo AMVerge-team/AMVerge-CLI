@@ -7,6 +7,7 @@ import queue
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -417,6 +418,7 @@ def stream_detect_and_sample(
     on_scene_ready: Optional[Callable[[int, int, list[int], list[np.ndarray], list[float], list[bool]], None]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
     chunk_frames: int = 128,
+    stall_timeout_sec: float = 60.0,
 ) -> Optional[tuple[list[tuple[int, int]], np.ndarray, np.ndarray]]:
     """Detect TransNetV2 scenes and adaptively sample scene frames in a single decoded video pass.
 
@@ -529,10 +531,7 @@ def stream_detect_and_sample(
         except BaseException as exc:  # noqa: BLE001
             _put_chunk(exc)
         finally:
-            try:
-                chunk_queue.put(None, timeout=0.5)
-            except queue.Full:
-                pass
+            _put_chunk(None)
 
     reader_thread = threading.Thread(target=_reader, name="scout-fused-reader", daemon=True)
     reader_thread.start()
@@ -633,6 +632,9 @@ def stream_detect_and_sample(
     tiny_history: list[tuple[int, np.ndarray]] = []
     tiny_lookup_warn_limit = 32
 
+    last_chunk_at = time.monotonic()
+    eff_stall = float(stall_timeout_sec) if stall_timeout_sec and stall_timeout_sec > 0 else 60.0
+
     try:
         while True:
             if cancel_check and cancel_check():
@@ -640,11 +642,21 @@ def stream_detect_and_sample(
                 stop_reader.set()
                 proc.terminate()
                 break
-            item = chunk_queue.get()
+            try:
+                item = chunk_queue.get(timeout=0.5)
+            except queue.Empty:
+                if not reader_thread.is_alive() and chunk_queue.empty():
+                    break
+                if (time.monotonic() - last_chunk_at) >= eff_stall:
+                    raise TimeoutError(
+                        f"Fused FFmpeg stream ({hw_label}) stalled for {eff_stall:.1f}s with no frames"
+                    )
+                continue
             if item is None:
                 break
             if isinstance(item, BaseException):
                 raise item
+            last_chunk_at = time.monotonic()
 
             chunk_start_idx = total_decoded
             ring.append_chunk(chunk_start_idx, item)

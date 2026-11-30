@@ -425,6 +425,9 @@ def _put_worker_item(
         if is_abandoned():
             return False
         if thread is not None and not thread.is_alive():
+            err = get_error()
+            if err is not None:
+                raise err
             return False
         try:
             q.put(item, timeout=0.5)
@@ -637,6 +640,7 @@ class _AdaptiveBackgroundEmbedder:
     def finish(self, total_scenes: int, on_progress: Callable[[int, int], None]):
         import numpy as np
 
+        ok = False
         try:
             _put_worker_item(
                 self._queue,
@@ -657,6 +661,7 @@ class _AdaptiveBackgroundEmbedder:
                 on_progress(self._done, total_scenes)
 
             if not self._scene_outputs:
+                ok = True
                 return np.empty((0, 0), dtype=np.float32), np.empty(0, dtype=np.uint32), []
 
             ordered_vecs = []
@@ -667,14 +672,16 @@ class _AdaptiveBackgroundEmbedder:
                 ordered_vecs.append(pooled)
                 ordered_map.extend([s_idx] * int(pooled.shape[0]))
                 ordered_thumbs.append(thumb_fut.result() if thumb_fut is not None else None)
-            return (
+            result = (
                 np.vstack(ordered_vecs),
                 np.asarray(ordered_map, dtype=np.uint32),
                 ordered_thumbs,
             )
+            ok = True
+            return result
         finally:
             if self._thumb_pool is not None:
-                self._thumb_pool.shutdown(wait=True)
+                self._thumb_pool.shutdown(wait=ok, cancel_futures=not ok)
 
     def abandon(self) -> None:
         self._abandoned = True
