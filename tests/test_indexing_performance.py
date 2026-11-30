@@ -553,3 +553,164 @@ def test_stream_detect_and_sample_raises_on_ffmpeg_stall(tmp_path, monkeypatch):
             stall_timeout_sec=0.4,
         )
     assert proc.terminated is True
+
+
+def test_transnet_scenes_to_seconds_with_pts_vfr_and_fallback():
+    from amverge.core.video.scene_utils import transnet_scenes_to_seconds_with_pts
+
+    # 30 frames at 30fps (0.0 .. 0.966667s) followed by 24 frames at 24fps (1.000 .. 1.958333s)
+    pts_30 = np.arange(30, dtype=np.float64) / 30.0
+    pts_24 = 1.0 + np.arange(24, dtype=np.float64) / 24.0
+    frame_pts = np.concatenate([pts_30, pts_24])
+    scenes_frames = np.array([[0, 29], [30, 53]], dtype=np.int32)
+
+    secs = transnet_scenes_to_seconds_with_pts(
+        scenes_frames,
+        24.0,
+        frame_pts=frame_pts,
+        duration_sec=2.0,
+        total_frames=len(frame_pts),
+    )
+    assert secs.shape == (2, 2)
+    assert secs[0, 0] == 0.0
+    assert abs(secs[0, 1] - 1.0) < 1e-6
+    assert abs(secs[1, 0] - 1.0) < 1e-6
+    assert abs(secs[1, 1] - 2.0) < 1e-6
+
+    # Mismatched total_frames (>2 frames off) safely falls back to CFR fps division
+    fallback = transnet_scenes_to_seconds_with_pts(
+        np.array([[0, 23]], dtype=np.int32),
+        24.0,
+        frame_pts=frame_pts,
+        total_frames=len(frame_pts) + 10,
+    )
+    assert abs(fallback[0, 1] - 1.0) < 1e-6
+
+
+def test_transnet_ffmpeg_commands_use_passthrough_fps_mode(tmp_path):
+    from amverge.core.detection.ai_scene_detection import _transnet_ffmpeg_candidates
+    from amverge.core.scenescout.fused_decode import _scaled_ffmpeg_candidates
+
+    for _lbl, cmd in _transnet_ffmpeg_candidates(tmp_path / "x.mkv", "hevc", "cuda"):
+        idx = cmd.index("-fps_mode")
+        assert cmd[idx + 1] == "passthrough"
+
+    for _lbl, cmd in _scaled_ffmpeg_candidates(tmp_path / "x.mkv", "hevc", "cuda", 336, 192):
+        idx = cmd.index("-fps_mode")
+        assert cmd[idx + 1] == "passthrough"
+
+
+def test_vfr_mkv_probe_and_fused_detect_preserve_exact_pts(tmp_path, monkeypatch):
+    import av
+    import torch
+    from fractions import Fraction
+    from amverge.core.scenescout import fused_decode
+    from amverge.core.scenescout.pooling import resolve_pooling_config
+    from amverge.core.video.probe_utils import probe_video_frame_pts
+
+    vfr_path = tmp_path / "vfr_anime.mkv"
+    # Build a real VFR MKV with 1/1000 timebase:
+    # 30 red frames @ 30fps (0..1000ms), 24 blue frames @ 24fps (1000..2000ms), 24 green frames @ 24fps (2000..3000ms)
+    with av.open(str(vfr_path), mode="w") as container:
+        stream = container.add_stream("libx264", rate=24)
+        stream.width = 64
+        stream.height = 36
+        stream.pix_fmt = "yuv420p"
+        stream.time_base = Fraction(1, 1000)
+        stream.codec_context.time_base = Fraction(1, 1000)
+
+        specs = [
+            (30, 1000.0 / 30.0, 0.0, (230, 20, 20)),
+            (24, 1000.0 / 24.0, 1000.0, (20, 20, 230)),
+            (24, 1000.0 / 24.0, 2000.0, (20, 230, 20)),
+        ]
+        for count, step_ms, base_ms, rgb in specs:
+            for k in range(count):
+                arr = np.full((36, 64, 3), rgb, dtype=np.uint8)
+                frame = av.VideoFrame.from_ndarray(arr, format="rgb24")
+                frame.pts = int(round(base_ms + k * step_ms))
+                frame.time_base = Fraction(1, 1000)
+                for pkt in stream.encode(frame):
+                    container.mux(pkt)
+        for pkt in stream.encode():
+            container.mux(pkt)
+
+    pts = probe_video_frame_pts(vfr_path)
+    assert len(pts) == 78
+    assert abs(pts[30] - 1.0) <= 0.002
+    assert abs(pts[54] - 2.0) <= 0.002
+
+    class _ColorCutTransNet:
+        def __call__(self, tensor):
+            rgb = tensor.float().mean(dim=(2, 3))
+            diff = (rgb[:, 1:, :] - rgb[:, :-1, :]).abs().sum(dim=-1)
+            logits = torch.full(tensor.shape[:2], -5.0, dtype=torch.float32, device=tensor.device)
+            logits[:, :-1][diff > 40.0] = 5.0
+            return logits.unsqueeze(-1), None
+
+    monkeypatch.setenv("AMVERGE_SCOUT_HWACCEL", "0")
+    res = fused_decode.stream_detect_and_sample(
+        vfr_path,
+        pooling_config=resolve_pooling_config("fast"),
+        transnet_model=_ColorCutTransNet(),
+        device="cpu",
+        chunk_frames=16,
+    )
+    assert res is not None
+    emitted_ms, raw_secs, raw_frames = res
+    assert raw_frames.tolist() == [[0, 29], [30, 53], [54, 77]]
+    assert abs(raw_secs[0, 1] - 1.0) <= 0.002
+    assert abs(raw_secs[1, 0] - 1.0) <= 0.002
+    assert abs(raw_secs[1, 1] - 2.0) <= 0.002
+    assert abs(raw_secs[2, 0] - 2.0) <= 0.002
+    assert abs(emitted_ms[0][1] - 1000) <= 2
+    assert abs(emitted_ms[1][1] - 2000) <= 2
+
+
+def test_smart_cut_encode_segment_vfr_preserves_exact_frames(tmp_path):
+    import av
+    from fractions import Fraction
+    from amverge.core.cutting.smart_cut import _encode_segment
+    from amverge.core.video.probe_utils import probe_video_frame_pts
+
+    vfr_path = tmp_path / "vfr_cut.mkv"
+    with av.open(str(vfr_path), mode="w") as container:
+        stream = container.add_stream("libx264", rate=24)
+        stream.width = 64
+        stream.height = 36
+        stream.pix_fmt = "yuv420p"
+        stream.time_base = Fraction(1, 1000)
+        stream.codec_context.time_base = Fraction(1, 1000)
+        specs = [
+            (31, 1000.0 / 30.0, 0.0, (230, 20, 20)),
+            (24, 1000.0 / 24.0, 31 * (1000.0 / 30.0), (20, 20, 230)),
+            (24, 1000.0 / 24.0, 31 * (1000.0 / 30.0) + 1000.0, (20, 230, 20)),
+        ]
+        for count, step_ms, base_ms, rgb in specs:
+            for k in range(count):
+                arr = np.full((36, 64, 3), rgb, dtype=np.uint8)
+                frame = av.VideoFrame.from_ndarray(arr, format="rgb24")
+                frame.pts = int(round(base_ms + k * step_ms))
+                frame.time_base = Fraction(1, 1000)
+                for pkt in stream.encode(frame):
+                    container.mux(pkt)
+        for pkt in stream.encode():
+            container.mux(pkt)
+
+    pts = probe_video_frame_pts(vfr_path)
+    expected_specs = [
+        (0, 31, 0),    # red channel dominant
+        (31, 55, 2),   # blue channel dominant
+        (55, 79, 1),   # green channel dominant
+    ]
+    for idx, (sf, ef, dom_ch) in enumerate(expected_specs):
+        out_mp4 = tmp_path / f"scene_{idx:04d}.mp4"
+        s_sec = float(pts[sf])
+        e_sec = float(pts[ef]) if ef < len(pts) else float(pts[-1]) + 1.0 / 24.0
+        _encode_segment(vfr_path, s_sec, e_sec, out_mp4, use_cuda=False)
+        with av.open(str(out_mp4)) as c:
+            decoded = [f.to_ndarray(format="rgb24") for f in c.decode(video=0)]
+        assert len(decoded) == ef - sf
+        for f in (decoded[0], decoded[-1]):
+            mean_rgb = f.mean(axis=(0, 1))
+            assert int(np.argmax(mean_rgb)) == dom_ch

@@ -76,11 +76,13 @@ class _SceneRingBuffer:
         *,
         max_frames: int = 360,
         compact_bin_ms: int = 200,
+        frame_pts: Optional[np.ndarray] = None,
     ) -> None:
         self.fps = float(fps) if fps and fps > 0 else 24.0
         self.max_frames = max(64, int(max_frames))
         self.compact_bin_ms = max(40, int(compact_bin_ms))
         self.frame_pad_ms = max(25, int(round(1000.0 / self.fps)) + 4)
+        self._frame_pts = frame_pts if (frame_pts is not None and len(frame_pts) > 0) else None
         self._frames: dict[int, np.ndarray] = {}
         self._quality_cache: dict[int, tuple[float, bool]] = {}
 
@@ -151,6 +153,8 @@ class _SceneRingBuffer:
             self._quality_cache.pop(fk, None)
 
     def frame_ms(self, frame_idx: int) -> int:
+        if self._frame_pts is not None and 0 <= frame_idx < len(self._frame_pts):
+            return int(round(float(self._frame_pts[frame_idx]) * 1000.0))
         return int(round((frame_idx / self.fps) * 1000.0))
 
     def sample_scene(
@@ -252,7 +256,7 @@ def _scaled_ffmpeg_candidates(
 
     ffmpeg = ffmpeg_exe or get_ffmpeg()
     src = str(video_path)
-    out_tail = ["-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"]
+    out_tail = ["-fps_mode", "passthrough", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"]
     cpu_cmd = [
         ffmpeg,
         "-nostdin",
@@ -437,9 +441,10 @@ def stream_detect_and_sample(
         probe_video_dimensions,
         probe_video_duration,
         probe_video_fps,
+        probe_video_frame_pts,
         probe_video_total_frames,
     )
-    from ..video.scene_utils import transnet_scenes_to_seconds
+    from ..video.scene_utils import transnet_scenes_to_seconds_with_pts
     from .thumbnails import THUMBNAIL_WIDTH
 
     if not TRANSNET_AVAILABLE and transnet_model is None:
@@ -459,11 +464,15 @@ def stream_detect_and_sample(
     if eff_fps <= 0:
         eff_fps = 24.0
     video_codec = codec if codec is not None else probe_video_codec(video)
+    frame_pts = probe_video_frame_pts(video)
+    video_dur: Optional[float] = None
     try:
         video_dur = probe_video_duration(video)
         est_total_frames = max(1, probe_video_total_frames(video, eff_fps, video_dur))
     except Exception:
         est_total_frames = 1
+    if len(frame_pts) > 0:
+        est_total_frames = len(frame_pts)
 
     eff_device = device or (
         "cuda" if torch.cuda.is_available()
@@ -539,7 +548,7 @@ def stream_detect_and_sample(
     scorer = _WindowedScorer(model, eff_device)
     tracker = _StreamingSceneTracker(threshold=float(threshold or DEFAULT_THRESHOLD))
     ring_max = max(520, int(scorer._window_batch) * int(scorer._stride) + 160)
-    ring = _SceneRingBuffer(eff_fps, max_frames=ring_max)
+    ring = _SceneRingBuffer(eff_fps, max_frames=ring_max, frame_pts=frame_pts)
 
     raw_scenes_frames_list: list[tuple[int, int]] = []
     emitted_scenes_ms: list[tuple[int, int]] = []
@@ -549,8 +558,14 @@ def stream_detect_and_sample(
     cancelled = False
 
     def _make_scene_rec(sf: int, ef: int, tiny_frames: Optional[np.ndarray], tiny_base: int) -> dict:
-        s_sec = round(sf / eff_fps, 6)
-        e_sec = round((ef + 1) / eff_fps, 6)
+        pair = transnet_scenes_to_seconds_with_pts(
+            np.array([[sf, ef]], dtype=np.int64),
+            eff_fps,
+            frame_pts=frame_pts,
+            duration_sec=video_dur,
+        )[0]
+        s_sec = float(pair[0])
+        e_sec = float(pair[1])
         mid_f = (sf + ef) // 2
         mid_thumb = None
         if merge_short and tiny_frames is not None and tiny_base <= mid_f < tiny_base + len(tiny_frames):
@@ -730,8 +745,19 @@ def stream_detect_and_sample(
     if not raw_scenes_frames_list or not emitted_scenes_ms:
         return None
 
+    if len(frame_pts) > 0 and abs(total_decoded - len(frame_pts)) > 2:
+        log(
+            f"[diag] fused decode frame count mismatch ({total_decoded} decoded vs "
+            f"{len(frame_pts)} packet PTS) for {Path(video).name}; falling back to CFR timestamps"
+        )
     raw_scenes_frames = np.asarray(raw_scenes_frames_list, dtype=np.int32)
-    raw_scenes_secs = transnet_scenes_to_seconds(raw_scenes_frames, eff_fps)
+    raw_scenes_secs = transnet_scenes_to_seconds_with_pts(
+        raw_scenes_frames,
+        eff_fps,
+        frame_pts=frame_pts,
+        duration_sec=video_dur,
+        total_frames=total_decoded,
+    )
 
     if scene_cache_dir is not None and len(raw_scenes_secs) > 0:
         cache_dir = Path(scene_cache_dir)

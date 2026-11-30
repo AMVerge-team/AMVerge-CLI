@@ -55,6 +55,64 @@ def transnet_scenes_to_seconds(scenes: np.ndarray, fps: float) -> np.ndarray:
     return np.round(exclusive / fps, 6)
 
 
+def transnet_scenes_to_seconds_with_pts(
+    scenes: np.ndarray,
+    fps: float,
+    frame_pts: np.ndarray | None = None,
+    duration_sec: float | None = None,
+    total_frames: int | None = None,
+) -> np.ndarray:
+    """Convert TransNetV2 frame ranges using exact per-frame PTS when available.
+
+    Falls back to :func:`transnet_scenes_to_seconds` if ``frame_pts`` is empty,
+    does not cover the detected frame indices, or diverges from ``total_frames``
+    beyond 2 frames (e.g., streams with edit-list drops or corrupt packets).
+    """
+    frames = np.asarray(scenes, dtype=np.int64).reshape(-1, 2)
+    if len(frames) == 0:
+        return np.empty((0, 2), dtype=np.float64)
+
+    pts_usable = (
+        frame_pts is not None
+        and len(frame_pts) > 0
+        and int(frames[:, 0].min()) >= 0
+        and int(frames[:, 1].max()) < len(frame_pts)
+        and (total_frames is None or abs(int(total_frames) - len(frame_pts)) <= 2)
+    )
+    if not pts_usable:
+        return transnet_scenes_to_seconds(frames, fps)
+
+    assert frame_pts is not None
+    eff_fps = float(fps) if fps and fps > 0 else 24.0
+    n_pts = len(frame_pts)
+    out = np.empty((len(frames), 2), dtype=np.float64)
+
+    for idx, (sf, ef) in enumerate(frames):
+        sf_i = int(sf)
+        ef_i = int(ef)
+        s_sec = float(frame_pts[sf_i])
+        if ef_i + 1 < n_pts:
+            e_sec = float(frame_pts[ef_i + 1])
+        else:
+            if ef_i > 0:
+                dt = float(frame_pts[ef_i] - frame_pts[ef_i - 1])
+            else:
+                dt = 1.0 / eff_fps
+            if eff_fps > 0:
+                dt = min(2.0 / max(eff_fps, 1.0), max(0.001, dt))
+            else:
+                dt = max(0.001, dt)
+            est_end = float(frame_pts[ef_i]) + dt
+            if duration_sec is not None and est_end <= float(duration_sec) <= est_end + 0.5:
+                e_sec = float(duration_sec)
+            else:
+                e_sec = est_end
+        out[idx, 0] = s_sec
+        out[idx, 1] = max(s_sec + 0.001, e_sec)
+
+    return np.round(out, 6)
+
+
 def convert_scenes_to_timestamps(
     src_video: str, scenes: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:

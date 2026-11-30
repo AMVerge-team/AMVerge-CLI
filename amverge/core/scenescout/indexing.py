@@ -104,7 +104,13 @@ def _detect_scenes_with_label(
                     del decoded_frames
             else:
                 scenes_secs, _ = decode_and_detect_scenes(video)
-            scenes = [(int(s * 1000), int(e * 1000)) for s, e in scenes_secs]
+            scenes = [
+                (
+                    int(round(float(s) * 1000)),
+                    max(int(round(float(s) * 1000)) + 1, int(round(float(e) * 1000))),
+                )
+                for s, e in scenes_secs
+            ]
             if scenes:
                 return scenes, "transnetv2"
 

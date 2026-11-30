@@ -28,10 +28,16 @@ import numpy as np
 from ..infra.binaries import get_ffmpeg
 from ..infra.ipc import emit_progress, log
 from .nelux_runtime import _get_nelux_video_reader
-from ..video.probe_utils import probe_video_codec, probe_video_fps, probe_video_duration, probe_video_total_frames
+from ..video.probe_utils import (
+    probe_video_codec,
+    probe_video_duration,
+    probe_video_fps,
+    probe_video_frame_pts,
+    probe_video_total_frames,
+)
 
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
-from ..video.scene_utils import transnet_scenes_to_seconds
+from ..video.scene_utils import transnet_scenes_to_seconds_with_pts
 from ..transnet.transnet_constants import (
     FRAME_BYTES,
     FRAME_CHANNELS,
@@ -314,7 +320,7 @@ def _transnet_ffmpeg_candidates(input_video: str | Path, codec: str | None, devi
     """Build ordered ``(label, argv)`` FFmpeg decode commands with GPU acceleration and CPU fallback."""
     ffmpeg = get_ffmpeg()
     src = str(input_video)
-    out_tail = ["-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"]
+    out_tail = ["-fps_mode", "passthrough", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"]
     cpu_cmd = [
         ffmpeg, "-nostdin", "-y", "-flags2", "fast", "-i", src,
         "-an", "-sn", "-dn",
@@ -528,7 +534,14 @@ def decode_and_detect_scenes(
 
     scores_arr = scorer.finish()
     scenes_frames = _scores_to_scenes(model, scores_arr, threshold)
-    scenes_secs = transnet_scenes_to_seconds(scenes_frames, video_fps)
+    frame_pts = probe_video_frame_pts(input_video)
+    scenes_secs = transnet_scenes_to_seconds_with_pts(
+        scenes_frames,
+        video_fps,
+        frame_pts=frame_pts,
+        duration_sec=video_duration,
+        total_frames=processed,
+    )
 
     if return_frames:
         frames_arr = (
@@ -571,6 +584,7 @@ def decode_video_frames_ffmpeg(input_video: str | Path) -> np.ndarray:
         get_ffmpeg(), "-y",
         "-flags2", "fast",
         "-i", str(input_video),
+        "-fps_mode", "passthrough",
         "-pix_fmt", "rgb24",
         "-vf", f"scale={FRAME_WIDTH}:{FRAME_HEIGHT}:flags=fast_bilinear",
         "-f", "rawvideo",
@@ -822,7 +836,15 @@ def run_model_one_pass(
     scenes_frames = _scores_to_scenes(model, final_scores, threshold)
     emit_progress(75, f"TransNetV2 complete ({num_frames}/{_safe_total(num_frames)} frames)")
 
-    scenes_secs = transnet_scenes_to_seconds(scenes_frames, video_fps)
+    frame_pts = probe_video_frame_pts(input_file)
+    video_duration = probe_video_duration(input_file)
+    scenes_secs = transnet_scenes_to_seconds_with_pts(
+        scenes_frames,
+        video_fps,
+        frame_pts=frame_pts,
+        duration_sec=video_duration,
+        total_frames=num_frames,
+    )
     return scenes_secs, scenes_frames
 
 
