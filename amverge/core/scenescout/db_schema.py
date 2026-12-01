@@ -54,9 +54,11 @@ CREATE TABLE IF NOT EXISTS processed_videos (
 CREATE TABLE IF NOT EXISTS video_embeddings (
     video_id INTEGER PRIMARY KEY,
     scene_count INTEGER NOT NULL,
+    vector_count INTEGER NOT NULL,
     dim INTEGER NOT NULL,
-    dtype TEXT NOT NULL DEFAULT 'float32',
+    dtype TEXT NOT NULL DEFAULT 'float16',
     embeddings BLOB NOT NULL,
+    scene_map BLOB,
     FOREIGN KEY (video_id) REFERENCES processed_videos(id) ON DELETE CASCADE
 );
 

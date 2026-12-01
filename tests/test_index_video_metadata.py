@@ -26,22 +26,22 @@ PROBE = (4000, 23.976, 1920, 1080)  # duration_ms, fps, width, height
 
 
 class _FakeEmbedder:
-    """Stands in for ``_BackgroundEmbedder``: no thread, no model, deterministic vectors."""
+    """Stands in for ``_AdaptiveBackgroundEmbedder``: no thread, no model, deterministic vectors."""
 
-    def __init__(self, *, device=None, max_patches=256, batch_size=16):
+    def __init__(self, *, device=None, max_patches=256, batch_size=16, **_kwargs):
         self.added = 0
 
-    def add(self, *_args, **_kwargs):
+    def add_scene(self, *_args, **_kwargs):
         self.added += 1
 
     def abandon(self):
         pass
 
-    def finish(self, n_frames, on_progress):
-        on_progress(n_frames, n_frames)
-        vecs = np.zeros((n_frames, 8), dtype=np.float32)
-        vecs[np.arange(n_frames), np.arange(n_frames) % 8] = 1.0
-        return vecs
+    def finish(self, n_scenes, on_progress):
+        on_progress(n_scenes, n_scenes)
+        vecs = np.zeros((n_scenes, 8), dtype=np.float32)
+        vecs[np.arange(n_scenes), np.arange(n_scenes) % 8] = 1.0
+        return vecs, np.arange(n_scenes, dtype=np.uint32), [b"thumb"] * n_scenes
 
 
 @pytest.fixture
@@ -54,12 +54,12 @@ def video(tmp_path: Path) -> Path:
 @pytest.fixture
 def stubbed(monkeypatch: pytest.MonkeyPatch):
     """Stub everything in index_video that needs ffmpeg, torch or a GPU."""
-    monkeypatch.setattr(indexing, "_BackgroundEmbedder", _FakeEmbedder)
+    monkeypatch.setattr(indexing, "_AdaptiveBackgroundEmbedder", _FakeEmbedder)
     monkeypatch.setattr(indexing, "_packet_times", lambda _v: ([0], [0], 24.0))
     monkeypatch.setattr(
         indexing,
-        "sample_scene_frames",
-        lambda _v, scenes, **_kw: [object()] * len(scenes),
+        "sample_scene_frames_adaptive",
+        lambda _v, scenes, **_kw: [],
     )
     monkeypatch.setattr(indexing, "encode_thumbnail", lambda _f: b"thumb")
     monkeypatch.setattr(indexing, "probe_video_metadata", lambda _v: PROBE)

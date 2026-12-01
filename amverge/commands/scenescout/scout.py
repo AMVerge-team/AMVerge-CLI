@@ -339,6 +339,7 @@ def add(
     ),
     merge_short: bool = typer.Option(False, "--merge-short", hidden=True),
     scene_cache_dir: Optional[Path] = typer.Option(None, "--scene-cache-dir", hidden=True),
+    quality: str = typer.Option("balanced", "--quality", help="Indexing quality preset: instant, fast, balanced, or thorough"),
     as_json: bool = typer.Option(False, "--json", help="Emit progress and result as JSON lines"),
 ) -> None:
     """Index a video into a database.
@@ -411,6 +412,7 @@ def add(
             on_progress=on_progress,
             merge_short=merge_short,
             scene_cache_dir=scene_cache_dir,
+            indexing_quality=quality,
         )
     except (NotImplementedError, SceneScoutModelUnavailable) as exc:
         if as_json:

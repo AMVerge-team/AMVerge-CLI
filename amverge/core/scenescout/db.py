@@ -390,18 +390,39 @@ def insert_video_scenes(
     scene_ranges: list[tuple[int, int]],
     vectors,
     thumbnails: Optional[list[Optional[bytes]]] = None,
+    *,
+    scene_map=None,
+    dtype: str = "float16",
 ) -> None:
     """write scenes, video_embeddings, and scene_thumbnails in one transaction."""
     import numpy as np
+
+    from .pooling import pack_scene_map, quantize_embeddings_fp16
 
     mat = np.ascontiguousarray(vectors, dtype=np.float32)
     if mat.ndim == 1:
         mat = mat.reshape(len(scene_ranges), -1) if scene_ranges else mat.reshape(0, 0)
 
     count = len(scene_ranges)
-    if mat.shape[0] != count:
-        raise ValueError(f"Scene count ({count}) does not match embedding matrix rows ({mat.shape[0]})")
-    dim = int(mat.shape[1]) if count > 0 else 0
+    vec_count = int(mat.shape[0]) if mat.ndim == 2 else 0
+    if scene_map is None:
+        if vec_count != count:
+            raise ValueError(f"Scene count ({count}) does not match embedding matrix rows ({vec_count})")
+        smap_blob = None
+    else:
+        smap_arr = np.asarray(scene_map, dtype=np.uint32).reshape(-1)
+        if len(smap_arr) != vec_count:
+            raise ValueError(f"scene_map length ({len(smap_arr)}) does not match embedding matrix rows ({vec_count})")
+        if count > 0 and vec_count > 0 and (int(smap_arr.min()) < 0 or int(smap_arr.max()) >= count):
+            raise ValueError("scene_map contains out-of-range scene indices")
+        smap_blob = pack_scene_map(smap_arr, count)
+
+    dim = int(mat.shape[1]) if vec_count > 0 else 0
+    eff_dtype = "float32" if str(dtype).strip().lower() == "float32" else "float16"
+    if vec_count > 0 and dim > 0:
+        store_mat = mat if eff_dtype == "float32" else quantize_embeddings_fp16(mat)
+    else:
+        store_mat = mat
 
     p = Path(path)
     with connect(p) as conn:
@@ -413,10 +434,11 @@ def insert_video_scenes(
             if dim > 0:
                 conn.execute(
                     """
-                    INSERT OR REPLACE INTO video_embeddings (video_id, scene_count, dim, dtype, embeddings)
-                    VALUES (?, ?, ?, 'float32', ?)
+                    INSERT OR REPLACE INTO video_embeddings
+                        (video_id, scene_count, vector_count, dim, dtype, embeddings, scene_map)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (video_id, count, dim, mat.tobytes()),
+                    (video_id, count, vec_count, dim, eff_dtype, store_mat.tobytes(), smap_blob),
                 )
             if thumbnails:
                 id_by_idx = dict(
@@ -468,10 +490,11 @@ def insert_scenes(
         if dim > 0:
             conn.execute(
                 """
-                INSERT OR REPLACE INTO video_embeddings (video_id, scene_count, dim, dtype, embeddings)
-                VALUES (?, ?, ?, 'float32', ?)
+                INSERT OR REPLACE INTO video_embeddings
+                    (video_id, scene_count, vector_count, dim, dtype, embeddings, scene_map)
+                VALUES (?, ?, ?, ?, 'float32', ?, NULL)
                 """,
-                (video_id, count, dim, b"".join(bytes(r[3]) for r in ordered)),
+                (video_id, count, count, dim, b"".join(bytes(r[3]) for r in ordered)),
             )
         id_by_idx = dict(
             conn.execute("SELECT scene_index, id FROM scenes WHERE video_id = ?", (video_id,)).fetchall()
