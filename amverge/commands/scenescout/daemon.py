@@ -101,12 +101,13 @@ def _add(req: dict, root: Optional[Path], device: Optional[str], on_progress: Ca
         return {"status": "error", "error": f"Database not found at {path}"}
 
     detected_ranges: list[tuple[int, int]] = []
+    req_batch = req.get("batch_size")
     count = indexing.index_video(
         path,
         video,
         device=req.get("device") or embedding.resolve_device(device),
         max_patches=int(req.get("max_patches", 256)),
-        batch_size=int(req.get("batch_size", 16)),
+        batch_size=int(req_batch) if req_batch is not None else None,
         accurate=bool(req.get("accurate", False)),
         method=req.get("detector", "keyframe_detection"),
         generate_thumbnails=not bool(req.get("no_thumbnails", False)),
@@ -131,6 +132,10 @@ def run_daemon(
     device: Optional[str] = None,
     idle_seconds: int = 300,
 ) -> None:
+    from ...core.infra.hardware import detect_hardware_profile, set_background_priority
+    from ...core.infra.hw_decode import probe_decode_capabilities
+
+    set_background_priority()
     resolved_device: Optional[str] = device
     log(f"[diag] scene scout daemon starting | device={resolved_device or 'auto'} idle_seconds={idle_seconds}")
 
@@ -222,11 +227,27 @@ def run_daemon(
                     in_standby = False
                 reply = {"status": "ok", "state": "unloaded"}
             elif action == "status":
+                backend_name = None
+                device_name = None
+                decode_backends: list[str] = []
+                try:
+                    prof = detect_hardware_profile(resolved_device)
+                    backend_name = prof.backend
+                    device_name = prof.device_name
+                except Exception:
+                    pass
+                try:
+                    decode_backends = probe_decode_capabilities().available_labels()
+                except Exception:
+                    pass
                 reply = {
                     "status": "ok",
                     "loaded": embedding.is_model_loaded(),
                     "standby": in_standby,
                     "device": resolved_device or "auto",
+                    "backend": backend_name,
+                    "device_name": device_name,
+                    "decode_backends": decode_backends,
                 }
             elif action == "search":
                 reply = _search(req, root, resolved_device)

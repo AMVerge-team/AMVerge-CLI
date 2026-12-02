@@ -194,13 +194,24 @@ def _probe_stream_details(video: str | Path) -> tuple[Optional[str], bool, bool]
         return None, False, False
 
 
+def _resolve_batch_size(device: Optional[str], batch_size: Optional[int]) -> int:
+    if batch_size is not None:
+        return max(1, int(batch_size))
+    try:
+        from ..infra.hardware import detect_hardware_profile
+
+        return detect_hardware_profile(device).default_embed_batch_size
+    except Exception:
+        return 4
+
+
 def index_video(
     database: str | Path,
     video: str | Path,
     *,
     device: Optional[str] = None,
     max_patches: int = 256,
-    batch_size: int = 16,
+    batch_size: Optional[int] = None,
     accurate: bool = False,
     method: str = DETECTOR_KEYFRAME,
     generate_thumbnails: bool = True,
@@ -213,8 +224,12 @@ def index_video(
     pooling_config: Optional[PoolingConfig] = None,
 ) -> int:
     """index one video into a database and return scenes written."""
+    from ..infra.hardware import set_background_priority
     from ..infra.ipc import log
     from .embedding import is_model_loaded
+
+    set_background_priority()
+    eff_batch_size = _resolve_batch_size(device, batch_size)
 
     video_path = Path(video).resolve()
     if not video_path.is_file():
@@ -245,7 +260,7 @@ def index_video(
                 fused_embedder = _AdaptiveBackgroundEmbedder(
                     device=device,
                     max_patches=max_patches,
-                    batch_size=batch_size,
+                    batch_size=eff_batch_size,
                     pooling_config=pooling_cfg,
                     generate_thumbnails=generate_thumbnails,
                 )
@@ -329,7 +344,7 @@ def index_video(
         embedder = _AdaptiveBackgroundEmbedder(
             device=device,
             max_patches=max_patches,
-            batch_size=batch_size,
+            batch_size=eff_batch_size,
             pooling_config=pooling_cfg,
             generate_thumbnails=generate_thumbnails,
         )

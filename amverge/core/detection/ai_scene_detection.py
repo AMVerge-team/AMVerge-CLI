@@ -86,12 +86,12 @@ def unload_transnet_model() -> bool:
         if _TRANSNET_MODEL is None:
             return False
         import gc
-        import torch
+        from ..infra.hardware import empty_device_cache
 
+        prev_device = _TRANSNET_DEVICE
         _TRANSNET_MODEL = None
         _TRANSNET_DEVICE = None
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        empty_device_cache(prev_device)
         gc.collect()
         return True
 
@@ -119,37 +119,24 @@ def _emit_loop_progress(
 
 
 def _default_window_batch(device: str) -> int:
-    if str(device).startswith("cuda"):
-        try:
-            import torch
+    dev = str(device).strip().lower()
+    if dev.startswith("mps"):
+        return 8
+    try:
+        from ..infra.hardware import detect_hardware_profile
 
-            if torch.cuda.is_available():
-                props = torch.cuda.get_device_properties(0)
-                if getattr(props, "total_memory", 0) >= 12 * 1024**3:
-                    return 16
-        except Exception:
-            pass
-        return 8
-    if device == "mps":
-        return 8
-    return 4
+        return detect_hardware_profile(device).default_window_batch
+    except Exception:
+        return 4
 
 
 def _transnet_amp_dtype(device: str):
     try:
-        import torch
+        from ..infra.hardware import detect_hardware_profile, resolve_torch_dtype
+
+        return resolve_torch_dtype(detect_hardware_profile(device).transnet_amp_dtype_name)
     except Exception:
         return None
-    dev = str(device)
-    if dev.startswith("cuda") and torch.cuda.is_available():
-        try:
-            major, _ = torch.cuda.get_device_capability()
-            return torch.float16 if major >= 7 else None
-        except Exception:
-            return None
-    if dev == "xpu" and hasattr(torch, "xpu") and torch.xpu.is_available():
-        return torch.bfloat16
-    return None
 
 
 class _WindowedScorer:
@@ -189,13 +176,18 @@ class _WindowedScorer:
         self._window_batch = window_batch if window_batch is not None else _default_window_batch(device)
         self._amp_dtype = _transnet_amp_dtype(device)
         self._pin_cuda = False
-        if self._dev_type == "cuda":
-            try:
+        try:
+            from ..infra.hardware import detect_hardware_profile, tune_cpu_threads
+
+            prof = detect_hardware_profile(device)
+            if prof.is_nvidia:
                 import torch
 
                 torch.backends.cudnn.benchmark = True
-            except Exception:
-                pass
+            elif prof.backend == "cpu":
+                tune_cpu_threads(reserve_for_io=1)
+        except Exception:
+            pass
         self._tail: np.ndarray = np.empty((0, FRAME_HEIGHT, FRAME_WIDTH, FRAME_CHANNELS), dtype=np.uint8)
         self._probs: list[np.ndarray] = []
         self._drained_chunks = 0
@@ -267,7 +259,12 @@ class _WindowedScorer:
             tensor = t.to(self._device)
             with torch.inference_mode():
                 if self._amp_dtype is not None:
-                    with torch.amp.autocast(self._dev_type, dtype=self._amp_dtype):
+                    try:
+                        with torch.amp.autocast(self._dev_type, dtype=self._amp_dtype):
+                            logits, _ = self._model(tensor)
+                            preds = torch.sigmoid(logits)
+                    except (RuntimeError, TypeError, NotImplementedError):
+                        self._amp_dtype = None
                         logits, _ = self._model(tensor)
                         preds = torch.sigmoid(logits)
                 else:
@@ -316,56 +313,28 @@ def _scores_to_scenes(model, scores: np.ndarray, threshold: float) -> np.ndarray
     return model.predictions_to_scenes(scores, threshold=threshold)
 
 
-def _transnet_ffmpeg_candidates(input_video: str | Path, codec: str | None, device: str) -> list[tuple[str, list[str]]]:
+def _transnet_ffmpeg_candidates(
+    input_video: str | Path,
+    codec: str | None,
+    device: str,
+    *,
+    high_bit_depth: bool = False,
+) -> list[tuple[str, list[str]]]:
     """Build ordered ``(label, argv)`` FFmpeg decode commands with GPU acceleration and CPU fallback."""
-    ffmpeg = get_ffmpeg()
-    src = str(input_video)
-    out_tail = ["-fps_mode", "passthrough", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"]
-    cpu_cmd = [
-        ffmpeg, "-nostdin", "-y", "-flags2", "fast", "-i", src,
-        "-an", "-sn", "-dn",
-        "-vf", f"scale={FRAME_WIDTH}:{FRAME_HEIGHT}:flags=fast_bilinear",
-        *out_tail,
-    ]
-    if os.environ.get("AMVERGE_SCOUT_HWACCEL", "").strip() == "0":
-        return [("cpu", cpu_cmd)]
+    from ..infra.hw_decode import build_ffmpeg_decode_candidates
 
-    candidates: list[tuple[str, list[str]]] = []
-    if device == "cuda" and codec in NVDEC_CODECS and sys.platform in ("win32", "linux"):
-        candidates.append((
-            f"cuvid:{codec}",
-            [
-                ffmpeg, "-nostdin", "-y",
-                "-c:v", f"{codec}_cuvid", "-resize", "96x54",
-                "-i", src, "-an", "-sn", "-dn",
-                "-vf", f"scale={FRAME_WIDTH}:{FRAME_HEIGHT}:flags=fast_bilinear",
-                *out_tail,
-            ],
-        ))
-    elif sys.platform == "darwin":
-        candidates.append((
-            "videotoolbox",
-            [
-                ffmpeg, "-nostdin", "-y", "-hwaccel", "videotoolbox",
-                "-i", src, "-an", "-sn", "-dn",
-                "-vf", f"scale={FRAME_WIDTH}:{FRAME_HEIGHT}:flags=fast_bilinear",
-                *out_tail,
-            ],
-        ))
-    elif sys.platform.startswith("linux") and device != "cuda":
-        candidates.append((
-            "vaapi",
-            [
-                ffmpeg, "-nostdin", "-y",
-                "-hwaccel", "vaapi", "-hwaccel_output_format", "vaapi",
-                "-i", src, "-an", "-sn", "-dn",
-                "-vf", f"scale_vaapi=w=96:h=54,hwdownload,scale={FRAME_WIDTH}:{FRAME_HEIGHT}:flags=fast_bilinear",
-                *out_tail,
-            ],
-        ))
-
-    candidates.append(("cpu", cpu_cmd))
-    return candidates
+    return build_ffmpeg_decode_candidates(
+        input_video,
+        codec=codec,
+        target_w=96,
+        target_h=54,
+        high_bit_depth=high_bit_depth,
+        post_scale=f"scale={FRAME_WIDTH}:{FRAME_HEIGHT}:flags=fast_bilinear",
+        device_hint=device,
+        ffmpeg_exe=get_ffmpeg(),
+        hwaccel_env_var="AMVERGE_SCOUT_HWACCEL",
+        plat=sys.platform,
+    )
 
 
 def _open_ffmpeg_frame_stream(input_video: str | Path, codec: str | None, device: str, chunk_bytes: int):
@@ -419,13 +388,9 @@ def decode_and_detect_scenes(
     codec = probe_video_codec(input_video)
 
     emit_progress(20, "Loading TransNetV2 model...")
-    import torch
-    if device is None:
-        device = (
-            "cuda" if torch.cuda.is_available()
-            else "mps" if torch.backends.mps.is_available()
-            else "cpu"
-        )
+    from ..infra.hardware import detect_hardware_profile
+
+    device = detect_hardware_profile(device).torch_device
     model = get_transnet_model(device)
 
     chunk_frames = 256
@@ -807,16 +772,12 @@ def run_model_one_pass(
         )
 
     log("Running TransNetV2 one-pass inference...")
-    import torch
+    from ..infra.hardware import detect_hardware_profile
+
     num_frames = len(frames)
     stride = batch_size - overlap
 
-    if device is None:
-        device = (
-            "cuda" if torch.cuda.is_available()
-            else "mps" if torch.backends.mps.is_available()
-            else "cpu"
-        )
+    device = detect_hardware_profile(device).torch_device
 
     model = get_transnet_model(device)
     video_fps = probe_video_fps(input_file)

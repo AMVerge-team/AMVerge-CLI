@@ -252,98 +252,19 @@ def _scaled_ffmpeg_candidates(
     high_bit_depth: bool = False,
     ffmpeg_exe: Optional[str] = None,
 ) -> list[tuple[str, list[str]]]:
-    from ..infra.binaries import get_ffmpeg
+    from ..infra.hw_decode import build_ffmpeg_decode_candidates
 
-    ffmpeg = ffmpeg_exe or get_ffmpeg()
-    src = str(video_path)
-    out_tail = ["-fps_mode", "passthrough", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"]
-    cpu_cmd = [
-        ffmpeg,
-        "-nostdin",
-        "-y",
-        "-flags2",
-        "fast",
-        "-i",
-        src,
-        "-an",
-        "-sn",
-        "-dn",
-        "-vf",
-        f"scale={target_w}:{target_h}:flags=fast_bilinear",
-        *out_tail,
-    ]
-    if os.environ.get("AMVERGE_SCOUT_HWACCEL", "").strip() == "0":
-        return [("cpu", cpu_cmd)]
-
-    candidates: list[tuple[str, list[str]]] = []
-    skip_h264_10bit = codec == "h264" and high_bit_depth
-    if (
-        str(device).startswith("cuda")
-        and codec in NVDEC_CODECS
-        and not skip_h264_10bit
-        and sys.platform in ("win32", "linux")
-    ):
-        candidates.append((
-            f"cuvid:{codec}",
-            [
-                ffmpeg,
-                "-nostdin",
-                "-y",
-                "-c:v",
-                f"{codec}_cuvid",
-                "-resize",
-                f"{target_w}x{target_h}",
-                "-i",
-                src,
-                "-an",
-                "-sn",
-                "-dn",
-                *out_tail,
-            ],
-        ))
-    elif sys.platform == "darwin":
-        candidates.append((
-            "videotoolbox",
-            [
-                ffmpeg,
-                "-nostdin",
-                "-y",
-                "-hwaccel",
-                "videotoolbox",
-                "-i",
-                src,
-                "-an",
-                "-sn",
-                "-dn",
-                "-vf",
-                f"scale={target_w}:{target_h}:flags=fast_bilinear",
-                *out_tail,
-            ],
-        ))
-    elif sys.platform.startswith("linux") and not str(device).startswith("cuda"):
-        candidates.append((
-            "vaapi",
-            [
-                ffmpeg,
-                "-nostdin",
-                "-y",
-                "-hwaccel",
-                "vaapi",
-                "-hwaccel_output_format",
-                "vaapi",
-                "-i",
-                src,
-                "-an",
-                "-sn",
-                "-dn",
-                "-vf",
-                f"scale_vaapi=w={target_w}:h={target_h},hwdownload",
-                *out_tail,
-            ],
-        ))
-
-    candidates.append(("cpu", cpu_cmd))
-    return candidates
+    return build_ffmpeg_decode_candidates(
+        video_path,
+        codec=codec,
+        target_w=target_w,
+        target_h=target_h,
+        high_bit_depth=high_bit_depth,
+        device_hint=device,
+        ffmpeg_exe=ffmpeg_exe,
+        hwaccel_env_var="AMVERGE_SCOUT_HWACCEL",
+        plat=sys.platform,
+    )
 
 
 def _open_scaled_ffmpeg_stream(
@@ -474,11 +395,9 @@ def stream_detect_and_sample(
     if len(frame_pts) > 0:
         est_total_frames = len(frame_pts)
 
-    eff_device = device or (
-        "cuda" if torch.cuda.is_available()
-        else "mps" if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available()
-        else "cpu"
-    )
+    from ..infra.hardware import detect_hardware_profile
+
+    eff_device = detect_hardware_profile(device).torch_device
     model = transnet_model if transnet_model is not None else get_transnet_model(eff_device)
 
     target_w, target_h = compute_decode_target_size(

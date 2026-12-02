@@ -89,44 +89,19 @@ def is_available() -> bool:
 def resolve_device(preferred: str | None = None) -> str:
     """Pick a device, honouring an explicit choice when it is actually usable."""
     try:
-        import torch
+        from ..infra.hardware import detect_hardware_profile
+
+        return detect_hardware_profile(preferred).torch_device
     except ImportError as exc:
         raise SceneScoutModelUnavailable(
             "Scene Scout needs the AI extra. Install it with: pip install amverge[scout]"
         ) from exc
 
-    if preferred:
-        return preferred
-    if torch.cuda.is_available():
-        return "cuda"
-    if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
-        return "mps"
-    return "cpu"
 
+def _tune_cpu_threads() -> int:
+    from ..infra.hardware import tune_cpu_threads
 
-def _tune_cpu_threads() -> None:
-    import platform
-
-    import torch
-
-    cores = None
-    try:
-        import psutil
-
-        cores = psutil.cpu_count(logical=False)
-        if cores is None:
-            cores = os.cpu_count()
-    except Exception:
-        if platform.machine().lower() in ("x86_64", "amd64"):
-            cores = max(1, os.cpu_count() // 2)
-        else:
-            cores = os.cpu_count()
-
-    if cores:
-        try:
-            torch.set_num_threads(int(cores))
-        except Exception:
-            pass
+    return tune_cpu_threads(reserve_for_io=1)
 
 
 def is_model_loaded() -> bool:
@@ -136,39 +111,47 @@ def is_model_loaded() -> bool:
 
 def standby_model() -> bool:
     global _MODEL, _DEVICE
+    from ..infra.hardware import empty_device_cache, supports_discrete_standby
     from .cache import clear_embedding_cache
 
     clear_embedding_cache()
     with _LOAD_LOCK:
         if _MODEL is None:
             return False
-        import torch
         from ..infra.ipc import log
-        if _DEVICE == "cuda":
+
+        if supports_discrete_standby(_DEVICE):
             _MODEL = _MODEL.to("cpu")
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-            log("[diag] scene scout model moved to CPU standby")
+            empty_device_cache(_DEVICE)
+            log(f"[diag] scene scout model moved from {_DEVICE} to CPU standby")
+            return True
+        if _DEVICE == "mps":
+            empty_device_cache("mps")
+            log("[diag] scene scout cleared MPS cache for standby")
             return True
         return False
 
 
 def activate_model() -> bool:
     global _MODEL, _DEVICE
+    from ..infra.hardware import detect_hardware_profile, supports_discrete_standby
+
     with _LOAD_LOCK:
-        if _MODEL is None or _DEVICE != "cuda":
+        if _MODEL is None or not supports_discrete_standby(_DEVICE):
             return False
-        import torch
         from ..infra.ipc import log
-        if torch.cuda.is_available():
-            _MODEL = _MODEL.to("cuda")
-            log("[diag] scene scout model resumed on CUDA")
+
+        prof = detect_hardware_profile(_DEVICE)
+        if prof.torch_device == _DEVICE and _DEVICE != "cpu":
+            _MODEL = _MODEL.to(_DEVICE)
+            log(f"[diag] scene scout model resumed on {prof.backend} ({_DEVICE})")
             return True
         return False
 
 
 def unload_model() -> bool:
     global _MODEL, _PROCESSOR, _DEVICE
+    from ..infra.hardware import empty_device_cache
     from .cache import clear_embedding_cache
 
     clear_embedding_cache()
@@ -176,13 +159,13 @@ def unload_model() -> bool:
         if _MODEL is None and _PROCESSOR is None:
             return False
         import gc
-        import torch
         from ..infra.ipc import log
+
+        prev_device = _DEVICE
         _MODEL = None
         _PROCESSOR = None
         _DEVICE = None
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        empty_device_cache(prev_device)
         gc.collect()
         log("[diag] scene scout model unloaded")
         return True
@@ -309,8 +292,10 @@ def _load(device: str | None = None):
     global _MODEL, _PROCESSOR, _DEVICE, _ACTIVE_LOAD, _LAST_PROGRESS
 
     with _LOAD_LOCK:
-        if _MODEL is not None and (device is None or device == _DEVICE):
-            if _DEVICE == "cuda" and next(_MODEL.parameters()).device.type == "cpu":
+        if _MODEL is not None and (device is None or device == _DEVICE or resolve_device(device) == _DEVICE):
+            from ..infra.hardware import supports_discrete_standby
+
+            if supports_discrete_standby(_DEVICE) and next(_MODEL.parameters()).device.type == "cpu":
                 activate_model()
             return _MODEL, _PROCESSOR, _DEVICE
 
@@ -341,33 +326,36 @@ def _load(device: str | None = None):
                 hf_logging.disable_progress_bar()
             _emit_load_progress(28)
 
-            device_str = resolve_device(device)
+            from ..infra.hardware import (
+                detect_hardware_profile,
+                resolve_torch_dtype,
+                supports_discrete_standby,
+            )
 
-            if _MODEL is not None and (device is None or device == _DEVICE):
-                if device_str == "cuda" and next(_MODEL.parameters()).device.type == "cpu":
+            profile = detect_hardware_profile(device)
+            device_str = profile.torch_device
+
+            if _MODEL is not None and device_str == _DEVICE:
+                if supports_discrete_standby(_DEVICE) and next(_MODEL.parameters()).device.type == "cpu":
                     activate_model()
                 _emit_load_progress(100)
                 return _MODEL, _PROCESSOR, _DEVICE
 
-            if device_str == "cuda":
-                major, _ = torch.cuda.get_device_capability()
-                dtype = torch.float16 if major >= 7 else torch.float32
+            dtype = resolve_torch_dtype(profile.embed_dtype_name) or torch.float32
+            if profile.is_nvidia and profile.compute_capability and profile.compute_capability[0] >= 7:
                 try:
                     torch.backends.cuda.matmul.allow_tf32 = True
                     torch.backends.cudnn.benchmark = True
                 except Exception:
                     pass
-            elif device_str == "mps":
-                dtype = torch.float16
-            elif device_str == "xpu":
-                dtype = torch.bfloat16
-            else:
-                dtype = torch.float32
 
-            if device_str == "cpu":
+            if profile.backend == "cpu":
                 _tune_cpu_threads()
 
-            log(f"[diag] loading scene scout model on {device_str}...")
+            log(
+                f"[diag] loading scene scout model on {profile.backend} "
+                f"({profile.device_name}, device={device_str}, dtype={dtype})..."
+            )
 
             token = os.environ.get("HF_TOKEN") or None
             attn_impl = (
@@ -625,14 +613,15 @@ def _encode_frame_chunk(batch: list[np.ndarray], model, processor, device_str: s
 def _encode_with_oom_retry(batch: list[np.ndarray], model, processor, device_str: str, max_patches: int) -> np.ndarray:
     import torch
 
+    from ..infra.hardware import empty_device_cache
+
     try:
         return _encode_frame_chunk(batch, model, processor, device_str, max_patches)
     except RuntimeError as exc:
         is_oom = "out of memory" in str(exc).lower() or isinstance(exc, getattr(torch, "OutOfMemoryError", ()))
         if not is_oom or len(batch) <= 1:
             raise
-        if str(device_str).startswith("cuda") and torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        empty_device_cache(device_str)
         mid = len(batch) // 2
         return np.vstack([
             _encode_with_oom_retry(batch[:mid], model, processor, device_str, max_patches),

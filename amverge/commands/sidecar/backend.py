@@ -79,33 +79,25 @@ def backend(
             print(f"Install with: pip install amverge[ml]")
             raise SystemExit(1)
 
-        force_cpu = method.endswith("_cpu")
-        if force_cpu:
-            device = "cpu"
-        elif torch.cuda.is_available():
-            device = "cuda"
-        elif torch.backends.mps.is_available():
-            device = "mps"
-        else:
-            device = "cpu"
+        from ...core.infra.hardware import detect_hardware_profile
+
+        pref = "cpu" if method.endswith("_cpu") else None
+        prof = detect_hardware_profile(pref)
+        device = prof.torch_device
         use_cuda = device == "cuda"
         detector_tag = "transnet"
         detector_name = "run_model_one_pass"
 
         from ...core.detection.nelux_runtime import nelux_available
-        # nelux exists for nvdec; without cuda it is no better than the ffmpeg path
-        use_nelux = use_cuda and nelux_available()
-        if device == "cuda":
-            _gpu_name = torch.cuda.get_device_name(0)
-        elif device == "mps":
-            _gpu_name = "Apple GPU (MPS)"
-        else:
-            _gpu_name = "none"
+        # nelux exists for nvdec; only enable on genuine NVIDIA GPUs
+        use_nelux = prof.is_nvidia and nelux_available()
+        _gpu_name = prof.device_name if prof.backend != "cpu" else "none"
         log(
             f"[diag] scene backend via AMVerge CLI | torch={torch.__version__} "
-            f"cuda_available={torch.cuda.is_available()} "
-            f"mps_available={torch.backends.mps.is_available()} device={device} "
-            f"gpu={_gpu_name} nelux_available={use_nelux}"
+            f"backend={prof.backend} cuda_available={torch.cuda.is_available()} "
+            f"xpu_available={bool(getattr(torch, 'xpu', None) and torch.xpu.is_available())} "
+            f"mps_available={bool(getattr(torch.backends, 'mps', None) and torch.backends.mps.is_available())} "
+            f"device={device} gpu={_gpu_name} nelux_available={use_nelux}"
         )
 
     def _error_exit(error: Exception) -> None:
