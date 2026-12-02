@@ -321,9 +321,9 @@ def add(
     video: Path = typer.Argument(..., help="Video file to index", exists=True),
     database: str = typer.Option(..., "--db", help="Database name"),
     root: Optional[Path] = typer.Option(None, "--root", help="Scene Scout storage folder"),
-    device: Optional[str] = typer.Option(None, "--device", help="cuda, mps or cpu"),
+    device: Optional[str] = typer.Option(None, "--device", help="auto, cuda, xpu, mps or cpu"),
     max_patches: int = typer.Option(256, "--max-patches", help="Model patch budget"),
-    batch_size: int = typer.Option(16, "--batch-size", help="Frames per inference batch"),
+    batch_size: Optional[int] = typer.Option(None, "--batch-size", help="Frames per inference batch (auto-tuned by hardware when omitted)"),
     accurate: bool = typer.Option(False, "--accurate", help="Slower, more precise scene detection"),
     detector: str = typer.Option(
         "keyframe_detection",
@@ -438,7 +438,7 @@ def search(
     root: Optional[Path] = typer.Option(None, "--root", help="Scene Scout storage folder"),
     top_k: int = typer.Option(24, "--top-k", help="Maximum results"),
     threshold: float = typer.Option(-1.0, "--threshold", help="Minimum score, -1 disables"),
-    device: Optional[str] = typer.Option(None, "--device", help="cuda, mps or cpu"),
+    device: Optional[str] = typer.Option(None, "--device", help="auto, cuda, xpu, mps or cpu"),
     max_patches: int = typer.Option(256, "--max-patches", help="Model patch budget"),
     no_thumbnails: bool = typer.Option(False, "--no-thumbnails", help="Omit thumbnails from output"),
     flow_from: Optional[Path] = typer.Option(
@@ -575,17 +575,33 @@ def status(
     available = embedding.is_available()
     directory = resolve_root(root)
 
+    from ...core.infra.hardware import detect_hardware_profile
+    from ...core.infra.hw_decode import probe_decode_capabilities
+
     device = None
+    backend = None
+    device_name = None
     if available:
         try:
-            device = embedding.resolve_device()
+            prof = detect_hardware_profile()
+            device = prof.torch_device
+            backend = prof.backend
+            device_name = prof.device_name
         except Exception:
             device = None
+
+    try:
+        decode_backends = probe_decode_capabilities().available_labels()
+    except Exception:
+        decode_backends = []
 
     payload = {
         "modelAvailable": available,
         "modelVersion": embedding.model_version(),
         "device": device,
+        "backend": backend,
+        "deviceName": device_name,
+        "decodeBackends": decode_backends,
         "root": str(directory),
         "databaseCount": len(list_db_paths(root)),
     }
@@ -611,7 +627,7 @@ def status(
 @scout.command("daemon")
 def daemon(
     root: Optional[Path] = typer.Option(None, "--root", help="Scene Scout storage folder"),
-    device: Optional[str] = typer.Option(None, "--device", help="cuda, mps or cpu"),
+    device: Optional[str] = typer.Option(None, "--device", help="auto, cuda, xpu, mps or cpu"),
     idle_seconds: int = typer.Option(300, "--idle-seconds", help="Idle seconds before model standby"),
 ) -> None:
     from .daemon import run_daemon

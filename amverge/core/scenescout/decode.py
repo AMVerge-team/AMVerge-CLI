@@ -113,6 +113,13 @@ class ResizedCuvidDecoder:
             return None
         if _hw_device() != "cuda" or sys.platform not in ("win32", "linux"):
             return None
+        try:
+            from ..infra.hardware import detect_hardware_profile
+
+            if detect_hardware_profile().is_rocm:
+                return None
+        except Exception:
+            pass
         ctx = stream.codec_context
         codec_name = (ctx.name or "").lower()
         if codec_name not in _RESIZABLE_CUVID_CODECS:

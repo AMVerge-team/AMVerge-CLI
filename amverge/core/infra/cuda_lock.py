@@ -9,7 +9,8 @@ CUDA_FORWARD_LOCK = threading.RLock()
 
 
 def cuda_forward_guard(device: object):
-    """Return a lock around CUDA forward passes, or a no-op context on non-CUDA devices."""
-    if str(device).startswith("cuda"):
+    """Return a lock around discrete-GPU forward passes, or a no-op context on MPS/CPU."""
+    dev = str(device).strip().lower()
+    if dev.startswith(("cuda", "xpu")):
         return CUDA_FORWARD_LOCK
     return contextlib.nullcontext()
