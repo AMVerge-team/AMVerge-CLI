@@ -465,6 +465,43 @@ def compute_decode_target_size(
     return int(tw), int(th)
 
 
+def winning_row_for_scene(
+    raw_scores: np.ndarray,
+    scene_index: int,
+    smap: Optional[np.ndarray],
+) -> int:
+    """Return the matrix row index that achieved MaxSim for ``scene_index``."""
+    if smap is None:
+        return int(scene_index)
+    if len(smap) == 0 or len(raw_scores) == 0:
+        return 0
+    lo = int(np.searchsorted(smap, scene_index, side="left"))
+    if lo < len(smap) and int(smap[lo]) == scene_index:
+        hi = int(np.searchsorted(smap, scene_index, side="right"))
+        return lo + int(np.argmax(raw_scores[lo:hi]))
+    rows = np.flatnonzero(smap == scene_index)
+    if rows.size == 0:
+        return 0
+    return int(rows[int(np.argmax(raw_scores[rows]))])
+
+
+def extract_unit_vector(
+    blob: bytes,
+    dtype: str,
+    vector_count: int,
+    dim: int,
+    row_idx: int,
+) -> np.ndarray:
+    """Extract row ``row_idx`` from a packed embedding buffer as a unit-norm float32 1D vector."""
+    np_dtype = np.float16 if dtype == "float16" else np.float32
+    mat = np.frombuffer(blob, dtype=np_dtype).reshape(vector_count, dim)
+    vec = np.asarray(mat[row_idx], dtype=np.float32)
+    norm = float(np.linalg.norm(vec))
+    if norm > 1e-8 and abs(norm - 1.0) > 1e-4:
+        vec = vec / norm
+    return np.ascontiguousarray(vec, dtype=np.float32)
+
+
 __all__ = [
     "BLANK_DETAIL_THRESHOLD",
     "DEFAULT_PRESET",
@@ -474,6 +511,7 @@ __all__ = [
     "cluster_and_pool_scene",
     "compute_decode_target_size",
     "compute_naflex_target_size",
+    "extract_unit_vector",
     "pack_scene_map",
     "plan_scene_slots",
     "quantize_embeddings_fp16",
@@ -482,4 +520,5 @@ __all__ = [
     "score_av_frame_quality",
     "score_frame_quality",
     "select_opening_indices",
+    "winning_row_for_scene",
 ]

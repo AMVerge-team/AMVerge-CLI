@@ -208,6 +208,9 @@ class SearchOptions:
     skip_edges_ms: int = 0
     # when True, score only each scene's chronological opening vector (used by visual-only flow search)
     match_opening_only: bool = False
+    # when True, suppress near-identical repeated shots (e.g. OP/ED) and backfill up to top_k
+    hide_similar: bool = False
+    similar_threshold: float = 0.90
 
     def to_json(self) -> dict[str, Any]:
         return asdict(self)

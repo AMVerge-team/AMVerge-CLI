@@ -451,6 +451,8 @@ def search(
     ),
     include_unclear: bool = typer.Option(False, "--include-unclear", help="Keep scenes with unreadable motion"),
     skip_edges_ms: int = typer.Option(0, "--skip-edges-ms", help="Leave out scenes this close to their video's start or end"),
+    hide_similar: bool = typer.Option(False, "--hide-similar", help="Hide near-identical repeated shots such as openings or endings"),
+    similar_threshold: float = typer.Option(0.90, "--similar-threshold", help="Cosine similarity cutoff when hiding similar scenes"),
     as_json: bool = typer.Option(False, "--json", help="Output as JSON"),
 ) -> None:
     """Search indexed scenes by description, reference image, or a clip to continue."""
@@ -500,6 +502,8 @@ def search(
         start_subjects=start_subject,
         include_unclear=include_unclear,
         skip_edges_ms=max(0, skip_edges_ms),
+        hide_similar=hide_similar,
+        similar_threshold=similar_threshold,
     )
 
     flow_tags = None
