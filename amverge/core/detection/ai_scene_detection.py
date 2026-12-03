@@ -67,10 +67,14 @@ def get_transnet_model(device: str):
     """Return a cached ``TransNetV2`` instance on ``device`` (loaded once per process/device)."""
     global _TRANSNET_MODEL, _TRANSNET_DEVICE
     from transnetv2_pytorch import TransNetV2
+    from ..infra.hardware import set_active_torch_device
 
     with _TRANSNET_LOCK:
         if _TRANSNET_MODEL is not None and _TRANSNET_DEVICE == device:
             return _TRANSNET_MODEL
+        if _TRANSNET_MODEL is not None and _TRANSNET_DEVICE != device:
+            unload_transnet_model()
+        set_active_torch_device(device)
         with contextlib.redirect_stdout(sys.stderr):
             model = TransNetV2(device=device)
         model.eval()

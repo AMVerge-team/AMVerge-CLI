@@ -148,6 +148,64 @@ def test_tune_cpu_threads_and_empty_device_cache():
         t_mock.mps.empty_cache.assert_called_once()
 
 
+def test_multi_gpu_auto_ranking_and_env_override(monkeypatch):
+    from amverge.core.infra import hardware
+
+    t_multi = SimpleNamespace(
+        float16="float16",
+        bfloat16="bfloat16",
+        float32="float32",
+        version=SimpleNamespace(cuda="12.8", hip=None),
+        cuda=SimpleNamespace(
+            is_available=lambda: True,
+            device_count=lambda: 3,
+            get_device_name=lambda i: {
+                0: "AMD Radeon(TM) Graphics",
+                1: "NVIDIA GeForce RTX 3060",
+                2: "NVIDIA GeForce RTX 4090",
+            }[i],
+            get_device_capability=lambda i: {0: (7, 0), 1: (8, 6), 2: (8, 9)}[i],
+            get_device_properties=lambda i: SimpleNamespace(
+                total_memory={0: 512 * 1024**2, 1: 12 * 1024**3, 2: 24 * 1024**3}[i]
+            ),
+            set_device=mock.MagicMock(),
+            empty_cache=mock.MagicMock(),
+        ),
+        xpu=SimpleNamespace(is_available=lambda: False),
+        backends=SimpleNamespace(
+            mps=SimpleNamespace(is_available=lambda: False),
+            mkldnn=SimpleNamespace(is_available=lambda: True),
+        ),
+        cpu=SimpleNamespace(_is_amx_tile_supported=lambda: False),
+    )
+
+    with mock.patch.dict("sys.modules", {"torch": t_multi}):
+        devs = hardware.list_compute_devices()
+        assert [d.id for d in devs] == ["cuda:2", "cuda:1", "cuda:0", "cpu"]
+        assert devs[2].is_integrated is True
+
+        p_auto = hardware.detect_hardware_profile()
+        assert p_auto.torch_device == "cuda:2"
+        assert p_auto.device_index == 2
+
+        monkeypatch.setenv("AMVERGE_AI_DEVICE", "cuda:1")
+        p_env = hardware.detect_hardware_profile()
+        assert p_env.torch_device == "cuda:1"
+        assert p_env.device_index == 1
+
+        hardware.set_active_torch_device("cuda:1")
+        t_multi.cuda.set_device.assert_called_with(1)
+
+        # Missing index falls back cleanly to highest-ranked adapter
+        p_fallback = hardware.detect_hardware_profile("cuda:9")
+        assert p_fallback.torch_device == "cuda:2"
+        assert p_fallback.device_index == 2
+
+        monkeypatch.setenv("AMVERGE_AI_DEVICE", "cpu")
+        p_cpu = hardware.detect_hardware_profile()
+        assert p_cpu.backend == "cpu"
+
+
 def test_ffmpeg_decode_candidate_matrix_by_vendor_and_bitdepth():
     from amverge.core.infra.hw_decode import DecodeCapabilities, build_ffmpeg_decode_candidates
 

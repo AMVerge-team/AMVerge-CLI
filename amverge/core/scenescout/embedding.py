@@ -329,11 +329,13 @@ def _load(device: str | None = None):
             from ..infra.hardware import (
                 detect_hardware_profile,
                 resolve_torch_dtype,
+                set_active_torch_device,
                 supports_discrete_standby,
             )
 
             profile = detect_hardware_profile(device)
             device_str = profile.torch_device
+            set_active_torch_device(device_str)
 
             if _MODEL is not None and device_str == _DEVICE:
                 if supports_discrete_standby(_DEVICE) and next(_MODEL.parameters()).device.type == "cpu":
