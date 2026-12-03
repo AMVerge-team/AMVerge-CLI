@@ -1,5 +1,7 @@
+import io
 import math
 import numpy as np
+from PIL import Image, ImageDraw
 
 from amverge.core.scenescout import db as scoutdb
 from amverge.core.scenescout.search import search
@@ -11,17 +13,38 @@ def _unit(vec: list[float]) -> np.ndarray:
     return arr / np.linalg.norm(arr)
 
 
+def _webp_bytes(img: Image.Image) -> bytes:
+    buf = io.BytesIO()
+    img.convert("RGB").save(buf, format="WEBP", quality=75, method=0)
+    return buf.getvalue()
+
+
+def _make_pattern(seed: int, dark: bool = False) -> Image.Image:
+    rng = np.random.default_rng(seed)
+    base = tuple(int(x) for x in rng.integers(10, 45 if dark else 220, 3))
+    img = Image.new("RGB", (320, 180), base)
+    draw = ImageDraw.Draw(img)
+    for _ in range(10):
+        x0, y0 = int(rng.integers(0, 240)), int(rng.integers(0, 130))
+        x1, y1 = x0 + int(rng.integers(30, 80)), y0 + int(rng.integers(25, 50))
+        hi = 55 if dark else 255
+        draw.rectangle([x0, y0, x1, y1], fill=tuple(int(x) for x in rng.integers(0, hi, 3)))
+    return img
+
+
 def _insert_video_with_vectors(
     db_path,
     name: str,
     scenes_vectors: list[tuple[int, int, list[np.ndarray]]],
+    thumbnails: list[bytes | None] | None = None,
 ) -> None:
     video_id = scoutdb.upsert_video(db_path, name, 1.0, status="indexing")
     scene_rows = []
     flat_vecs = []
     scene_map = []
     for s_idx, (start_ms, end_ms, vecs) in enumerate(scenes_vectors):
-        scene_rows.append((s_idx, start_ms, end_ms, vecs[0].astype(np.float32).tobytes(), None))
+        thumb = thumbnails[s_idx] if thumbnails and s_idx < len(thumbnails) else None
+        scene_rows.append((s_idx, start_ms, end_ms, vecs[0].astype(np.float32).tobytes(), thumb))
         for v in vecs:
             flat_vecs.append(v.astype(np.float32))
             scene_map.append(s_idx)
@@ -157,6 +180,87 @@ def test_hide_similar_uses_winning_vector_in_multivector_scenes(tmp_path):
             (1000, 2000, [decoy, matched_beat]),
             (2000, 3000, [other_scene]),
         ],
+    )
+
+    hits = search(
+        query,
+        SearchOptions(
+            top_k=2,
+            include_thumbnails=False,
+            databases=[str(db)],
+            hide_similar=True,
+            similar_threshold=0.90,
+        ),
+    )
+    assert [h.scene_index for h in hits] == [0, 2]
+
+
+def test_hide_similar_stage2_hides_identical_and_keeps_visually_different_scenes(tmp_path):
+    db = scoutdb.create_database(str(tmp_path / "framecheck.scoutdb"))
+    query = _unit([1.0, 0.0, 0.0, 0.0])
+
+    # All 4 scenes have near-identical embeddings (>= 0.98 cosine with one another)
+    v0 = _unit([0.99, 0.14, 0.0, 0.0])
+    v1 = _unit([0.985, 0.17, 0.02, 0.0])
+    v2 = _unit([0.98, 0.19, 0.0, 0.02])
+    v3 = _unit([0.975, 0.21, 0.01, 0.01])
+
+    img_op = _make_pattern(10)
+    # 5px horizontal pan simulates slight temporal offset on the same OP frame
+    img_op_shifted = Image.fromarray(np.roll(np.asarray(img_op), 5, axis=1))
+    # Visually distinct scene + visually distinct dark scene
+    img_diff = _make_pattern(99)
+    img_dark_diff = _make_pattern(202, dark=True)
+
+    _insert_video_with_vectors(
+        db,
+        "ep.mkv",
+        [
+            (0, 1000, [v0]),
+            (1000, 2000, [v1]),
+            (2000, 3000, [v2]),
+            (3000, 4000, [v3]),
+        ],
+        thumbnails=[
+            _webp_bytes(img_op),
+            _webp_bytes(img_op_shifted),
+            _webp_bytes(img_diff),
+            _webp_bytes(img_dark_diff),
+        ],
+    )
+
+    hits = search(
+        query,
+        SearchOptions(
+            top_k=3,
+            include_thumbnails=False,
+            databases=[str(db)],
+            hide_similar=True,
+            similar_threshold=0.90,
+        ),
+    )
+    # Scene 1 is hidden (matches scene 0 both in embedding & frame), while scenes 2 and 3
+    # are kept because their thumbnails do not match scene 0 despite high embedding cosine.
+    assert [h.scene_index for h in hits] == [0, 2, 3]
+
+
+def test_hide_similar_stage2_rejects_two_different_dark_scenes_and_backfills(tmp_path):
+    db = scoutdb.create_database(str(tmp_path / "darkscenes.scoutdb"))
+    query = _unit([1.0, 0.0, 0.0, 0.0])
+
+    dark_a = _make_pattern(301, dark=True)
+    dark_b = _make_pattern(302, dark=True)
+    dark_a_clone = Image.fromarray(np.roll(np.asarray(dark_a), 4, axis=1))
+
+    v0 = _unit([0.99, 0.10, 0.0, 0.0])
+    v1 = _unit([0.985, 0.12, 0.0, 0.0])
+    v2 = _unit([0.98, 0.14, 0.0, 0.0])
+
+    _insert_video_with_vectors(
+        db,
+        "dark.mkv",
+        [(0, 1000, [v0]), (1000, 2000, [v1]), (2000, 3000, [v2])],
+        thumbnails=[_webp_bytes(dark_a), _webp_bytes(dark_a_clone), _webp_bytes(dark_b)],
     )
 
     hits = search(

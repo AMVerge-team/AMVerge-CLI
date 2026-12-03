@@ -502,16 +502,61 @@ def extract_unit_vector(
     return np.ascontiguousarray(vec, dtype=np.float32)
 
 
+FrameFingerprint = tuple[np.ndarray, Optional[np.ndarray]]
+THUMB_FP_SIZE: tuple[int, int] = (16, 16)
+
+
+def decode_thumbnail_fingerprint(blob: Optional[bytes]) -> Optional[FrameFingerprint]:
+    """Decode compressed thumbnail bytes into a normalized 16x16 RGB fingerprint."""
+    if not blob:
+        return None
+    try:
+        import io
+        from PIL import Image
+
+        with Image.open(io.BytesIO(blob)) as img:
+            resized = img.convert("RGB").resize(THUMB_FP_SIZE, Image.Resampling.BILINEAR)
+            rgb = np.asarray(resized, dtype=np.float32).reshape(-1) * np.float32(1.0 / 255.0)
+    except Exception:
+        return None
+
+    centered = rgb - np.float32(rgb.mean())
+    norm = float(np.linalg.norm(centered))
+    centered_unit = (centered / np.float32(norm)).astype(np.float32, copy=False) if norm > 1e-4 else None
+    return np.ascontiguousarray(rgb, dtype=np.float32), centered_unit
+
+
+def frame_fingerprint_similarity(fp_a: FrameFingerprint, fp_b: FrameFingerprint) -> float:
+    """Blend pixel L1 similarity and zero-mean Pearson correlation in [0.0, 1.0]."""
+    rgb_a, unit_a = fp_a
+    rgb_b, unit_b = fp_b
+    l1_sim = 1.0 - float(np.mean(np.abs(rgb_a - rgb_b)))
+    if unit_a is not None and unit_b is not None:
+        ncc = max(0.0, float(np.dot(unit_a, unit_b)))
+        return 0.5 * l1_sim + 0.5 * ncc
+    return l1_sim
+
+
+def frame_similarity_cutoff(similar_threshold: float) -> float:
+    """Derive the Stage 2 visual frame cutoff from ``similar_threshold``."""
+    return max(0.50, float(np.clip(similar_threshold, 0.50, 0.99)) - 0.05)
+
+
 __all__ = [
     "BLANK_DETAIL_THRESHOLD",
     "DEFAULT_PRESET",
+    "FrameFingerprint",
     "INDEXING_PRESETS",
     "PoolingConfig",
     "SAMPLING_STRATEGY_ADAPTIVE_V1",
+    "THUMB_FP_SIZE",
     "cluster_and_pool_scene",
     "compute_decode_target_size",
     "compute_naflex_target_size",
+    "decode_thumbnail_fingerprint",
     "extract_unit_vector",
+    "frame_fingerprint_similarity",
+    "frame_similarity_cutoff",
     "pack_scene_map",
     "plan_scene_slots",
     "quantize_embeddings_fp16",

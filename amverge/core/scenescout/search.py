@@ -8,7 +8,9 @@ timestamps, WebP/JPEG thumbnails, and motion tags only for the final ``top_k`` h
 from __future__ import annotations
 
 import base64
+from collections import OrderedDict
 import json
+import threading
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Optional
@@ -18,8 +20,21 @@ import numpy as np
 from . import db as scoutdb
 from . import motion as scoutmotion
 from .cache import CachedVideoEmbeddings, EMBEDDING_CACHE
-from .pooling import extract_unit_vector, reduce_maxsim, select_opening_indices, winning_row_for_scene
+from .pooling import (
+    FrameFingerprint,
+    decode_thumbnail_fingerprint,
+    extract_unit_vector,
+    frame_fingerprint_similarity,
+    frame_similarity_cutoff,
+    reduce_maxsim,
+    select_opening_indices,
+    winning_row_for_scene,
+)
 from .types import SceneHit, SearchOptions
+
+_THUMB_FP_MAX = 1024
+_THUMB_FP_LOCK = threading.Lock()
+_THUMB_FP_CACHE: OrderedDict[tuple[str, int, int, int, int], Optional[FrameFingerprint]] = OrderedDict()
 
 
 @dataclass
@@ -275,33 +290,101 @@ def _score_db_v4(
             ro_conn.close()
 
 
+def _fetch_thumbnail_fingerprint(
+    cand: _SearchCandidate,
+    ro_conns: dict[Path, Any],
+    stat_cache: dict[Path, tuple[int, int]],
+) -> Optional[FrameFingerprint]:
+    """Lazily read, decode, and cache a 16x16 frame fingerprint from ``scene_thumbnails``."""
+    sig = stat_cache.get(cand.db_path)
+    if sig is None:
+        try:
+            st = cand.db_path.stat()
+            sig = (int(st.st_mtime_ns), int(st.st_size))
+        except OSError:
+            sig = (0, 0)
+        stat_cache[cand.db_path] = sig
+
+    key = (_norm_path(str(cand.db_path)), sig[0], sig[1], cand.video_id, cand.scene_index)
+    with _THUMB_FP_LOCK:
+        if key in _THUMB_FP_CACHE:
+            _THUMB_FP_CACHE.move_to_end(key)
+            return _THUMB_FP_CACHE[key]
+
+    conn = ro_conns.get(cand.db_path)
+    if conn is None:
+        conn = scoutdb._open_strict_ro(cand.db_path)
+        conn.execute(f"PRAGMA mmap_size={scoutdb.MMAP_SIZE}")
+        ro_conns[cand.db_path] = conn
+
+    row = conn.execute(
+        """
+        SELECT t.thumbnail
+        FROM scenes s
+        LEFT JOIN scene_thumbnails t ON t.scene_id = s.id
+        WHERE s.video_id = ? AND s.scene_index = ?
+        LIMIT 1
+        """,
+        (cand.video_id, cand.scene_index),
+    ).fetchone()
+    fp = decode_thumbnail_fingerprint(row[0] if row else None)
+
+    with _THUMB_FP_LOCK:
+        _THUMB_FP_CACHE[key] = fp
+        _THUMB_FP_CACHE.move_to_end(key)
+        while len(_THUMB_FP_CACHE) > _THUMB_FP_MAX:
+            _THUMB_FP_CACHE.popitem(last=False)
+    return fp
+
+
 def _dedupe_similar_candidates(
     candidates: list[_SearchCandidate],
     top_k: int,
     q_dim: int,
     threshold: float,
 ) -> list[_SearchCandidate]:
-    """Greedy cosine-similarity NMS over sorted candidates, filling up to ``top_k``."""
-    cutoff = float(np.clip(threshold, 0.50, 0.99))
+    """2-stage greedy NMS over sorted candidates: embedding cosine gate then lazy frame verification."""
+    embed_cutoff = float(np.clip(threshold, 0.50, 0.99))
+    frame_cutoff = frame_similarity_cutoff(embed_cutoff)
     accepted_vecs = np.empty((top_k, q_dim), dtype=np.float32)
     n_acc = 0
     chosen: list[_SearchCandidate] = []
-    for cand in candidates:
-        vec = extract_unit_vector(
-            cand.ep.blob,
-            cand.ep.dtype,
-            cand.ep.vector_count,
-            cand.ep.dim,
-            cand.winning_row,
-        )
-        if n_acc > 0 and float(np.max(accepted_vecs[:n_acc] @ vec)) >= cutoff:
-            continue
-        accepted_vecs[n_acc] = vec
-        n_acc += 1
-        chosen.append(cand)
-        if n_acc >= top_k:
-            break
-    return chosen
+    ro_conns: dict[Path, Any] = {}
+    stat_cache: dict[Path, tuple[int, int]] = {}
+    try:
+        for cand in candidates:
+            vec = extract_unit_vector(
+                cand.ep.blob,
+                cand.ep.dtype,
+                cand.ep.vector_count,
+                cand.ep.dim,
+                cand.winning_row,
+            )
+            if n_acc > 0:
+                sims = accepted_vecs[:n_acc] @ vec
+                close_indices = np.flatnonzero(sims >= embed_cutoff)
+                if close_indices.size > 0:
+                    cand_fp = _fetch_thumbnail_fingerprint(cand, ro_conns, stat_cache)
+                    if cand_fp is None:
+                        continue
+                    order = close_indices[np.argsort(-sims[close_indices])]
+                    is_duplicate = False
+                    for idx in order:
+                        acc_fp = _fetch_thumbnail_fingerprint(chosen[int(idx)], ro_conns, stat_cache)
+                        if acc_fp is None or frame_fingerprint_similarity(cand_fp, acc_fp) >= frame_cutoff:
+                            is_duplicate = True
+                            break
+                    if is_duplicate:
+                        continue
+            accepted_vecs[n_acc] = vec
+            n_acc += 1
+            chosen.append(cand)
+            if n_acc >= top_k:
+                break
+        return chosen
+    finally:
+        for conn in ro_conns.values():
+            conn.close()
 
 
 def _hydrate_candidates(
