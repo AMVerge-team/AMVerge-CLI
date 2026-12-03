@@ -502,12 +502,12 @@ def extract_unit_vector(
     return np.ascontiguousarray(vec, dtype=np.float32)
 
 
-FrameFingerprint = tuple[np.ndarray, Optional[np.ndarray]]
-THUMB_FP_SIZE: tuple[int, int] = (16, 16)
+FrameFingerprint = tuple[np.ndarray, Optional[np.ndarray], Optional[np.ndarray]]
+THUMB_FP_SIZE: tuple[int, int] = (32, 18)
 
 
 def decode_thumbnail_fingerprint(blob: Optional[bytes]) -> Optional[FrameFingerprint]:
-    """Decode compressed thumbnail bytes into a normalized 16x16 RGB fingerprint."""
+    """Decode compressed thumbnail bytes into a normalized 32x18 RGB, luma-centered, and gradient fingerprint."""
     if not blob:
         return None
     try:
@@ -516,25 +516,34 @@ def decode_thumbnail_fingerprint(blob: Optional[bytes]) -> Optional[FrameFingerp
 
         with Image.open(io.BytesIO(blob)) as img:
             resized = img.convert("RGB").resize(THUMB_FP_SIZE, Image.Resampling.BILINEAR)
-            rgb = np.asarray(resized, dtype=np.float32).reshape(-1) * np.float32(1.0 / 255.0)
+            arr = np.asarray(resized, dtype=np.float32) * np.float32(1.0 / 255.0)
     except Exception:
         return None
 
-    centered = rgb - np.float32(rgb.mean())
+    rgb = np.ascontiguousarray(arr, dtype=np.float32)
+    centered = (arr - np.float32(arr.mean())).reshape(-1)
     norm = float(np.linalg.norm(centered))
     centered_unit = (centered / np.float32(norm)).astype(np.float32, copy=False) if norm > 1e-4 else None
-    return np.ascontiguousarray(rgb, dtype=np.float32), centered_unit
+
+    gx = np.diff(arr, axis=1).reshape(-1)
+    gy = np.diff(arr, axis=0).reshape(-1)
+    grad = np.concatenate((gx, gy))
+    gnorm = float(np.linalg.norm(grad))
+    grad_unit = (grad / np.float32(gnorm)).astype(np.float32, copy=False) if gnorm > 1e-4 else None
+    return rgb, centered_unit, grad_unit
 
 
 def frame_fingerprint_similarity(fp_a: FrameFingerprint, fp_b: FrameFingerprint) -> float:
-    """Blend pixel L1 similarity and zero-mean Pearson correlation in [0.0, 1.0]."""
-    rgb_a, unit_a = fp_a
-    rgb_b, unit_b = fp_b
-    l1_sim = 1.0 - float(np.mean(np.abs(rgb_a - rgb_b)))
-    if unit_a is not None and unit_b is not None:
-        ncc = max(0.0, float(np.dot(unit_a, unit_b)))
-        return 0.5 * l1_sim + 0.5 * ncc
-    return l1_sim
+    """Blend pixel L1, 90th-percentile local pixel agreement, Pearson NCC, and edge-gradient cosine."""
+    rgb_a, unit_a, grad_a = fp_a
+    rgb_b, unit_b, grad_b = fp_b
+    pix_diff = np.mean(np.abs(rgb_a - rgb_b), axis=-1).reshape(-1)
+    l1_sim = 1.0 - float(np.mean(pix_diff))
+    k = int(0.90 * (pix_diff.size - 1))
+    p90_sim = 1.0 - float(np.partition(pix_diff, k)[k])
+    ncc = max(0.0, float(np.dot(unit_a, unit_b))) if (unit_a is not None and unit_b is not None) else l1_sim
+    grad_cos = max(0.0, float(np.dot(grad_a, grad_b))) if (grad_a is not None and grad_b is not None) else l1_sim
+    return 0.25 * l1_sim + 0.25 * p90_sim + 0.25 * ncc + 0.25 * grad_cos
 
 
 def frame_similarity_cutoff(similar_threshold: float) -> float:

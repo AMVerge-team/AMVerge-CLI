@@ -274,3 +274,52 @@ def test_hide_similar_stage2_rejects_two_different_dark_scenes_and_backfills(tmp
         ),
     )
     assert [h.scene_index for h in hits] == [0, 2]
+
+
+def _make_striped_bg_pose(pose: str) -> Image.Image:
+    """Render two different character silhouettes on the exact same bright striped background."""
+    img = Image.new("RGB", (320, 180), (245, 225, 130))
+    draw = ImageDraw.Draw(img)
+    for x in range(0, 320, 64):
+        draw.rectangle([x, 0, x + 31, 180], fill=(235, 185, 70))
+    if pose == "stand":
+        # Two upright figures with raised right hands
+        draw.rectangle([50, 25, 105, 155], fill=(35, 75, 195))
+        draw.rectangle([195, 25, 250, 155], fill=(135, 85, 190))
+    else:
+        # Figures leaning sharply sideways/low across different columns
+        draw.rectangle([15, 75, 145, 140], fill=(35, 75, 195))
+        draw.rectangle([140, 65, 285, 135], fill=(135, 85, 190))
+    return img
+
+
+def test_hide_similar_stage2_keeps_different_poses_on_same_striped_background(tmp_path):
+    db = scoutdb.create_database(str(tmp_path / "samebg_poses.scoutdb"))
+    query = _unit([1.0, 0.0, 0.0, 0.0])
+
+    pose_a = _make_striped_bg_pose("stand")
+    pose_a_shifted = Image.fromarray(np.roll(np.asarray(pose_a), 3, axis=1))
+    pose_b = _make_striped_bg_pose("lean")
+
+    v0 = _unit([0.99, 0.10, 0.0, 0.0])
+    v1 = _unit([0.985, 0.12, 0.0, 0.0])
+    v2 = _unit([0.98, 0.14, 0.0, 0.0])
+
+    _insert_video_with_vectors(
+        db,
+        "op_poses.mkv",
+        [(0, 1000, [v0]), (1000, 2000, [v1]), (2000, 3000, [v2])],
+        thumbnails=[_webp_bytes(pose_a), _webp_bytes(pose_a_shifted), _webp_bytes(pose_b)],
+    )
+
+    hits = search(
+        query,
+        SearchOptions(
+            top_k=2,
+            include_thumbnails=False,
+            databases=[str(db)],
+            hide_similar=True,
+            similar_threshold=0.90,
+        ),
+    )
+    assert [h.scene_index for h in hits] == [0, 2]
