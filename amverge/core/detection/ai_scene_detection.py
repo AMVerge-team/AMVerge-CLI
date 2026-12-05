@@ -28,10 +28,16 @@ import numpy as np
 from ..infra.binaries import get_ffmpeg
 from ..infra.ipc import emit_progress, log
 from .nelux_runtime import _get_nelux_video_reader
-from ..video.probe_utils import probe_video_codec, probe_video_fps, probe_video_duration, probe_video_total_frames
+from ..video.probe_utils import (
+    probe_video_codec,
+    probe_video_duration,
+    probe_video_fps,
+    probe_video_frame_pts,
+    probe_video_total_frames,
+)
 
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
-from ..video.scene_utils import transnet_scenes_to_seconds
+from ..video.scene_utils import transnet_scenes_to_seconds_with_pts
 from ..transnet.transnet_constants import (
     FRAME_BYTES,
     FRAME_CHANNELS,
@@ -61,10 +67,14 @@ def get_transnet_model(device: str):
     """Return a cached ``TransNetV2`` instance on ``device`` (loaded once per process/device)."""
     global _TRANSNET_MODEL, _TRANSNET_DEVICE
     from transnetv2_pytorch import TransNetV2
+    from ..infra.hardware import set_active_torch_device
 
     with _TRANSNET_LOCK:
         if _TRANSNET_MODEL is not None and _TRANSNET_DEVICE == device:
             return _TRANSNET_MODEL
+        if _TRANSNET_MODEL is not None and _TRANSNET_DEVICE != device:
+            unload_transnet_model()
+        set_active_torch_device(device)
         with contextlib.redirect_stdout(sys.stderr):
             model = TransNetV2(device=device)
         model.eval()
@@ -80,12 +90,12 @@ def unload_transnet_model() -> bool:
         if _TRANSNET_MODEL is None:
             return False
         import gc
-        import torch
+        from ..infra.hardware import empty_device_cache
 
+        prev_device = _TRANSNET_DEVICE
         _TRANSNET_MODEL = None
         _TRANSNET_DEVICE = None
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        empty_device_cache(prev_device)
         gc.collect()
         return True
 
@@ -110,6 +120,27 @@ def _emit_loop_progress(
         emit_progress(max(current, last), f"{prefix} ({processed}/{_safe_total(total)} frames)")
         return max(current, last)
     return last
+
+
+def _default_window_batch(device: str) -> int:
+    dev = str(device).strip().lower()
+    if dev.startswith("mps"):
+        return 8
+    try:
+        from ..infra.hardware import detect_hardware_profile
+
+        return detect_hardware_profile(device).default_window_batch
+    except Exception:
+        return 4
+
+
+def _transnet_amp_dtype(device: str):
+    try:
+        from ..infra.hardware import detect_hardware_profile, resolve_torch_dtype
+
+        return resolve_torch_dtype(detect_hardware_profile(device).transnet_amp_dtype_name)
+    except Exception:
+        return None
 
 
 class _WindowedScorer:
@@ -142,12 +173,29 @@ class _WindowedScorer:
     ) -> None:
         self._model = model
         self._device = device
+        self._dev_type = "cuda" if str(device).startswith("cuda") else str(device).split(":")[0]
         self._window = window_size
         self._stride = stride
         self._pad = (window_size - stride) // 2
-        self._window_batch = window_batch if window_batch is not None else (8 if device == "cuda" else 4)
+        self._window_batch = window_batch if window_batch is not None else _default_window_batch(device)
+        self._amp_dtype = _transnet_amp_dtype(device)
+        self._pin_cuda = False
+        try:
+            from ..infra.hardware import detect_hardware_profile, tune_cpu_threads
+
+            prof = detect_hardware_profile(device)
+            if prof.is_nvidia:
+                import torch
+
+                torch.backends.cudnn.benchmark = True
+            elif prof.backend == "cpu":
+                tune_cpu_threads(reserve_for_io=1)
+        except Exception:
+            pass
         self._tail: np.ndarray = np.empty((0, FRAME_HEIGHT, FRAME_WIDTH, FRAME_CHANNELS), dtype=np.uint8)
         self._probs: list[np.ndarray] = []
+        self._drained_chunks = 0
+        self._emitted_count = 0
         self._count = 0
         self._last: np.ndarray | None = None
 
@@ -170,6 +218,17 @@ class _WindowedScorer:
         self._count += len(frames)
         self._drain(flush=False)
 
+    def push_batch_and_drain(self, frames: np.ndarray) -> np.ndarray:
+        """Feed frames and return only newly completed per-frame probabilities."""
+        self.push_batch(frames)
+        if len(self._probs) <= self._drained_chunks:
+            return np.empty(0, dtype=np.float32)
+        new_chunks = self._probs[self._drained_chunks :]
+        self._drained_chunks = len(self._probs)
+        out = np.concatenate(new_chunks).astype(np.float32, copy=False)
+        self._emitted_count += len(out)
+        return out
+
     def finish(self) -> np.ndarray:
         """Pad the tail, score the remainder, return one probability per frame."""
         if self._count == 0 or self._last is None:
@@ -186,14 +245,36 @@ class _WindowedScorer:
             probs = np.pad(probs, (0, self._count - len(probs)))
         return probs[: self._count].astype(np.float32, copy=False)
 
+    def finish_delta(self) -> np.ndarray:
+        """Finalize scoring and return only trailing probabilities not yet drained."""
+        full = self.finish()
+        tail = full[self._emitted_count :]
+        self._emitted_count = len(full)
+        self._drained_chunks = len(self._probs)
+        return tail
+
     def _score_windows(self, windows_arr: np.ndarray) -> None:
         import torch
 
-        tensor = torch.from_numpy(windows_arr).to(self._device)
-        with torch.inference_mode():
-            logits, _ = self._model(tensor)
-            preds = torch.sigmoid(logits)
-        preds_np = preds.detach().cpu().numpy()
+        from ..infra.cuda_lock import cuda_forward_guard
+
+        t = torch.from_numpy(windows_arr)
+        with cuda_forward_guard(self._device):
+            tensor = t.to(self._device)
+            with torch.inference_mode():
+                if self._amp_dtype is not None:
+                    try:
+                        with torch.amp.autocast(self._dev_type, dtype=self._amp_dtype):
+                            logits, _ = self._model(tensor)
+                            preds = torch.sigmoid(logits)
+                    except (RuntimeError, TypeError, NotImplementedError):
+                        self._amp_dtype = None
+                        logits, _ = self._model(tensor)
+                        preds = torch.sigmoid(logits)
+                else:
+                    logits, _ = self._model(tensor)
+                    preds = torch.sigmoid(logits)
+            preds_np = preds.float().detach().cpu().numpy()
         if preds_np.ndim == 3 and preds_np.shape[-1] == 1:
             preds_np = preds_np[..., 0]
         elif preds_np.ndim == 1:
@@ -236,56 +317,28 @@ def _scores_to_scenes(model, scores: np.ndarray, threshold: float) -> np.ndarray
     return model.predictions_to_scenes(scores, threshold=threshold)
 
 
-def _transnet_ffmpeg_candidates(input_video: str | Path, codec: str | None, device: str) -> list[tuple[str, list[str]]]:
+def _transnet_ffmpeg_candidates(
+    input_video: str | Path,
+    codec: str | None,
+    device: str,
+    *,
+    high_bit_depth: bool = False,
+) -> list[tuple[str, list[str]]]:
     """Build ordered ``(label, argv)`` FFmpeg decode commands with GPU acceleration and CPU fallback."""
-    ffmpeg = get_ffmpeg()
-    src = str(input_video)
-    out_tail = ["-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"]
-    cpu_cmd = [
-        ffmpeg, "-nostdin", "-y", "-flags2", "fast", "-i", src,
-        "-an", "-sn", "-dn",
-        "-vf", f"scale={FRAME_WIDTH}:{FRAME_HEIGHT}:flags=fast_bilinear",
-        *out_tail,
-    ]
-    if os.environ.get("AMVERGE_SCOUT_HWACCEL", "").strip() == "0":
-        return [("cpu", cpu_cmd)]
+    from ..infra.hw_decode import build_ffmpeg_decode_candidates
 
-    candidates: list[tuple[str, list[str]]] = []
-    if device == "cuda" and codec in NVDEC_CODECS and sys.platform in ("win32", "linux"):
-        candidates.append((
-            f"cuvid:{codec}",
-            [
-                ffmpeg, "-nostdin", "-y",
-                "-hwaccel", "cuda", "-c:v", f"{codec}_cuvid", "-resize", "96x54",
-                "-i", src, "-an", "-sn", "-dn",
-                "-vf", f"scale={FRAME_WIDTH}:{FRAME_HEIGHT}:flags=fast_bilinear",
-                *out_tail,
-            ],
-        ))
-    elif sys.platform == "darwin":
-        candidates.append((
-            "videotoolbox",
-            [
-                ffmpeg, "-nostdin", "-y", "-hwaccel", "videotoolbox",
-                "-i", src, "-an", "-sn", "-dn",
-                "-vf", f"scale={FRAME_WIDTH}:{FRAME_HEIGHT}:flags=fast_bilinear",
-                *out_tail,
-            ],
-        ))
-    elif sys.platform.startswith("linux") and device != "cuda":
-        candidates.append((
-            "vaapi",
-            [
-                ffmpeg, "-nostdin", "-y",
-                "-hwaccel", "vaapi", "-hwaccel_output_format", "vaapi",
-                "-i", src, "-an", "-sn", "-dn",
-                "-vf", f"scale_vaapi=w=96:h=54,hwdownload,scale={FRAME_WIDTH}:{FRAME_HEIGHT}:flags=fast_bilinear",
-                *out_tail,
-            ],
-        ))
-
-    candidates.append(("cpu", cpu_cmd))
-    return candidates
+    return build_ffmpeg_decode_candidates(
+        input_video,
+        codec=codec,
+        target_w=96,
+        target_h=54,
+        high_bit_depth=high_bit_depth,
+        post_scale=f"scale={FRAME_WIDTH}:{FRAME_HEIGHT}:flags=fast_bilinear",
+        device_hint=device,
+        ffmpeg_exe=get_ffmpeg(),
+        hwaccel_env_var="AMVERGE_SCOUT_HWACCEL",
+        plat=sys.platform,
+    )
 
 
 def _open_ffmpeg_frame_stream(input_video: str | Path, codec: str | None, device: str, chunk_bytes: int):
@@ -339,13 +392,9 @@ def decode_and_detect_scenes(
     codec = probe_video_codec(input_video)
 
     emit_progress(20, "Loading TransNetV2 model...")
-    import torch
-    if device is None:
-        device = (
-            "cuda" if torch.cuda.is_available()
-            else "mps" if torch.backends.mps.is_available()
-            else "cpu"
-        )
+    from ..infra.hardware import detect_hardware_profile
+
+    device = detect_hardware_profile(device).torch_device
     model = get_transnet_model(device)
 
     chunk_frames = 256
@@ -354,12 +403,22 @@ def decode_and_detect_scenes(
     log(f"[diag] TransNetV2 FFmpeg stream ({hw_label}, device={device})")
 
     chunk_queue: queue.Queue = queue.Queue(maxsize=16)
+    stop_reader = threading.Event()
+
+    def _put_chunk(val) -> bool:
+        while not stop_reader.is_set():
+            try:
+                chunk_queue.put(val, timeout=0.25)
+                return True
+            except queue.Full:
+                continue
+        return False
 
     def _reader() -> None:
         leftover = b""
         try:
             pending = first_chunk
-            while True:
+            while not stop_reader.is_set():
                 if not pending:
                     pending = process.stdout.read(chunk_bytes)
                     if not pending:
@@ -373,11 +432,12 @@ def decode_and_detect_scenes(
                 arr = np.frombuffer(buf[:usable], dtype=np.uint8).reshape(
                     -1, FRAME_HEIGHT, FRAME_WIDTH, FRAME_CHANNELS
                 ).copy()
-                chunk_queue.put(arr)
+                if not _put_chunk(arr):
+                    break
         except BaseException as exc:
-            chunk_queue.put(exc)
+            _put_chunk(exc)
         finally:
-            chunk_queue.put(None)
+            _put_chunk(None)
 
     reader_thread = threading.Thread(target=_reader, name="transnet-ffmpeg-reader", daemon=True)
     reader_thread.start()
@@ -386,14 +446,25 @@ def decode_and_detect_scenes(
     processed = 0
     last_progress = 19
     collected: list[np.ndarray] = []
+    last_chunk_at = time.monotonic()
 
     try:
         while True:
-            item = chunk_queue.get()
+            try:
+                item = chunk_queue.get(timeout=0.5)
+            except queue.Empty:
+                if not reader_thread.is_alive() and chunk_queue.empty():
+                    break
+                if (time.monotonic() - last_chunk_at) >= 60.0:
+                    raise TimeoutError(
+                        f"TransNetV2 FFmpeg stream ({hw_label}) stalled for 60.0s with no frames"
+                    )
+                continue
             if item is None:
                 break
             if isinstance(item, BaseException):
                 raise item
+            last_chunk_at = time.monotonic()
             if return_frames:
                 collected.append(item)
             scorer.push_batch(item)
@@ -402,16 +473,44 @@ def decode_and_detect_scenes(
                 processed, total_frames, 20, 30, "Decoding video (FFmpeg)...", last_progress
             )
     finally:
-        reader_thread.join(timeout=5.0)
+        stop_reader.set()
+        while True:
+            try:
+                chunk_queue.get_nowait()
+            except queue.Empty:
+                break
+        if process.poll() is None:
+            try:
+                process.terminate()
+            except Exception:
+                pass
         if process.stdout:
-            process.stdout.close()
-        process.wait()
+            try:
+                process.stdout.close()
+            except Exception:
+                pass
+        reader_thread.join(timeout=3.0)
+        try:
+            process.wait(timeout=3.0)
+        except subprocess.TimeoutExpired:
+            try:
+                process.kill()
+                process.wait(timeout=3.0)
+            except Exception:
+                pass
 
     emit_progress(50, f"Decoding video (FFmpeg)... ({processed}/{_safe_total(total_frames)})")
 
     scores_arr = scorer.finish()
     scenes_frames = _scores_to_scenes(model, scores_arr, threshold)
-    scenes_secs = transnet_scenes_to_seconds(scenes_frames, video_fps)
+    frame_pts = probe_video_frame_pts(input_video)
+    scenes_secs = transnet_scenes_to_seconds_with_pts(
+        scenes_frames,
+        video_fps,
+        frame_pts=frame_pts,
+        duration_sec=video_duration,
+        total_frames=processed,
+    )
 
     if return_frames:
         frames_arr = (
@@ -454,6 +553,7 @@ def decode_video_frames_ffmpeg(input_video: str | Path) -> np.ndarray:
         get_ffmpeg(), "-y",
         "-flags2", "fast",
         "-i", str(input_video),
+        "-fps_mode", "passthrough",
         "-pix_fmt", "rgb24",
         "-vf", f"scale={FRAME_WIDTH}:{FRAME_HEIGHT}:flags=fast_bilinear",
         "-f", "rawvideo",
@@ -676,16 +776,12 @@ def run_model_one_pass(
         )
 
     log("Running TransNetV2 one-pass inference...")
-    import torch
+    from ..infra.hardware import detect_hardware_profile
+
     num_frames = len(frames)
     stride = batch_size - overlap
 
-    if device is None:
-        device = (
-            "cuda" if torch.cuda.is_available()
-            else "mps" if torch.backends.mps.is_available()
-            else "cpu"
-        )
+    device = detect_hardware_profile(device).torch_device
 
     model = get_transnet_model(device)
     video_fps = probe_video_fps(input_file)
@@ -705,7 +801,15 @@ def run_model_one_pass(
     scenes_frames = _scores_to_scenes(model, final_scores, threshold)
     emit_progress(75, f"TransNetV2 complete ({num_frames}/{_safe_total(num_frames)} frames)")
 
-    scenes_secs = transnet_scenes_to_seconds(scenes_frames, video_fps)
+    frame_pts = probe_video_frame_pts(input_file)
+    video_duration = probe_video_duration(input_file)
+    scenes_secs = transnet_scenes_to_seconds_with_pts(
+        scenes_frames,
+        video_fps,
+        frame_pts=frame_pts,
+        duration_sec=video_duration,
+        total_frames=num_frames,
+    )
     return scenes_secs, scenes_frames
 
 

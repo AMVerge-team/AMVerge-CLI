@@ -182,6 +182,13 @@ def test_v3_to_v4_migration_preserves_scenes_thumbnails_and_scene_motion_fk(tmp_
         assert bconn.execute("PRAGMA user_version").fetchone()[0] == 3
         assert bconn.execute("SELECT COUNT(*) FROM scene_embeddings").fetchone()[0] == 2
 
+    # Upgraded v4 database stores float16 vectors + vector_count + scene_map
+    with sqlite3.connect(str(db_file)) as uconn:
+        ve_row = uconn.execute(
+            "SELECT scene_count, vector_count, dim, dtype, length(embeddings), scene_map FROM video_embeddings WHERE video_id = 1"
+        ).fetchone()
+        assert ve_row == (2, 2, 8, "float16", 2 * 8 * 2, None)
+
     hits = search(q, SearchOptions(databases=[str(db_file)], include_thumbnails=True))
     assert len(hits) == 2
     assert hits[0].scene_index == 0
@@ -312,7 +319,7 @@ def test_exclude_video_paths_and_lru_cache_lifecycle(tmp_path: Path):
     p2 = scoutdb.create_database("c2", root=tmp_path)
     for p in (p1, p2):
         v = scoutdb.upsert_video(p, "D:/Show/a.mkv", 1.0, status="completed")
-        scoutdb.insert_video_scenes(p, v, [(0, 1000)], np.ones((1, 8), dtype=np.float32))  # 32 bytes each
+        scoutdb.insert_video_scenes(p, v, [(0, 1000)], np.ones((1, 8), dtype=np.float32), dtype="float32")  # 32 bytes each
     from amverge.core.scenescout.search import _load_db_videos
 
     tiny_cache.get_or_load(p1, _load_db_videos)
@@ -320,7 +327,7 @@ def test_exclude_video_paths_and_lru_cache_lifecycle(tmp_path: Path):
     assert tiny_cache.used_bytes == 64
     p3 = scoutdb.create_database("c3", root=tmp_path)
     v3 = scoutdb.upsert_video(p3, "D:/Show/b.mkv", 1.0, status="completed")
-    scoutdb.insert_video_scenes(p3, v3, [(0, 1000)], np.ones((1, 8), dtype=np.float32))
+    scoutdb.insert_video_scenes(p3, v3, [(0, 1000)], np.ones((1, 8), dtype=np.float32), dtype="float32")
     tiny_cache.get_or_load(p3, _load_db_videos)
     assert tiny_cache.used_bytes <= 64
     assert tiny_cache.entry_count == 2
@@ -535,3 +542,67 @@ def test_upgrade_database_without_backup_skips_bak_file(tmp_path: Path):
     assert info.schema_version == 4
     assert bak is None
     assert not list(tmp_path.glob("*.bak"))
+
+
+def test_prerelease_v4_missing_multivec_columns_self_heals(tmp_path: Path):
+    db_file = tmp_path / "prerelease_v4.scoutdb"
+    q = _unit_vec(17)
+    with sqlite3.connect(str(db_file)) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE db_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE media_roots (root_path TEXT PRIMARY KEY, added_at TEXT NOT NULL);
+            CREATE TABLE preprocessing_configs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                model_id TEXT NOT NULL,
+                detector TEXT NOT NULL DEFAULT 'unknown',
+                sampling_strategy TEXT NOT NULL DEFAULT 'unknown',
+                sampling_config TEXT NOT NULL DEFAULT '{}'
+            );
+            CREATE TABLE processed_videos (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                filepath TEXT UNIQUE NOT NULL,
+                modified_at REAL NOT NULL,
+                status TEXT NOT NULL DEFAULT 'completed',
+                scene_count INTEGER NOT NULL DEFAULT 0,
+                config_id INTEGER
+            );
+            CREATE TABLE video_embeddings (
+                video_id INTEGER PRIMARY KEY,
+                scene_count INTEGER NOT NULL,
+                dim INTEGER NOT NULL,
+                dtype TEXT NOT NULL DEFAULT 'float32',
+                embeddings BLOB NOT NULL
+            );
+            CREATE TABLE scenes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                video_id INTEGER NOT NULL,
+                scene_index INTEGER NOT NULL,
+                start_time_ms INTEGER NOT NULL,
+                end_time_ms INTEGER NOT NULL
+            );
+            CREATE TABLE scene_thumbnails (
+                scene_id INTEGER PRIMARY KEY,
+                thumbnail BLOB NOT NULL
+            );
+            PRAGMA user_version = 4;
+            """
+        )
+        conn.execute("INSERT INTO processed_videos (id, filepath, modified_at, status, scene_count) VALUES (1, 'D:/ep.mkv', 1.0, 'completed', 1)")
+        conn.execute("INSERT INTO scenes (id, video_id, scene_index, start_time_ms, end_time_ms) VALUES (1, 1, 0, 0, 1000)")
+        conn.execute("INSERT INTO video_embeddings (video_id, scene_count, dim, dtype, embeddings) VALUES (1, 1, 8, 'float32', ?)", (q.tobytes(),))
+        conn.commit()
+
+    inspected = scoutdb.inspect_database_schema(db_file)
+    assert inspected["status"] == "ready"
+    assert inspected["needs_self_heal"] is True
+
+    scoutdb.open_database(db_file)
+    with sqlite3.connect(str(db_file)) as conn:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(video_embeddings)").fetchall()}
+        assert {"vector_count", "scene_map"}.issubset(cols)
+        assert conn.execute("SELECT vector_count, scene_map FROM video_embeddings WHERE video_id = 1").fetchone() == (1, None)
+
+    hits = search(q, SearchOptions(databases=[str(db_file)], include_thumbnails=False))
+    assert len(hits) == 1
+    assert hits[0].score == pytest.approx(1.0, abs=1e-4)

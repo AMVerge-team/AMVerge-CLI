@@ -84,11 +84,16 @@ def get_gpu_info() -> dict:
     """
     info: dict = {
         "torch_version": None,
+        "backend": "cpu",
         "cuda_available": False,
+        "rocm_available": False,
+        "xpu_available": False,
+        "mps_available": False,
         "cuda_version": None,
         "gpu_count": 0,
         "gpu_name": None,
         "vram_gb": 0.0,
+        "decode_backends": [],
         "transnetv2_available": False,
         "opencv_available": False,
         "rpc_available": False,
@@ -100,16 +105,35 @@ def get_gpu_info() -> dict:
 
     try:
         import torch
+        from .hardware import detect_hardware_profile
+
         info["torch_version"] = torch.__version__
         info["cuda_available"] = torch.cuda.is_available()
+        info["xpu_available"] = bool(getattr(torch, "xpu", None) and torch.xpu.is_available())
+        info["mps_available"] = bool(
+            getattr(torch.backends, "mps", None) and torch.backends.mps.is_available()
+        )
+        prof = detect_hardware_profile()
+        info["backend"] = prof.backend
+        info["rocm_available"] = prof.is_rocm
+        if prof.backend != "cpu":
+            info["gpu_name"] = prof.device_name
+            info["vram_gb"] = round(prof.vram_gb, 2)
         if torch.cuda.is_available():
-            info["cuda_version"] = torch.version.cuda
+            info["cuda_version"] = getattr(torch.version, "hip", None) or torch.version.cuda
             info["gpu_count"] = torch.cuda.device_count()
-            if torch.cuda.device_count() > 0:
-                info["gpu_name"] = torch.cuda.get_device_name(0)
-                props = torch.cuda.get_device_properties(0)
-                info["vram_gb"] = props.total_memory / (1024 ** 3)
+        elif info["xpu_available"]:
+            info["gpu_count"] = torch.xpu.device_count()
+        elif info["mps_available"]:
+            info["gpu_count"] = 1
     except ImportError:
+        pass
+
+    try:
+        from .hw_decode import probe_decode_capabilities
+
+        info["decode_backends"] = probe_decode_capabilities().available_labels()
+    except Exception:
         pass
 
     try:

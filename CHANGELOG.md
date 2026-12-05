@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.5.0
+
+- **Multi-vector embeddings & MaxSim search**: FP16 multi-vector embeddings in the Scene Scout schema v4, adaptive multi-vector pooling with per-frame quality scoring, and MaxSim late-interaction search over the packed per-video embedding matrices.
+- **Indexing quality presets**: `--quality instant|fast|balanced|thorough` on indexing, from single-frame instant indexing to adaptive multi-frame sampling with batched pooling (balanced by default).
+- **Faster indexing pipeline**: Single-pass fused TransNetV2 decode with adaptive frame sampling, batched GPU SigLIP 2 preprocessing, FP16 TransNetV2 inference, exact NaFlex frame sizing, NVDEC hardware resize in sparse Pass 2 sampling, optimized luma frame scoring with exact GPU batching, and asynchronous thumbnails.
+- **Hide similar scenes**: `--hide-similar` (and the daemon's `hide_similar`) drops repeated and near-duplicate scenes by embedding, verifies candidates with a lazy 32x18 edge and local-difference frame check, and backfills results up to top-k.
+- **Opening beat flow search**: `--flow-from` with `--flow-start-ms`/`--flow-end-ms` finds the scenes that flow out of a clip by matching its last frame.
+- **Multi-GPU selection**: `AMVERGE_AI_DEVICE` override, ranked compute device listing across CUDA/ROCm, XPU, MPS, and CPU with integrated-GPU detection, and `--json` output on the `gpu` command.
+- **Vendor-agnostic hardware profiles**: A hardware profile abstraction (CPU thread tuning, fast bf16 detection, RAM and VRAM budgets) so processing optimizations apply on NVIDIA, AMD, Intel, Apple Silicon, and CPU-only machines.
+- **Stability fixes**: Prevented VRAM overspill from multi-thread activation spikes, WDDM stalls, queue and FFmpeg deadlocks, and the dropped EOF sentinel deadlock, and added 60s FFmpeg stream stall detection with recovery.
+- **VFR & smart-cut fix**: Corrected TransNetV2 timestamp drift on variable-frame-rate sources by probing real packet presentation timestamps (cached), and stopped smart-cut frame bleed past cut boundaries.
+
 ## v1.4.0
 
 - **Scene Scout database schema v4**: Packed per-video embedding matrices (`video_embeddings`), normalized `scenes` and `scene_thumbnails` tables, media roots, content-fingerprint relinking, read-only schema inspection, automatic `.v3.bak` backups on upgrade, and WAL-aware in-memory embedding caching.

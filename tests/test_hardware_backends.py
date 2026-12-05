@@ -1,0 +1,287 @@
+from __future__ import annotations
+
+from types import SimpleNamespace
+from unittest import mock
+
+import numpy as np
+
+
+def _fake_torch(
+    *,
+    cuda: bool = False,
+    hip: str | None = None,
+    cap: tuple[int, int] = (8, 6),
+    cuda_mem_gb: float = 12.0,
+    xpu: bool = False,
+    xpu_mem_gb: float = 8.0,
+    mps: bool = False,
+    amx: bool = False,
+):
+    ns = SimpleNamespace()
+    ns.float16 = "float16"
+    ns.bfloat16 = "bfloat16"
+    ns.float32 = "float32"
+    ns.version = SimpleNamespace(cuda="12.8" if (cuda and not hip) else None, hip=hip)
+    ns.cuda = SimpleNamespace(
+        is_available=lambda: cuda,
+        get_device_name=lambda _idx=0: "AMD Radeon RX" if hip else "NVIDIA RTX",
+        get_device_capability=lambda _idx=0: cap,
+        get_device_properties=lambda _idx=0: SimpleNamespace(total_memory=int(cuda_mem_gb * 1024**3)),
+        empty_cache=mock.MagicMock(),
+    )
+    ns.xpu = SimpleNamespace(
+        is_available=lambda: xpu,
+        device_count=lambda: 1 if xpu else 0,
+        get_device_name=lambda _idx=0: "Intel Arc A770",
+        get_device_properties=lambda _idx=0: SimpleNamespace(total_memory=int(xpu_mem_gb * 1024**3)),
+        empty_cache=mock.MagicMock(),
+    )
+    ns.backends = SimpleNamespace(
+        mps=SimpleNamespace(is_available=lambda: mps),
+        mkldnn=SimpleNamespace(is_available=lambda: True),
+        cuda=SimpleNamespace(matmul=SimpleNamespace(allow_tf32=False)),
+        cudnn=SimpleNamespace(benchmark=False),
+    )
+    ns.mps = SimpleNamespace(empty_cache=mock.MagicMock())
+    ns.cpu = SimpleNamespace(_is_amx_tile_supported=lambda: amx)
+    ns.set_num_threads = mock.MagicMock()
+    return ns
+
+
+def test_hardware_profile_detection_and_overrides():
+    from amverge.core.infra import hardware
+
+    hardware.cpu_supports_fast_bf16.cache_clear()
+
+    # NVIDIA Turing+
+    t_nvidia = _fake_torch(cuda=True, cap=(8, 6), cuda_mem_gb=12.0)
+    with mock.patch.dict("sys.modules", {"torch": t_nvidia}):
+        p = hardware.detect_hardware_profile()
+        assert p.backend == "cuda"
+        assert p.torch_device == "cuda"
+        assert p.is_nvidia is True and p.is_rocm is False
+        assert p.embed_dtype_name == "float16"
+        assert p.transnet_amp_dtype_name == "float16"
+        assert p.default_embed_batch_size == 16
+        assert p.default_window_batch == 16
+        assert p.supports_discrete_standby is True
+
+        # Forced CPU override on GPU machine must stay CPU
+        p_cpu = hardware.detect_hardware_profile("cpu")
+        assert p_cpu.backend == "cpu"
+        assert p_cpu.torch_device == "cpu"
+        assert p_cpu.default_embed_batch_size == 4
+        assert p_cpu.default_window_batch == 4
+        assert p_cpu.embed_dtype_name == "float32"
+
+    # NVIDIA Pascal -> FP32
+    t_pascal = _fake_torch(cuda=True, cap=(6, 1), cuda_mem_gb=6.0)
+    with mock.patch.dict("sys.modules", {"torch": t_pascal}):
+        p = hardware.detect_hardware_profile()
+        assert p.backend == "cuda"
+        assert p.embed_dtype_name == "float32"
+        assert p.transnet_amp_dtype_name is None
+        assert p.default_embed_batch_size == 8
+        assert p.default_window_batch == 8
+
+    # AMD ROCm -> torch_device cuda, is_rocm=True, is_nvidia=False
+    t_rocm = _fake_torch(cuda=True, hip="6.2.0", cuda_mem_gb=16.0)
+    with mock.patch.dict("sys.modules", {"torch": t_rocm}):
+        p = hardware.detect_hardware_profile()
+        assert p.backend == "rocm"
+        assert p.torch_device == "cuda"
+        assert p.is_rocm is True and p.is_nvidia is False
+        assert p.embed_dtype_name == "float16"
+        assert p.transnet_amp_dtype_name == "float16"
+
+    # Intel XPU auto-detected -> BF16, VRAM-scaled batch
+    t_xpu = _fake_torch(xpu=True, xpu_mem_gb=16.0)
+    with mock.patch.dict("sys.modules", {"torch": t_xpu}):
+        p = hardware.detect_hardware_profile()
+        assert p.backend == "xpu"
+        assert p.torch_device == "xpu"
+        assert p.embed_dtype_name == "bfloat16"
+        assert p.transnet_amp_dtype_name == "bfloat16"
+        assert p.default_embed_batch_size == 16
+        assert p.default_window_batch == 16
+        assert p.supports_discrete_standby is True
+
+    # Apple Silicon MPS -> FP16 for both SigLIP2 and TransNetV2, unified memory
+    t_mps = _fake_torch(mps=True)
+    with mock.patch.dict("sys.modules", {"torch": t_mps}), \
+         mock.patch.object(hardware, "_system_ram_gb", return_value=24.0):
+        p = hardware.detect_hardware_profile()
+        assert p.backend == "mps"
+        assert p.torch_device == "mps"
+        assert p.embed_dtype_name == "float16"
+        assert p.transnet_amp_dtype_name == "float16"
+        assert p.default_embed_batch_size == 16
+        assert p.default_window_batch == 8
+        assert p.supports_discrete_standby is False
+
+    # Native BF16 CPU (AMX)
+    hardware.cpu_supports_fast_bf16.cache_clear()
+    t_amx = _fake_torch(amx=True)
+    with mock.patch.dict("sys.modules", {"torch": t_amx}):
+        p = hardware.detect_hardware_profile("cpu")
+        assert p.embed_dtype_name == "bfloat16"
+        assert p.transnet_amp_dtype_name == "bfloat16"
+    hardware.cpu_supports_fast_bf16.cache_clear()
+
+
+def test_tune_cpu_threads_and_empty_device_cache():
+    from amverge.core.infra import hardware
+
+    t_mock = _fake_torch(cuda=True, xpu=True, mps=True)
+    with mock.patch.dict("sys.modules", {"torch": t_mock}), \
+         mock.patch.object(hardware, "physical_cpu_count", return_value=8):
+        used = hardware.tune_cpu_threads(reserve_for_io=1)
+        assert used == 7
+        t_mock.set_num_threads.assert_called_with(7)
+
+    with mock.patch.dict("sys.modules", {"torch": t_mock}):
+        hardware.empty_device_cache("cuda")
+        t_mock.cuda.empty_cache.assert_called_once()
+        hardware.empty_device_cache("xpu")
+        t_mock.xpu.empty_cache.assert_called_once()
+        hardware.empty_device_cache("mps")
+        t_mock.mps.empty_cache.assert_called_once()
+
+
+def test_multi_gpu_auto_ranking_and_env_override(monkeypatch):
+    from amverge.core.infra import hardware
+
+    t_multi = SimpleNamespace(
+        float16="float16",
+        bfloat16="bfloat16",
+        float32="float32",
+        version=SimpleNamespace(cuda="12.8", hip=None),
+        cuda=SimpleNamespace(
+            is_available=lambda: True,
+            device_count=lambda: 3,
+            get_device_name=lambda i: {
+                0: "AMD Radeon(TM) Graphics",
+                1: "NVIDIA GeForce RTX 3060",
+                2: "NVIDIA GeForce RTX 4090",
+            }[i],
+            get_device_capability=lambda i: {0: (7, 0), 1: (8, 6), 2: (8, 9)}[i],
+            get_device_properties=lambda i: SimpleNamespace(
+                total_memory={0: 512 * 1024**2, 1: 12 * 1024**3, 2: 24 * 1024**3}[i]
+            ),
+            set_device=mock.MagicMock(),
+            empty_cache=mock.MagicMock(),
+        ),
+        xpu=SimpleNamespace(is_available=lambda: False),
+        backends=SimpleNamespace(
+            mps=SimpleNamespace(is_available=lambda: False),
+            mkldnn=SimpleNamespace(is_available=lambda: True),
+        ),
+        cpu=SimpleNamespace(_is_amx_tile_supported=lambda: False),
+    )
+
+    with mock.patch.dict("sys.modules", {"torch": t_multi}):
+        devs = hardware.list_compute_devices()
+        assert [d.id for d in devs] == ["cuda:2", "cuda:1", "cuda:0", "cpu"]
+        assert devs[2].is_integrated is True
+
+        p_auto = hardware.detect_hardware_profile()
+        assert p_auto.torch_device == "cuda:2"
+        assert p_auto.device_index == 2
+
+        monkeypatch.setenv("AMVERGE_AI_DEVICE", "cuda:1")
+        p_env = hardware.detect_hardware_profile()
+        assert p_env.torch_device == "cuda:1"
+        assert p_env.device_index == 1
+
+        hardware.set_active_torch_device("cuda:1")
+        t_multi.cuda.set_device.assert_called_with(1)
+
+        # Missing index falls back cleanly to highest-ranked adapter
+        p_fallback = hardware.detect_hardware_profile("cuda:9")
+        assert p_fallback.torch_device == "cuda:2"
+        assert p_fallback.device_index == 2
+
+        monkeypatch.setenv("AMVERGE_AI_DEVICE", "cpu")
+        p_cpu = hardware.detect_hardware_profile()
+        assert p_cpu.backend == "cpu"
+
+
+def test_ffmpeg_decode_candidate_matrix_by_vendor_and_bitdepth():
+    from amverge.core.infra.hw_decode import DecodeCapabilities, build_ffmpeg_decode_candidates
+
+    # 1. Windows NVIDIA: cuvid only + cpu fallback
+    caps_nv = DecodeCapabilities(True, False, True, False, False)
+    nv_cands = build_ffmpeg_decode_candidates(
+        "ep.mkv", codec="hevc", target_w=336, target_h=189, high_bit_depth=True,
+        device_hint="cuda", ffmpeg_exe="ffmpeg", caps=caps_nv, plat="win32",
+    )
+    assert [lbl for lbl, _ in nv_cands] == ["cuvid:hevc", "cpu"]
+
+    # 2. Windows Intel: qsv + d3d11va (8-bit), qsv-only (10-bit)
+    caps_intel = DecodeCapabilities(False, True, True, False, False)
+    intel_8bit = build_ffmpeg_decode_candidates(
+        "ep.mkv", codec="hevc", target_w=336, target_h=189, high_bit_depth=False,
+        device_hint="xpu", ffmpeg_exe="ffmpeg", caps=caps_intel, plat="win32",
+    )
+    assert [lbl for lbl, _ in intel_8bit] == ["qsv:hevc", "d3d11va", "cpu"]
+    assert any("scale_qsv=w=336:h=189" in str(tok) for tok in intel_8bit[0][1])
+
+    intel_10bit = build_ffmpeg_decode_candidates(
+        "ep.mkv", codec="hevc", target_w=336, target_h=189, high_bit_depth=True,
+        device_hint="xpu", ffmpeg_exe="ffmpeg", caps=caps_intel, plat="win32",
+    )
+    assert [lbl for lbl, _ in intel_10bit] == ["qsv:hevc", "cpu"]
+
+    # 3. Windows AMD (no cuvid, no qsv): d3d11va on 8-bit, CPU on 10-bit
+    caps_amd = DecodeCapabilities(False, False, True, False, False)
+    amd_8 = build_ffmpeg_decode_candidates(
+        "ep.mkv", codec="hevc", target_w=336, target_h=189, high_bit_depth=False,
+        device_hint="cpu", ffmpeg_exe="ffmpeg", caps=caps_amd, plat="win32",
+    )
+    amd_10 = build_ffmpeg_decode_candidates(
+        "ep.mkv", codec="hevc", target_w=336, target_h=189, high_bit_depth=True,
+        device_hint="cpu", ffmpeg_exe="ffmpeg", caps=caps_amd, plat="win32",
+    )
+    assert [lbl for lbl, _ in amd_8] == ["d3d11va", "cpu"]
+    assert [lbl for lbl, _ in amd_10] == ["cpu"]
+
+    # 4. Linux ROCm (device_hint='cuda', caps.has_nvidia_cuvid=False): vaapi, NEVER cuvid
+    caps_linux_amd = DecodeCapabilities(False, False, False, True, False)
+    rocm_cands = build_ffmpeg_decode_candidates(
+        "ep.mkv", codec="hevc", target_w=336, target_h=189, high_bit_depth=True,
+        device_hint="cuda", ffmpeg_exe="ffmpeg", caps=caps_linux_amd, plat="linux",
+    )
+    assert [lbl for lbl, _ in rocm_cands] == ["vaapi", "cpu"]
+
+    # 5. macOS VideoToolbox: scale_vt -> videotoolbox -> cpu
+    caps_mac = DecodeCapabilities(False, False, False, False, True)
+    mac_cands = build_ffmpeg_decode_candidates(
+        "ep.mkv", codec="hevc", target_w=336, target_h=189, high_bit_depth=True,
+        device_hint="mps", ffmpeg_exe="ffmpeg", caps=caps_mac, plat="darwin",
+    )
+    assert [lbl for lbl, _ in mac_cands] == ["videotoolbox:scale_vt", "videotoolbox", "cpu"]
+
+
+def test_transnet_windowed_scorer_mps_autocast_fallback():
+    from amverge.core.detection.ai_scene_detection import _WindowedScorer
+
+    class _RejectAmpModel:
+        def __init__(self):
+            self.calls = 0
+
+        def __call__(self, tensor):
+            import torch
+
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("autocast unsupported op on mock backend")
+            scores = tensor.float().mean(dim=(2, 3, 4)).unsqueeze(-1) / 255.0
+            return scores, None
+
+    model = _RejectAmpModel()
+    scorer = _WindowedScorer(model, "cpu", window_batch=2)
+    scorer._amp_dtype = scorer._amp_dtype or __import__("torch").float16
+    frames = np.zeros((130, 27, 48, 3), dtype=np.uint8)
+    probs = scorer.push_batch_and_drain(frames)
+    assert len(probs) == 100
+    assert scorer._amp_dtype is None

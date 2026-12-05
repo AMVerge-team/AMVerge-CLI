@@ -19,6 +19,7 @@ from functools import lru_cache
 from pathlib import Path
 
 import av
+import numpy as np
 
 from ..infra.binaries import get_ffprobe
 
@@ -223,3 +224,44 @@ def probe_video_rate(input_video: str | Path) -> Fraction | None:
     """
     _, _, _, _, _, rate = _cached_meta(input_video)
     return rate
+
+
+@lru_cache(maxsize=32)
+def _probe_video_frame_pts_cached(path_str: str, size: int, mtime_ns: int) -> np.ndarray:
+    del size, mtime_ns
+    try:
+        with av.open(path_str, options={"err_detect": "ignore_err"}) as container:
+            stream = next(iter(container.streams.video), None)
+            if stream is None or stream.time_base is None:
+                return np.empty(0, dtype=np.float64)
+            tb = float(stream.time_base)
+            pts_vals: list[float] = []
+            for packet in container.demux(stream):
+                ts = packet.pts if packet.pts is not None else packet.dts
+                if ts is None:
+                    continue
+                pts_vals.append(float(ts) * tb)
+            if not pts_vals:
+                return np.empty(0, dtype=np.float64)
+            arr = np.asarray(pts_vals, dtype=np.float64)
+            arr.sort()
+            arr -= arr[0]
+            arr.setflags(write=False)
+            return arr
+    except Exception:
+        return np.empty(0, dtype=np.float64)
+
+
+def probe_video_frame_pts(input_video: str | Path) -> np.ndarray:
+    """Return sorted 0-based presentation timestamps (seconds) for every video packet.
+
+    Demuxes container headers without decoding video frames, so VFR streams
+    preserve exact per-frame timing while costing only tens of milliseconds.
+    Returns an empty float64 array when packet timestamps cannot be read.
+    """
+    p = Path(input_video)
+    try:
+        st = p.stat()
+        return _probe_video_frame_pts_cached(str(p), st.st_size, st.st_mtime_ns)
+    except OSError:
+        return np.empty(0, dtype=np.float64)

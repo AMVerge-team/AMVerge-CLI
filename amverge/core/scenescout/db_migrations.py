@@ -139,12 +139,15 @@ def inspect_database_schema(path: str | Path) -> dict[str, Any]:
             "preprocessing_configs",
         }.issubset(tables)
         if has_v4_core:
+            ve_cols = _column_names(conn, "video_embeddings")
             needs_heal = (
                 uv != SCHEMA_VERSION
                 or "scene_embeddings" in tables
                 or "image_embeddings" in tables
                 or "scene_thumbnails" not in tables
                 or "media_roots" not in tables
+                or "vector_count" not in ve_cols
+                or "scene_map" not in ve_cols
             )
             return {
                 "status": "ready",
@@ -455,9 +458,11 @@ def _create_v4_tables(conn: sqlite3.Connection, tables: set[str]) -> None:
         CREATE TABLE IF NOT EXISTS video_embeddings (
             video_id INTEGER PRIMARY KEY,
             scene_count INTEGER NOT NULL,
+            vector_count INTEGER NOT NULL,
             dim INTEGER NOT NULL,
-            dtype TEXT NOT NULL DEFAULT 'float32',
+            dtype TEXT NOT NULL DEFAULT 'float16',
             embeddings BLOB NOT NULL,
+            scene_map BLOB,
             FOREIGN KEY (video_id) REFERENCES processed_videos(id) ON DELETE CASCADE
         )
         """,
@@ -490,6 +495,13 @@ def _create_v4_tables(conn: sqlite3.Connection, tables: set[str]) -> None:
         """,
     ):
         conn.execute(ddl)
+
+    ve_cols = _column_names(conn, "video_embeddings")
+    if "vector_count" not in ve_cols:
+        conn.execute("ALTER TABLE video_embeddings ADD COLUMN vector_count INTEGER")
+        conn.execute("UPDATE video_embeddings SET vector_count = scene_count WHERE vector_count IS NULL")
+    if "scene_map" not in ve_cols:
+        conn.execute("ALTER TABLE video_embeddings ADD COLUMN scene_map BLOB")
 
     if "processed_videos" not in tables:
         conn.execute(
@@ -595,16 +607,23 @@ def _migrate_scene_embeddings_to_v4(conn: sqlite3.Connection) -> None:
                 thumb_inserts.append((r_id, bytes(thumb)))
 
         if scene_inserts:
+            import numpy as np
+
+            from .pooling import quantize_embeddings_fp16
+
             conn.executemany(
                 "INSERT OR REPLACE INTO scenes (id, video_id, scene_index, start_time_ms, end_time_ms) VALUES (?, ?, ?, ?, ?)",
                 scene_inserts,
             )
+            f32_mat = np.frombuffer(b"".join(emb_blobs), dtype=np.float32).reshape(len(scene_inserts), dim)
+            fp16_mat = quantize_embeddings_fp16(f32_mat)
             conn.execute(
                 """
-                INSERT OR REPLACE INTO video_embeddings (video_id, scene_count, dim, dtype, embeddings)
-                VALUES (?, ?, ?, 'float32', ?)
+                INSERT OR REPLACE INTO video_embeddings
+                    (video_id, scene_count, vector_count, dim, dtype, embeddings, scene_map)
+                VALUES (?, ?, ?, ?, 'float16', ?, NULL)
                 """,
-                (vid, len(scene_inserts), dim, b"".join(emb_blobs)),
+                (vid, len(scene_inserts), len(scene_inserts), dim, fp16_mat.tobytes()),
             )
         if thumb_inserts:
             conn.executemany(
@@ -652,6 +671,7 @@ def migrate_database(path: str | Path) -> bool:
         if not tables.intersection({"processed_videos", "scenes", "scene_embeddings", "image_embeddings"}):
             raise ValueError(f"'{p.name}' is not a valid Scene Scout database (missing core tables).")
 
+        ve_cols = _column_names(conn, "video_embeddings") if "video_embeddings" in tables else set()
         already_v4 = (
             current_version == SCHEMA_VERSION
             and {
@@ -663,6 +683,7 @@ def migrate_database(path: str | Path) -> bool:
                 "preprocessing_configs",
                 "media_roots",
             }.issubset(tables)
+            and {"vector_count", "scene_map"}.issubset(ve_cols)
             and "scene_embeddings" not in tables
             and "image_embeddings" not in tables
         )

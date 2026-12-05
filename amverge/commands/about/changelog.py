@@ -7,6 +7,24 @@ from ...ui import banner, console
 
 
 _CLI_ENTRIES = [
+    ("v1.5.0", [
+        "Scene Scout: FP16 multi-vector embeddings with adaptive per-frame pooling and quality scoring, plus MaxSim late-interaction search over the packed embedding matrices",
+        "Scene Scout: --quality instant|fast|balanced|thorough indexing presets, balanced by default",
+        "Scene Scout indexing is faster: single-pass fused TransNetV2 decode with adaptive frame sampling, batched GPU SigLIP 2 preprocessing, FP16 TransNetV2, exact NaFlex frame sizing, NVDEC hardware resize in Pass 2, and async thumbnails",
+        "scout search --hide-similar (and the daemon's hide_similar) hides repeated and near-duplicate scenes by embedding with a lazy 32x18 edge/local-difference frame check, backfilling up to top-k",
+        "scout search --flow-from with --flow-start-ms / --flow-end-ms finds the scenes that flow out of a clip's last frame",
+        "AMVERGE_AI_DEVICE picks the AI device; compute devices are ranked across CUDA/ROCm, XPU, MPS, and CPU with integrated-GPU detection, and gpu --json emits them as JSON",
+        "Vendor-agnostic hardware profiles tune CPU threads, fast bf16, and RAM/VRAM budgets on NVIDIA, AMD, Intel, Apple Silicon, and CPU-only machines",
+        "Fixed VRAM overspill from multi-thread activation spikes, WDDM stalls, queue and FFmpeg deadlocks, and the dropped EOF sentinel deadlock; FFmpeg streams that stall for 60s are detected and recovered",
+        "Fixed TransNetV2 timestamp drift on variable-frame-rate sources (real packet PTS probing, cached) and smart-cut frame bleed past cut boundaries",
+    ]),
+    ("v1.4.0", [
+        "Scene Scout database schema v4: packed per-video embedding matrices, normalized scenes and scene_thumbnails tables, media roots, content-fingerprint relinking, read-only schema inspection, automatic .v3.bak backups on upgrade, and WAL-aware in-memory embedding caching",
+        "Faster TransNetV2 detection and scene sampling: accelerated AI scene detection and keyframe-aware frame sampling",
+        "Stream-copy export seeks include seek_origin and a 10ms epsilon so clip cuts land exactly",
+        "Scene Scout diagnostics surface underlying model download failures and log daemon/CLI search errors cleanly",
+        "Codebase modularization: the Scene Scout database, indexing, and export engine are split into isolated submodules",
+    ]),
     ("v1.3.4", [
         "Interpolation backward warping now uses the canonical hzwer/Practical-RIFE implementation, with SHA-256 verification hashes for all 19 interpolation models",
         "Removed the unpublished adore.pth from the upscale registry and made shufflecugan the default upscale model",

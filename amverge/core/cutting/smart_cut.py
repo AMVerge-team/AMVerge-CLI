@@ -25,7 +25,7 @@ from typing import Callable, Literal
 
 import av
 
-from ..export.params import frame_cut_args, frame_grid_range
+from ..export.params import GRID_TOLERANCE_SEC, frame_cut_args, frame_grid_range
 from ..infra.binaries import get_ffmpeg, get_ffprobe
 from ..video.probe_utils import probe_seek_origin, probe_video_rate
 from ..infra.ipc import emit_event, emit_progress, log
@@ -430,23 +430,31 @@ def split_exact_copy_scenes(
     copy: list[dict] = []
     reencode: list[dict] = []
     for pos, scene in enumerate(scenes):
-        frames = frame_grid_range(float(scene["start_sec"]), float(scene["end_sec"]), rate)
-        if frames is None:
-            reencode.append(scene)
-            continue
-        start, end = float(frames[0] / rate), float(frames[1] / rate)
-        try:
-            clip_start, clip_end = snap_range_to_keyframes(keyframes, start, end, rate=rate)
-        except ValueError:
-            reencode.append(scene)
-            continue
+        raw_start, raw_end = float(scene["start_sec"]), float(scene["end_sec"])
+        frames = frame_grid_range(raw_start, raw_end, rate)
+        if frames is not None:
+            start, end = float(frames[0] / rate), float(frames[1] / rate)
+            tol = half
+            try:
+                clip_start, clip_end = snap_range_to_keyframes(keyframes, start, end, rate=rate)
+            except ValueError:
+                reencode.append(scene)
+                continue
+        else:
+            start, end = raw_start, raw_end
+            tol = GRID_TOLERANCE_SEC
+            try:
+                clip_start, clip_end = snap_range_to_keyframes(keyframes, start, end, tolerance=tol)
+            except ValueError:
+                reencode.append(scene)
+                continue
 
-        start_exact = abs(clip_start - start) <= half
+        start_exact = abs(clip_start - start) <= tol
         if clip_end is None:
             # copies through eof, exact only for a last scene that ends there
-            end_exact = pos == len(scenes) - 1 and duration is not None and abs(duration - end) <= half
+            end_exact = pos == len(scenes) - 1 and duration is not None and abs(duration - end) <= tol
         else:
-            end_exact = abs(clip_end - end) <= half and not any(abs(clip_end - k) <= half for k in open_gop)
+            end_exact = abs(clip_end - end) <= tol and not any(abs(clip_end - k) <= half for k in open_gop)
 
         (copy if start_exact and end_exact else reencode).append(scene)
     return copy, reencode
@@ -475,10 +483,9 @@ def _encode_segment(
     """Re-encode exactly the frames in ``[start, end)``. On a constant frame
     grid the cut is a frame selection (see
     :func:`~amverge.core.export.params.frame_cut_args`), immune to the float
-    rounding of ``start``/``end``; off-grid (VFR) it falls back to plain
-    time-based seeking, resampled to the average rate so a scene that falls in a
-    gap between frames (a frozen screen recording) still gets the held frame
-    instead of a clip with no video."""
+    rounding of ``start``/``end``; off-grid (VFR) it uses a direct input-side
+    seek with ``-fps_mode passthrough`` and a 2 ms sub-frame safety epsilon on
+    ``-t`` so native VFR frame timing is preserved without pre-seek PTS shift."""
     rate = probe_video_rate(input_file)
     origin = probe_seek_origin(input_file)
     frames = frame_grid_range(start, end, rate)
@@ -489,12 +496,12 @@ def _encode_segment(
         out_args = [*cut.output_args, "-r", f"{rate.numerator}/{rate.denominator}", "-fps_mode", "cfr"]
         audio_chain = cut.audio_filters("asetpts=PTS-STARTPTS")
     else:
-        pre_seek = max(0.0, start - PRE_SEEK_OFFSET)
-        in_args = ["-ss", f"{pre_seek + float(origin):.9f}"] if pre_seek > 0.0 else []
-        out_args = ["-ss", f"{start - pre_seek:.9f}", "-t", f"{end - start:.9f}"]
+        seek_start = max(0.0, start + float(origin))
+        dur = end - start
+        cut_dur = dur - 0.002 if dur > 0.06 else dur
+        in_args = ["-ss", f"{seek_start:.6f}"] if seek_start > 0.0 else []
+        out_args = ["-t", f"{cut_dur:.6f}", "-fps_mode", "passthrough", "-enc_time_base:v", "demux"]
         audio_chain = "asetpts=PTS-STARTPTS"
-        if rate:
-            video_chain += f",fps={rate.numerator}/{rate.denominator}"
     ten_bit = _is_10bit(input_file)
 
     def _build_cmd(gpu: bool) -> list[str]:

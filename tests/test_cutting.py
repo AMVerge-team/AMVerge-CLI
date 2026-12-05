@@ -93,6 +93,13 @@ class TestSplitExactCopyScenes:
     def test_off_frame_grid_reencodes(self):
         assert self.split(self.scenes(0.0, 1.013, 2.0)) == ([], [0, 1])
 
+    def test_vfr_exact_keyframes_copy_while_off_keyframe_reencodes(self):
+        # Keyframes shifted +16ms off a 24fps grid (as happens after a 29.97fps OP)
+        kf = [0.0, 1.016, 2.016, 3.016]
+        assert self.split(self.scenes(0.0, 1.016, 2.016), keyframes=kf) == ([0, 1], [])
+        # A 13ms mismatch still exceeds the 1ms tolerance and re-encodes
+        assert self.split(self.scenes(0.0, 1.029, 2.016), keyframes=kf) == ([], [0, 1])
+
 
 @pytest.mark.media
 @pytest.mark.parametrize(("audio_codec", "expected"), [

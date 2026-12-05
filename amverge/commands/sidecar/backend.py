@@ -27,8 +27,17 @@ def backend(
     Emits IPC events to stderr and final JSON to stdout.
     """
     from ...core.detection.keyframe import detect_scenes_by_keyframe
-    from ...core.video.probe_utils import probe_video_duration, probe_video_fps, probe_video_dimensions
-    from ...core.video.scene_utils import scenes_to_objects, transnet_scenes_to_seconds
+    from ...core.video.probe_utils import (
+        probe_video_dimensions,
+        probe_video_duration,
+        probe_video_fps,
+        probe_video_frame_pts,
+    )
+    from ...core.video.scene_utils import (
+        scenes_to_objects,
+        transnet_scenes_to_seconds,
+        transnet_scenes_to_seconds_with_pts,
+    )
     from ...core.detection.short_scenes import merge_short_scenes
     from ...core.cutting.smart_cut import exact_copy_supported, run_two_phase_cuts, split_exact_copy_scenes
     from ...core.cutting.segmenter import run_ffmpeg_segment_streaming
@@ -70,33 +79,25 @@ def backend(
             print(f"Install with: pip install amverge[ml]")
             raise SystemExit(1)
 
-        force_cpu = method.endswith("_cpu")
-        if force_cpu:
-            device = "cpu"
-        elif torch.cuda.is_available():
-            device = "cuda"
-        elif torch.backends.mps.is_available():
-            device = "mps"
-        else:
-            device = "cpu"
+        from ...core.infra.hardware import detect_hardware_profile
+
+        pref = "cpu" if method.endswith("_cpu") else None
+        prof = detect_hardware_profile(pref)
+        device = prof.torch_device
         use_cuda = device == "cuda"
         detector_tag = "transnet"
         detector_name = "run_model_one_pass"
 
         from ...core.detection.nelux_runtime import nelux_available
-        # nelux exists for nvdec; without cuda it is no better than the ffmpeg path
-        use_nelux = use_cuda and nelux_available()
-        if device == "cuda":
-            _gpu_name = torch.cuda.get_device_name(0)
-        elif device == "mps":
-            _gpu_name = "Apple GPU (MPS)"
-        else:
-            _gpu_name = "none"
+        # nelux exists for nvdec; only enable on genuine NVIDIA GPUs
+        use_nelux = prof.is_nvidia and nelux_available()
+        _gpu_name = prof.device_name if prof.backend != "cpu" else "none"
         log(
             f"[diag] scene backend via AMVerge CLI | torch={torch.__version__} "
-            f"cuda_available={torch.cuda.is_available()} "
-            f"mps_available={torch.backends.mps.is_available()} device={device} "
-            f"gpu={_gpu_name} nelux_available={use_nelux}"
+            f"backend={prof.backend} cuda_available={torch.cuda.is_available()} "
+            f"xpu_available={bool(getattr(torch, 'xpu', None) and torch.xpu.is_available())} "
+            f"mps_available={bool(getattr(torch.backends, 'mps', None) and torch.backends.mps.is_available())} "
+            f"device={device} gpu={_gpu_name} nelux_available={use_nelux}"
         )
 
     def _error_exit(error: Exception) -> None:
@@ -184,8 +185,19 @@ def backend(
 
         input_video_duration = probe_video_duration(input_video)
         input_video_fps = probe_video_fps(input_video)
-        if cache_hit and not use_keyframe:
-            scenes_secs = transnet_scenes_to_seconds(scenes_frames, input_video_fps)
+        if cache_hit and not use_keyframe and len(scenes_frames) > 0:
+            frame_pts = probe_video_frame_pts(input_video)
+            last_frame = int(scenes_frames[-1, 1])
+            if len(frame_pts) > 0 and abs((last_frame + 1) - len(frame_pts)) <= 2:
+                scenes_secs = transnet_scenes_to_seconds_with_pts(
+                    scenes_frames,
+                    input_video_fps,
+                    frame_pts=frame_pts,
+                    duration_sec=input_video_duration,
+                )
+            elif len(frame_pts) == 0:
+                scenes_secs = transnet_scenes_to_seconds(scenes_frames, input_video_fps)
+            # else: legacy CFR VFR cache whose frame count != native packet count -> keep cached scenes_secs safely
         input_video_width, input_video_height = probe_video_dimensions(input_video)
         scenes = scenes_to_objects(scenes_secs=scenes_secs, scenes_frames=scenes_frames)
         # a few-frame scene stream-copies to a whole gop, so it plays far too fast

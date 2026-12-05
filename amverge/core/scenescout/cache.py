@@ -24,9 +24,11 @@ class CachedVideoEmbeddings:
     norm_filepath: str
     duration_ms: Optional[int]
     scene_count: int
+    vector_count: int
     dim: int
     dtype: str
     blob: bytes
+    scene_map: Optional[bytes] = None
 
 
 @dataclass
@@ -104,7 +106,7 @@ class EmbeddingCache:
                 self._used_bytes = max(0, self._used_bytes - cached.byte_cost)
 
         videos = loader(resolved)
-        byte_cost = sum(len(v.blob) for v in videos)
+        byte_cost = sum(len(v.blob) + (len(v.scene_map) if v.scene_map else 0) for v in videos)
 
         if self.max_bytes <= 0 or byte_cost > self.max_bytes:
             return videos

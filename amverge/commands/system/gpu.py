@@ -1,10 +1,29 @@
 from __future__ import annotations
 
+import json
+from typing import Annotated
+
+import typer
+
 from ...ui import banner, console, make_table
 
 
-def gpu() -> None:
+def gpu(
+    json_output: Annotated[bool, typer.Option("--json", help="Emit detected compute devices as JSON.")] = False,
+) -> None:
     """Show PyTorch, CUDA, and GPU diagnostics."""
+    if json_output:
+        from ...core.infra.hardware import list_compute_devices
+
+        devices = list_compute_devices(include_cpu=True)
+        recommended = devices[0].id if devices else "cpu"
+        payload = {
+            "recommended": recommended,
+            "devices": [d.to_dict() for d in devices],
+        }
+        print(json.dumps(payload, separators=(",", ":")))
+        return
+
     banner("gpu")
 
     t = make_table(

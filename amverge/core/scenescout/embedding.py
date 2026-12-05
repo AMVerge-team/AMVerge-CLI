@@ -89,44 +89,19 @@ def is_available() -> bool:
 def resolve_device(preferred: str | None = None) -> str:
     """Pick a device, honouring an explicit choice when it is actually usable."""
     try:
-        import torch
+        from ..infra.hardware import detect_hardware_profile
+
+        return detect_hardware_profile(preferred).torch_device
     except ImportError as exc:
         raise SceneScoutModelUnavailable(
             "Scene Scout needs the AI extra. Install it with: pip install amverge[scout]"
         ) from exc
 
-    if preferred:
-        return preferred
-    if torch.cuda.is_available():
-        return "cuda"
-    if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
-        return "mps"
-    return "cpu"
 
+def _tune_cpu_threads() -> int:
+    from ..infra.hardware import tune_cpu_threads
 
-def _tune_cpu_threads() -> None:
-    import platform
-
-    import torch
-
-    cores = None
-    try:
-        import psutil
-
-        cores = psutil.cpu_count(logical=False)
-        if cores is None:
-            cores = os.cpu_count()
-    except Exception:
-        if platform.machine().lower() in ("x86_64", "amd64"):
-            cores = max(1, os.cpu_count() // 2)
-        else:
-            cores = os.cpu_count()
-
-    if cores:
-        try:
-            torch.set_num_threads(int(cores))
-        except Exception:
-            pass
+    return tune_cpu_threads(reserve_for_io=1)
 
 
 def is_model_loaded() -> bool:
@@ -136,39 +111,47 @@ def is_model_loaded() -> bool:
 
 def standby_model() -> bool:
     global _MODEL, _DEVICE
+    from ..infra.hardware import empty_device_cache, supports_discrete_standby
     from .cache import clear_embedding_cache
 
     clear_embedding_cache()
     with _LOAD_LOCK:
         if _MODEL is None:
             return False
-        import torch
         from ..infra.ipc import log
-        if _DEVICE == "cuda":
+
+        if supports_discrete_standby(_DEVICE):
             _MODEL = _MODEL.to("cpu")
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-            log("[diag] scene scout model moved to CPU standby")
+            empty_device_cache(_DEVICE)
+            log(f"[diag] scene scout model moved from {_DEVICE} to CPU standby")
+            return True
+        if _DEVICE == "mps":
+            empty_device_cache("mps")
+            log("[diag] scene scout cleared MPS cache for standby")
             return True
         return False
 
 
 def activate_model() -> bool:
     global _MODEL, _DEVICE
+    from ..infra.hardware import detect_hardware_profile, supports_discrete_standby
+
     with _LOAD_LOCK:
-        if _MODEL is None or _DEVICE != "cuda":
+        if _MODEL is None or not supports_discrete_standby(_DEVICE):
             return False
-        import torch
         from ..infra.ipc import log
-        if torch.cuda.is_available():
-            _MODEL = _MODEL.to("cuda")
-            log("[diag] scene scout model resumed on CUDA")
+
+        prof = detect_hardware_profile(_DEVICE)
+        if prof.torch_device == _DEVICE and _DEVICE != "cpu":
+            _MODEL = _MODEL.to(_DEVICE)
+            log(f"[diag] scene scout model resumed on {prof.backend} ({_DEVICE})")
             return True
         return False
 
 
 def unload_model() -> bool:
     global _MODEL, _PROCESSOR, _DEVICE
+    from ..infra.hardware import empty_device_cache
     from .cache import clear_embedding_cache
 
     clear_embedding_cache()
@@ -176,13 +159,13 @@ def unload_model() -> bool:
         if _MODEL is None and _PROCESSOR is None:
             return False
         import gc
-        import torch
         from ..infra.ipc import log
+
+        prev_device = _DEVICE
         _MODEL = None
         _PROCESSOR = None
         _DEVICE = None
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        empty_device_cache(prev_device)
         gc.collect()
         log("[diag] scene scout model unloaded")
         return True
@@ -309,8 +292,10 @@ def _load(device: str | None = None):
     global _MODEL, _PROCESSOR, _DEVICE, _ACTIVE_LOAD, _LAST_PROGRESS
 
     with _LOAD_LOCK:
-        if _MODEL is not None and (device is None or device == _DEVICE):
-            if _DEVICE == "cuda" and next(_MODEL.parameters()).device.type == "cpu":
+        if _MODEL is not None and (device is None or device == _DEVICE or resolve_device(device) == _DEVICE):
+            from ..infra.hardware import supports_discrete_standby
+
+            if supports_discrete_standby(_DEVICE) and next(_MODEL.parameters()).device.type == "cpu":
                 activate_model()
             return _MODEL, _PROCESSOR, _DEVICE
 
@@ -341,24 +326,38 @@ def _load(device: str | None = None):
                 hf_logging.disable_progress_bar()
             _emit_load_progress(28)
 
-            device_str = resolve_device(device)
+            from ..infra.hardware import (
+                detect_hardware_profile,
+                resolve_torch_dtype,
+                set_active_torch_device,
+                supports_discrete_standby,
+            )
 
-            if _MODEL is not None and (device is None or device == _DEVICE):
-                if device_str == "cuda" and next(_MODEL.parameters()).device.type == "cpu":
+            profile = detect_hardware_profile(device)
+            device_str = profile.torch_device
+            set_active_torch_device(device_str)
+
+            if _MODEL is not None and device_str == _DEVICE:
+                if supports_discrete_standby(_DEVICE) and next(_MODEL.parameters()).device.type == "cpu":
                     activate_model()
                 _emit_load_progress(100)
                 return _MODEL, _PROCESSOR, _DEVICE
 
-            if device_str == "cuda":
-                major, _ = torch.cuda.get_device_capability()
-                dtype = torch.float16 if major >= 7 else torch.float32
-            else:
-                dtype = torch.float32
+            dtype = resolve_torch_dtype(profile.embed_dtype_name) or torch.float32
+            if profile.is_nvidia and profile.compute_capability and profile.compute_capability[0] >= 7:
+                try:
+                    torch.backends.cuda.matmul.allow_tf32 = True
+                    torch.backends.cudnn.benchmark = True
+                except Exception:
+                    pass
 
-            if device_str == "cpu":
+            if profile.backend == "cpu":
                 _tune_cpu_threads()
 
-            log(f"[diag] loading scene scout model on {device_str}...")
+            log(
+                f"[diag] loading scene scout model on {profile.backend} "
+                f"({profile.device_name}, device={device_str}, dtype={dtype})..."
+            )
 
             token = os.environ.get("HF_TOKEN") or None
             attn_impl = (
@@ -420,6 +419,95 @@ def _extract_features(output):
     return output[0]
 
 
+def _batch_preprocess_fast(
+    frames: list[np.ndarray],
+    processor,
+    max_num_patches: int | None,
+    device: str,
+    model_dtype,
+) -> dict | None:
+    """Vectorized batched preprocessing bypassing per-image PIL + CPU resize loops.
+
+    Returns ``None`` when inputs have mixed resolutions or a mocked/custom
+    processor does not expose SigLIP2 image-processor metadata.
+    """
+    if not frames:
+        return None
+    first = frames[0]
+    if not isinstance(first, np.ndarray) or first.ndim != 3 or first.shape[2] != 3:
+        return None
+    h, w, _c = first.shape
+    if any(not isinstance(f, np.ndarray) or f.shape != (h, w, 3) for f in frames[1:]):
+        return None
+
+    ip = getattr(processor, "image_processor", None)
+    if ip is None:
+        return None
+    patch_size = getattr(ip, "patch_size", None)
+    if not isinstance(patch_size, int) or patch_size <= 0:
+        return None
+    rescale_factor = float(getattr(ip, "rescale_factor", 1.0 / 255.0))
+    mean = getattr(ip, "image_mean", (0.5, 0.5, 0.5))
+    std = getattr(ip, "image_std", (0.5, 0.5, 0.5))
+    do_rescale = bool(getattr(ip, "do_rescale", True))
+    do_normalize = bool(getattr(ip, "do_normalize", True))
+    do_resize = bool(getattr(ip, "do_resize", True))
+    mp = int(max_num_patches) if max_num_patches is not None else int(getattr(ip, "max_num_patches", 256))
+
+    import torch
+    import torch.nn.functional as F
+
+    from .pooling import compute_naflex_target_size
+
+    arr = np.stack(frames, axis=0)
+    t = torch.from_numpy(arr).to(device)
+
+    # (B, H, W, 3) uint8 -> (B, 3, H, W) float32
+    x = t.permute(0, 3, 1, 2).contiguous().to(torch.float32)
+
+    if do_resize:
+        tw, th = compute_naflex_target_size(w, h, max_patches=mp, patch_size=patch_size)
+        if (h, w) != (th, tw):
+            x = F.interpolate(x, size=(th, tw), mode="bilinear", align_corners=False, antialias=True)
+    else:
+        tw, th = w, h
+
+    if th % patch_size != 0 or tw % patch_size != 0:
+        return None
+
+    if do_rescale:
+        x = x * rescale_factor
+    if do_normalize:
+        mean_t = torch.tensor(mean, dtype=torch.float32, device=x.device).view(1, -1, 1, 1)
+        std_t = torch.tensor(std, dtype=torch.float32, device=x.device).view(1, -1, 1, 1)
+        x = (x - mean_t) / std_t
+
+    ph = th // patch_size
+    pw = tw // patch_size
+    n_patches = ph * pw
+    if n_patches > mp:
+        return None
+
+    b = x.shape[0]
+    patches = (
+        x.reshape(b, 3, ph, patch_size, pw, patch_size)
+        .permute(0, 2, 4, 3, 5, 1)
+        .reshape(b, n_patches, patch_size * patch_size * 3)
+    ).to(model_dtype)
+
+    mask = torch.ones((b, mp), dtype=torch.long, device=x.device)
+    if n_patches < mp:
+        patches = F.pad(patches, (0, 0, 0, mp - n_patches))
+        mask[:, n_patches:] = 0
+
+    spatial = torch.tensor([[ph, pw]] * b, dtype=torch.long, device=x.device)
+    return {
+        "pixel_values": patches,
+        "pixel_attention_mask": mask,
+        "spatial_shapes": spatial,
+    }
+
+
 def _encode_images(images, model, processor, device, max_num_patches=None):
     """Preprocess and encode one batch of images. Rows are NOT normalised yet."""
     import torch
@@ -433,7 +521,7 @@ def _encode_images(images, model, processor, device, max_num_patches=None):
     if "pixel_values" in inputs and inputs["pixel_values"].is_floating_point():
         inputs["pixel_values"] = inputs["pixel_values"].to(model.dtype)
 
-    with torch.no_grad():
+    with torch.inference_mode():
         return _extract_features(model.get_image_features(**inputs))
 
 
@@ -449,24 +537,28 @@ def embed_text(query: str, *, device: str | None = None, max_patches: int = 256)
     """
     import torch
 
+    from ..infra.cuda_lock import cuda_forward_guard
+
     model, processor, device_str = _load(device)
 
-    inputs = processor(
-        text=[query.lower()],
-        return_tensors="pt",
-        padding="max_length",
-        max_length=64,
-    ).to(device_str)
+    with cuda_forward_guard(device_str):
+        inputs = processor(
+            text=[query.lower()],
+            return_tensors="pt",
+            padding="max_length",
+            max_length=64,
+        ).to(device_str)
 
-    with torch.no_grad():
-        features = _extract_features(model.get_text_features(**inputs))
+        with torch.inference_mode():
+            features = _extract_features(model.get_text_features(**inputs))
 
-    return (
-        _normalize(features)
-        .cpu()
-        .numpy()
-        .astype(np.float32)[0]
-    )
+        return (
+            _normalize(features)
+            .float()
+            .cpu()
+            .numpy()
+            .astype(np.float32)[0]
+        )
 
 
 def embed_image(image_path: str, *, device: str | None = None, max_patches: int = 256) -> np.ndarray:
@@ -478,21 +570,65 @@ def embed_image(image_path: str, *, device: str | None = None, max_patches: int 
     """
     from PIL import Image
 
+    from ..infra.cuda_lock import cuda_forward_guard
+
     model, processor, device_str = _load(device)
 
     with Image.open(image_path) as image:
         pil_image = image.convert("RGB")
 
-    features = _encode_images(
-        [pil_image], model, processor, device_str, max_num_patches=max_patches
-    )
+    with cuda_forward_guard(device_str):
+        features = _encode_images(
+            [pil_image], model, processor, device_str, max_num_patches=max_patches
+        )
 
-    return (
-        _normalize(features)
-        .cpu()
-        .numpy()
-        .astype(np.float32)[0]
-    )
+        return (
+            _normalize(features)
+            .float()
+            .cpu()
+            .numpy()
+            .astype(np.float32)[0]
+        )
+
+
+def _encode_frame_chunk(batch: list[np.ndarray], model, processor, device_str: str, max_patches: int) -> np.ndarray:
+    """Encode one chunk of RGB ndarrays using GPU preprocessing when uniform, else PIL fallback."""
+    import torch
+
+    from ..infra.cuda_lock import cuda_forward_guard
+
+    with cuda_forward_guard(device_str):
+        fast_inputs = _batch_preprocess_fast(batch, processor, max_patches, device_str, model.dtype)
+        if fast_inputs is not None:
+            with torch.inference_mode():
+                features = _extract_features(model.get_image_features(**fast_inputs))
+            return _normalize(features).float().cpu().numpy().astype(np.float32)
+
+    from PIL import Image
+
+    images = [Image.fromarray(f) for f in batch]
+    with cuda_forward_guard(device_str):
+        features = _encode_images(images, model, processor, device_str, max_num_patches=max_patches)
+        return _normalize(features).float().cpu().numpy().astype(np.float32)
+
+
+def _encode_with_oom_retry(batch: list[np.ndarray], model, processor, device_str: str, max_patches: int) -> np.ndarray:
+    import torch
+
+    from ..infra.hardware import empty_device_cache
+
+    try:
+        return _encode_frame_chunk(batch, model, processor, device_str, max_patches)
+    except RuntimeError as exc:
+        is_oom = "out of memory" in str(exc).lower() or isinstance(exc, getattr(torch, "OutOfMemoryError", ()))
+        if not is_oom or len(batch) <= 1:
+            raise
+        empty_device_cache(device_str)
+        mid = len(batch) // 2
+        return np.vstack([
+            _encode_with_oom_retry(batch[:mid], model, processor, device_str, max_patches),
+            _encode_with_oom_retry(batch[mid:], model, processor, device_str, max_patches),
+        ])
 
 
 def embed_frames(frames: list[np.ndarray], *, device: str | None = None,
@@ -521,8 +657,6 @@ def embed_frames(frames: list[np.ndarray], *, device: str | None = None,
     """
     import gc
 
-    from PIL import Image
-
     model, processor, device_str = _load(device)
 
     if not frames:
@@ -531,12 +665,7 @@ def embed_frames(frames: list[np.ndarray], *, device: str | None = None,
     rows = []
     for start in range(0, len(frames), batch_size):
         batch = frames[start : start + batch_size]
-        images = [Image.fromarray(f) for f in batch]
-
-        features = _encode_images(
-            images, model, processor, device_str, max_num_patches=max_patches
-        )
-        batch_vecs = _normalize(features).cpu().numpy().astype(np.float32)
+        batch_vecs = _encode_with_oom_retry(batch, model, processor, device_str, max_patches)
         rows.append(batch_vecs)
 
         done = min(start + len(batch), len(frames))
@@ -544,7 +673,7 @@ def embed_frames(frames: list[np.ndarray], *, device: str | None = None,
             on_progress(done, len(frames))
 
         if device_str == "cpu":
-            del features, batch_vecs
+            del batch_vecs
             gc.collect()
 
     return np.vstack(rows)

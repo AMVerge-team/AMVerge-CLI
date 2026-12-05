@@ -8,7 +8,10 @@ timestamps, WebP/JPEG thumbnails, and motion tags only for the final ``top_k`` h
 from __future__ import annotations
 
 import base64
+from collections import OrderedDict
 import json
+import threading
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Optional
 
@@ -17,7 +20,34 @@ import numpy as np
 from . import db as scoutdb
 from . import motion as scoutmotion
 from .cache import CachedVideoEmbeddings, EMBEDDING_CACHE
+from .pooling import (
+    FrameFingerprint,
+    decode_thumbnail_fingerprint,
+    extract_unit_vector,
+    frame_fingerprint_similarity,
+    frame_similarity_cutoff,
+    reduce_maxsim,
+    select_opening_indices,
+    winning_row_for_scene,
+)
 from .types import SceneHit, SearchOptions
+
+_THUMB_FP_MAX = 1024
+_THUMB_FP_LOCK = threading.Lock()
+_THUMB_FP_CACHE: OrderedDict[tuple[str, int, int, int, int], Optional[FrameFingerprint]] = OrderedDict()
+
+
+@dataclass
+class _SearchCandidate:
+    score: float
+    db_path: Path
+    db_stem: str
+    video_id: int
+    scene_index: int
+    filepath: str
+    pre_motion: Optional[dict[str, Any]]
+    winning_row: int
+    ep: CachedVideoEmbeddings
 
 
 def _norm_path(path: str) -> str:
@@ -58,7 +88,9 @@ def _load_db_videos(db_path: Path) -> list[CachedVideoEmbeddings]:
         conn.execute(f"PRAGMA mmap_size={scoutdb.MMAP_SIZE}")
         rows = conn.execute(
             """
-            SELECT v.id, v.filepath, v.duration_ms, ve.scene_count, ve.dim, ve.dtype, ve.embeddings
+            SELECT v.id, v.filepath, v.duration_ms, ve.scene_count,
+                   COALESCE(ve.vector_count, ve.scene_count),
+                   ve.dim, ve.dtype, ve.embeddings, ve.scene_map
             FROM video_embeddings ve
             JOIN processed_videos v ON v.id = ve.video_id
             WHERE v.status = 'completed'
@@ -67,11 +99,14 @@ def _load_db_videos(db_path: Path) -> list[CachedVideoEmbeddings]:
         ).fetchall()
     finally:
         conn.close()
-    for vid, filepath, duration_ms, scene_count, dim, dtype, blob in rows:
-        if not blob or scene_count <= 0 or dim <= 0:
+    for vid, filepath, duration_ms, scene_count, vector_count, dim, dtype, blob, scene_map in rows:
+        if not blob or scene_count <= 0 or vector_count <= 0 or dim <= 0:
             continue
         itemsize = 2 if dtype == "float16" else 4
-        if len(blob) != int(scene_count) * int(dim) * itemsize:
+        if len(blob) != int(vector_count) * int(dim) * itemsize:
+            continue
+        smap_bytes = bytes(scene_map) if scene_map is not None else None
+        if smap_bytes is not None and len(smap_bytes) != int(vector_count) * 4:
             continue
         out.append(
             CachedVideoEmbeddings(
@@ -80,9 +115,11 @@ def _load_db_videos(db_path: Path) -> list[CachedVideoEmbeddings]:
                 norm_filepath=_norm_raw(filepath),
                 duration_ms=int(duration_ms) if duration_ms is not None else None,
                 scene_count=int(scene_count),
+                vector_count=int(vector_count),
                 dim=int(dim),
                 dtype=str(dtype),
                 blob=bytes(blob),
+                scene_map=smap_bytes,
             )
         )
     return out
@@ -99,11 +136,13 @@ def _is_v4_database(path: Path) -> bool:
         return False
 
 
-def _search_one_v4(
+def _score_db_v4(
     query: np.ndarray,
     path: Path,
     options: SearchOptions,
-) -> list[SceneHit]:
+) -> list[_SearchCandidate]:
+    if options.top_k <= 0:
+        return []
     videos = EMBEDDING_CACHE.get_or_load(path, _load_db_videos)
     if not videos:
         return []
@@ -115,10 +154,10 @@ def _search_one_v4(
     excluded_norm = _norm_path(excluded[0]) if excluded else None
     filter_motion = bool(options.start_subjects)
     skip_ms = max(0, int(options.skip_edges_ms))
+    # Oversample per episode when hiding similar shots so deduplication still backfills up to top_k
+    per_ep_cap = max(options.top_k * 2, 48) if options.hide_similar else options.top_k
 
-    # candidate tuple: (score, video_id, scene_index, filepath, precomputed_motion)
-    candidates: list[tuple[float, int, int, str, Optional[dict[str, Any]]]] = []
-
+    candidates: list[_SearchCandidate] = []
     ro_conn = None
     has_motion = False
     try:
@@ -180,8 +219,26 @@ def _search_one_v4(
                     continue
 
             np_dtype = np.float16 if ep.dtype == "float16" else np.float32
-            mat = np.frombuffer(ep.blob, dtype=np_dtype).reshape(ep.scene_count, ep.dim)
-            scores = (mat if mat.dtype == np.float32 else mat.astype(np.float32)) @ query
+            mat = np.frombuffer(ep.blob, dtype=np_dtype).reshape(ep.vector_count, ep.dim)
+            raw_scores: Optional[np.ndarray] = None
+            open_row_for_scene: Optional[np.ndarray] = None
+            if options.match_opening_only and ep.scene_map is not None:
+                sel = select_opening_indices(ep.scene_count, ep.scene_map)
+                if sel is None:
+                    raw_scores = (mat if mat.dtype == np.float32 else mat.astype(np.float32)) @ query
+                    scores = reduce_maxsim(raw_scores, ep.scene_count, ep.scene_map)
+                else:
+                    scene_ids, first_rows = sel
+                    open_mat = mat[first_rows]
+                    open_scores = (open_mat if open_mat.dtype == np.float32 else open_mat.astype(np.float32)) @ query
+                    scores = np.full(ep.scene_count, -np.inf, dtype=np.float32)
+                    scores[scene_ids] = open_scores
+                    if options.hide_similar:
+                        open_row_for_scene = np.zeros(ep.scene_count, dtype=np.int64)
+                        open_row_for_scene[scene_ids] = first_rows
+            else:
+                raw_scores = (mat if mat.dtype == np.float32 else mat.astype(np.float32)) @ query
+                scores = reduce_maxsim(raw_scores, ep.scene_count, ep.scene_map)
 
             if keep_mask is not None:
                 scores = scores.copy()
@@ -194,77 +251,216 @@ def _search_one_v4(
 
             if picks.size == 0:
                 continue
-            if len(picks) > options.top_k:
-                picks = picks[np.argpartition(-scores[picks], options.top_k - 1)[: options.top_k]]
+            if len(picks) > per_ep_cap:
+                picks = picks[np.argpartition(-scores[picks], per_ep_cap - 1)[:per_ep_cap]]
+
+            smap_arr = (
+                np.frombuffer(ep.scene_map, dtype=np.uint32)
+                if (options.hide_similar and ep.scene_map is not None and open_row_for_scene is None)
+                else None
+            )
 
             for i in picks:
                 idx = int(i)
+                if options.hide_similar:
+                    if open_row_for_scene is not None:
+                        win_row = int(open_row_for_scene[idx])
+                    elif raw_scores is not None:
+                        win_row = winning_row_for_scene(raw_scores, idx, smap_arr)
+                    else:
+                        win_row = idx
+                else:
+                    win_row = -1
                 candidates.append(
-                    (float(scores[idx]), ep.video_id, idx, ep.filepath, motion_map.get(idx))
+                    _SearchCandidate(
+                        score=float(scores[idx]),
+                        db_path=path,
+                        db_stem=path.stem,
+                        video_id=ep.video_id,
+                        scene_index=idx,
+                        filepath=ep.filepath,
+                        pre_motion=motion_map.get(idx),
+                        winning_row=win_row,
+                        ep=ep,
+                    )
                 )
-
-        if not candidates:
-            return []
-
-        candidates.sort(key=lambda c: (-c[0], c[1], c[2]))
-        top = candidates[: options.top_k]
-
-        if ro_conn is None:
-            ro_conn = scoutdb._open_strict_ro(path)
-            ro_conn.execute(f"PRAGMA mmap_size={scoutdb.MMAP_SIZE}")
-            has_motion = scoutdb.has_motion_table(ro_conn)
-
-        # batch fetch metadata/thumbnails/motion per video_id instead of top_k separate queries
-        by_video: dict[int, list[int]] = {}
-        for _score, vid, s_idx, _filepath, _pre_motion in top:
-            by_video.setdefault(vid, []).append(s_idx)
-
-        fetched: dict[tuple[int, int], tuple[int, int, Any, Optional[str], Optional[str], int]] = {}
-        thumb_col = "t.thumbnail" if options.include_thumbnails else "NULL"
-        motion_cols = (
-            "m.start_raw, m.end_raw, m.scene_id IS NOT NULL"
-            if (has_motion and not filter_motion)
-            else "NULL, NULL, 0"
-        )
-        thumb_join = "LEFT JOIN scene_thumbnails t ON t.scene_id = s.id" if options.include_thumbnails else ""
-        motion_join = "LEFT JOIN scene_motion m ON m.scene_id = s.id" if (has_motion and not filter_motion) else ""
-
-        for vid, indices in by_video.items():
-            placeholders = ",".join("?" for _ in indices)
-            for row in ro_conn.execute(
-                f"""
-                SELECT s.scene_index, s.start_time_ms, s.end_time_ms, {thumb_col}, {motion_cols}
-                FROM scenes s
-                {thumb_join}
-                {motion_join}
-                WHERE s.video_id = ? AND s.scene_index IN ({placeholders})
-                """,
-                (vid, *indices),
-            ):
-                fetched[(vid, int(row[0]))] = (int(row[1]), int(row[2]), row[3], row[4], row[5], int(row[6]))
-
-        hits: list[SceneHit] = []
-        for score, vid, s_idx, filepath, pre_motion in top:
-            row = fetched.get((vid, s_idx))
-            if row is None:
-                continue
-            start_ms, end_ms, thumb, start_raw, end_raw, has_m = row
-            hits.append(
-                SceneHit(
-                    video_path=filepath,
-                    scene_index=s_idx,
-                    start_ms=start_ms,
-                    end_ms=end_ms,
-                    score=score,
-                    database=path.stem,
-                    thumbnail_b64=base64.b64encode(thumb).decode("ascii") if thumb else None,
-                    motion=pre_motion if filter_motion else _scene_motion(start_raw, end_raw, bool(has_m)),
-                )
-            )
-        return hits
+        return candidates
     finally:
         if ro_conn is not None:
             ro_conn.close()
+
+
+def _fetch_thumbnail_fingerprint(
+    cand: _SearchCandidate,
+    ro_conns: dict[Path, Any],
+    stat_cache: dict[Path, tuple[int, int]],
+) -> Optional[FrameFingerprint]:
+    """Lazily read, decode, and cache a 16x16 frame fingerprint from ``scene_thumbnails``."""
+    sig = stat_cache.get(cand.db_path)
+    if sig is None:
+        try:
+            st = cand.db_path.stat()
+            sig = (int(st.st_mtime_ns), int(st.st_size))
+        except OSError:
+            sig = (0, 0)
+        stat_cache[cand.db_path] = sig
+
+    key = (_norm_path(str(cand.db_path)), sig[0], sig[1], cand.video_id, cand.scene_index)
+    with _THUMB_FP_LOCK:
+        if key in _THUMB_FP_CACHE:
+            _THUMB_FP_CACHE.move_to_end(key)
+            return _THUMB_FP_CACHE[key]
+
+    conn = ro_conns.get(cand.db_path)
+    if conn is None:
+        conn = scoutdb._open_strict_ro(cand.db_path)
+        conn.execute(f"PRAGMA mmap_size={scoutdb.MMAP_SIZE}")
+        ro_conns[cand.db_path] = conn
+
+    row = conn.execute(
+        """
+        SELECT t.thumbnail
+        FROM scenes s
+        LEFT JOIN scene_thumbnails t ON t.scene_id = s.id
+        WHERE s.video_id = ? AND s.scene_index = ?
+        LIMIT 1
+        """,
+        (cand.video_id, cand.scene_index),
+    ).fetchone()
+    fp = decode_thumbnail_fingerprint(row[0] if row else None)
+
+    with _THUMB_FP_LOCK:
+        _THUMB_FP_CACHE[key] = fp
+        _THUMB_FP_CACHE.move_to_end(key)
+        while len(_THUMB_FP_CACHE) > _THUMB_FP_MAX:
+            _THUMB_FP_CACHE.popitem(last=False)
+    return fp
+
+
+def _dedupe_similar_candidates(
+    candidates: list[_SearchCandidate],
+    top_k: int,
+    q_dim: int,
+    threshold: float,
+) -> list[_SearchCandidate]:
+    """2-stage greedy NMS over sorted candidates: embedding cosine gate then lazy frame verification."""
+    embed_cutoff = float(np.clip(threshold, 0.50, 0.99))
+    frame_cutoff = frame_similarity_cutoff(embed_cutoff)
+    accepted_vecs = np.empty((top_k, q_dim), dtype=np.float32)
+    n_acc = 0
+    chosen: list[_SearchCandidate] = []
+    ro_conns: dict[Path, Any] = {}
+    stat_cache: dict[Path, tuple[int, int]] = {}
+    try:
+        for cand in candidates:
+            vec = extract_unit_vector(
+                cand.ep.blob,
+                cand.ep.dtype,
+                cand.ep.vector_count,
+                cand.ep.dim,
+                cand.winning_row,
+            )
+            if n_acc > 0:
+                sims = accepted_vecs[:n_acc] @ vec
+                close_indices = np.flatnonzero(sims >= embed_cutoff)
+                if close_indices.size > 0:
+                    cand_fp = _fetch_thumbnail_fingerprint(cand, ro_conns, stat_cache)
+                    if cand_fp is None:
+                        continue
+                    order = close_indices[np.argsort(-sims[close_indices])]
+                    is_duplicate = False
+                    for idx in order:
+                        acc_fp = _fetch_thumbnail_fingerprint(chosen[int(idx)], ro_conns, stat_cache)
+                        if acc_fp is None or frame_fingerprint_similarity(cand_fp, acc_fp) >= frame_cutoff:
+                            is_duplicate = True
+                            break
+                    if is_duplicate:
+                        continue
+            accepted_vecs[n_acc] = vec
+            n_acc += 1
+            chosen.append(cand)
+            if n_acc >= top_k:
+                break
+        return chosen
+    finally:
+        for conn in ro_conns.values():
+            conn.close()
+
+
+def _hydrate_candidates(
+    chosen: list[_SearchCandidate],
+    options: SearchOptions,
+) -> list[SceneHit]:
+    """Batch-fetch SQLite timestamps, thumbnails, and motion for the final selected hits."""
+    if not chosen:
+        return []
+
+    filter_motion = bool(options.start_subjects)
+    by_db: dict[Path, list[_SearchCandidate]] = {}
+    for cand in chosen:
+        by_db.setdefault(cand.db_path, []).append(cand)
+
+    fetched: dict[tuple[Path, int, int], tuple[int, int, Any, Optional[str], Optional[str], int]] = {}
+    for db_p, db_cands in by_db.items():
+        ro_conn = scoutdb._open_strict_ro(db_p)
+        try:
+            ro_conn.execute(f"PRAGMA mmap_size={scoutdb.MMAP_SIZE}")
+            has_motion = scoutdb.has_motion_table(ro_conn)
+            by_video: dict[int, list[int]] = {}
+            for cand in db_cands:
+                by_video.setdefault(cand.video_id, []).append(cand.scene_index)
+
+            thumb_col = "t.thumbnail" if options.include_thumbnails else "NULL"
+            motion_cols = (
+                "m.start_raw, m.end_raw, m.scene_id IS NOT NULL"
+                if (has_motion and not filter_motion)
+                else "NULL, NULL, 0"
+            )
+            thumb_join = "LEFT JOIN scene_thumbnails t ON t.scene_id = s.id" if options.include_thumbnails else ""
+            motion_join = "LEFT JOIN scene_motion m ON m.scene_id = s.id" if (has_motion and not filter_motion) else ""
+
+            for vid, indices in by_video.items():
+                placeholders = ",".join("?" for _ in indices)
+                for row in ro_conn.execute(
+                    f"""
+                    SELECT s.scene_index, s.start_time_ms, s.end_time_ms, {thumb_col}, {motion_cols}
+                    FROM scenes s
+                    {thumb_join}
+                    {motion_join}
+                    WHERE s.video_id = ? AND s.scene_index IN ({placeholders})
+                    """,
+                    (vid, *indices),
+                ):
+                    fetched[(db_p, vid, int(row[0]))] = (
+                        int(row[1]),
+                        int(row[2]),
+                        row[3],
+                        row[4],
+                        row[5],
+                        int(row[6]),
+                    )
+        finally:
+            ro_conn.close()
+
+    hits: list[SceneHit] = []
+    for cand in chosen:
+        row = fetched.get((cand.db_path, cand.video_id, cand.scene_index))
+        if row is None:
+            continue
+        start_ms, end_ms, thumb, start_raw, end_raw, has_m = row
+        hits.append(
+            SceneHit(
+                video_path=cand.filepath,
+                scene_index=cand.scene_index,
+                start_ms=start_ms,
+                end_ms=end_ms,
+                score=cand.score,
+                database=cand.db_stem,
+                thumbnail_b64=base64.b64encode(thumb).decode("ascii") if thumb else None,
+                motion=cand.pre_motion if filter_motion else _scene_motion(start_raw, end_raw, bool(has_m)),
+            )
+        )
+    return hits
 
 
 def _search_one(
@@ -273,24 +469,36 @@ def _search_one(
     options: SearchOptions,
 ) -> list[SceneHit]:
     """Score every scene in one database against ``query``."""
-    if options.top_k <= 0:
-        return []
-    path = Path(database)
-    if not path.is_file():
-        return []
-    scoutdb.ensure_v4_ready(path)
-    return _search_one_v4(query, path, options)
+    return search(query, replace(options, databases=[str(database)]))
 
 
 def search(query: np.ndarray, options: SearchOptions) -> list[SceneHit]:
-    """Search every selected database and merge the results."""
-    hits: list[SceneHit] = []
-    for database in options.databases:
-        if Path(database).is_file():
-            hits.extend(_search_one(query, database, options))
+    """Search every selected database, merge globally, and optionally hide near-duplicate scenes."""
+    if options.top_k <= 0:
+        return []
 
-    hits.sort(key=lambda h: h.score, reverse=True)
-    return hits[: options.top_k]
+    candidates: list[_SearchCandidate] = []
+    for database in options.databases:
+        path = Path(database)
+        if path.is_file():
+            scoutdb.ensure_v4_ready(path)
+            candidates.extend(_score_db_v4(query, path, options))
+
+    if not candidates:
+        return []
+
+    candidates.sort(key=lambda c: (-c.score, c.db_stem, c.video_id, c.scene_index))
+    if options.hide_similar:
+        chosen = _dedupe_similar_candidates(
+            candidates,
+            options.top_k,
+            int(query.shape[0]),
+            options.similar_threshold,
+        )
+    else:
+        chosen = candidates[: options.top_k]
+
+    return _hydrate_candidates(chosen, options)
 
 
 def search_text(text: str, options: SearchOptions) -> list[SceneHit]:
@@ -324,10 +532,12 @@ def search_flow(
 
     if text:
         query = embed_text(text, device=options.device, max_patches=options.max_patches)
+        eff_options = replace(options, match_opening_only=False)
     elif measured["lastFrame"] is not None:
         query = embed_frames(
             [measured["lastFrame"]], device=options.device, max_patches=options.max_patches, batch_size=1
         )[0]
+        eff_options = replace(options, match_opening_only=True)
     else:
         raise ValueError("Could not read a frame from the clip to search with")
-    return search(query, options), clip_tags
+    return search(query, eff_options), clip_tags
