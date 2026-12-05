@@ -34,6 +34,7 @@ class HardwareProfile:
     default_embed_batch_size: int
     default_window_batch: int
     supports_discrete_standby: bool
+    device_index: int = 0
 
     def to_dict(self) -> dict:
         return {
@@ -49,6 +50,32 @@ class HardwareProfile:
             "default_embed_batch_size": self.default_embed_batch_size,
             "default_window_batch": self.default_window_batch,
             "supports_discrete_standby": self.supports_discrete_standby,
+            "device_index": self.device_index,
+        }
+
+
+@dataclass(frozen=True)
+class ComputeDeviceInfo:
+    """Enumerated compute device entry for selection and ranking."""
+
+    id: str
+    backend: BackendKind
+    index: Optional[int]
+    name: str
+    vram_gb: float
+    is_integrated: bool
+    label: str
+    compute_capability: Optional[tuple[int, int]] = None
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "backend": self.backend,
+            "index": self.index,
+            "name": self.name,
+            "vram_gb": round(self.vram_gb, 2),
+            "is_integrated": self.is_integrated,
+            "label": self.label,
         }
 
 
@@ -139,6 +166,69 @@ def _system_ram_gb() -> float:
         return 0.0
 
 
+_BACKEND_RANK: dict[BackendKind, int] = {
+    "cuda": 0,
+    "rocm": 0,
+    "xpu": 1,
+    "dml": 2,
+    "mps": 3,
+    "cpu": 4,
+}
+
+_INTEGRATED_GPU_KEYWORDS = (
+    "radeon(tm) graphics",
+    "radeon graphics",
+    "radeon(tm) 780m",
+    "radeon(tm) 760m",
+    "radeon(tm) 740m",
+    "radeon(tm) 680m",
+    "radeon(tm) 660m",
+    "radeon(tm) vega",
+    "uhd graphics",
+    "hd graphics",
+    "iris",
+    "intel(r) graphics",
+    "arc graphics",
+    "microsoft basic render",
+)
+
+
+def _is_integrated_gpu_name(name: str) -> bool:
+    lowered = name.strip().lower()
+    return any(kw in lowered for kw in _INTEGRATED_GPU_KEYWORDS)
+
+
+def _parse_device_spec(spec: Optional[str]) -> tuple[str, Optional[int]]:
+    raw = (spec or "").strip().lower()
+    if raw in ("", "auto", "gpu"):
+        return raw, None
+    base, sep, idx_part = raw.partition(":")
+    idx = int(idx_part.strip()) if (sep and idx_part.strip().isdigit()) else None
+    return base, idx
+
+
+def _safe_device_count(mod: object, available: bool) -> int:
+    if not available or mod is None:
+        return 0
+    fn = getattr(mod, "device_count", None)
+    if callable(fn):
+        try:
+            return max(0, int(fn()))
+        except Exception:
+            pass
+    return 1
+
+
+def _format_gpu_label(prefix: str, idx: int, name: str, vram_gb: float, is_integrated: bool) -> str:
+    tags: list[str] = []
+    if vram_gb >= 0.5:
+        tags.append(f"{vram_gb:.1f} GB")
+    if is_integrated:
+        tags.append("iGPU")
+    suffix = f" ({', '.join(tags)})" if tags else ""
+    return f"{prefix} {idx} - {name}{suffix}"
+
+
 def _build_cuda_or_rocm_profile(torch, dev_idx: int = 0) -> HardwareProfile:
     is_rocm = bool(getattr(getattr(torch, "version", None), "hip", None))
     is_nvidia = not is_rocm
@@ -170,7 +260,7 @@ def _build_cuda_or_rocm_profile(torch, dev_idx: int = 0) -> HardwareProfile:
 
     return HardwareProfile(
         backend="rocm" if is_rocm else "cuda",
-        torch_device="cuda",
+        torch_device="cuda" if dev_idx == 0 else f"cuda:{dev_idx}",
         is_nvidia=is_nvidia,
         is_rocm=is_rocm,
         device_name=device_name,
@@ -181,6 +271,7 @@ def _build_cuda_or_rocm_profile(torch, dev_idx: int = 0) -> HardwareProfile:
         default_embed_batch_size=default_embed_batch,
         default_window_batch=default_window_batch,
         supports_discrete_standby=True,
+        device_index=dev_idx,
     )
 
 
@@ -200,7 +291,7 @@ def _build_xpu_profile(torch, dev_idx: int = 0) -> HardwareProfile:
 
     return HardwareProfile(
         backend="xpu",
-        torch_device="xpu",
+        torch_device="xpu" if dev_idx == 0 else f"xpu:{dev_idx}",
         is_nvidia=False,
         is_rocm=False,
         device_name=device_name,
@@ -211,6 +302,7 @@ def _build_xpu_profile(torch, dev_idx: int = 0) -> HardwareProfile:
         default_embed_batch_size=default_embed_batch,
         default_window_batch=default_window_batch,
         supports_discrete_standby=True,
+        device_index=dev_idx,
     )
 
 
@@ -254,50 +346,199 @@ def _build_cpu_profile() -> HardwareProfile:
     )
 
 
+def list_compute_devices(include_cpu: bool = True) -> list[ComputeDeviceInfo]:
+    """Enumerate available compute devices sorted with discrete highest-VRAM GPUs first."""
+    gpus: list[ComputeDeviceInfo] = []
+    try:
+        import torch
+    except ImportError:
+        torch = None  # type: ignore
+
+    if torch is not None:
+        cuda_mod = getattr(torch, "cuda", None)
+        if bool(cuda_mod is not None and cuda_mod.is_available()):
+            is_rocm = bool(getattr(getattr(torch, "version", None), "hip", None))
+            backend_id: BackendKind = "rocm" if is_rocm else "cuda"
+            tag = "ROCm" if is_rocm else "CUDA"
+            raw_cuda: list[tuple[int, str, float, Optional[tuple[int, int]]]] = []
+            max_vram = 0.0
+            for idx in range(_safe_device_count(cuda_mod, True)):
+                try:
+                    name = str(cuda_mod.get_device_name(idx))
+                except Exception:
+                    name = "AMD GPU (ROCm)" if is_rocm else f"NVIDIA GPU {idx}"
+                try:
+                    props = cuda_mod.get_device_properties(idx)
+                    vram_gb = float(getattr(props, "total_memory", 0)) / (1024 ** 3)
+                except Exception:
+                    vram_gb = 0.0
+                max_vram = max(max_vram, vram_gb)
+                cap: Optional[tuple[int, int]] = None
+                if not is_rocm:
+                    try:
+                        maj, min_v = cuda_mod.get_device_capability(idx)
+                        cap = (int(maj), int(min_v))
+                    except Exception:
+                        cap = None
+                raw_cuda.append((idx, name, vram_gb, cap))
+
+            for idx, name, vram_gb, cap in raw_cuda:
+                integrated = _is_integrated_gpu_name(name) or (0.0 < vram_gb <= 1.0 and max_vram >= 2.0)
+                gpus.append(
+                    ComputeDeviceInfo(
+                        id=f"{backend_id}:{idx}",
+                        backend=backend_id,
+                        index=idx,
+                        name=name,
+                        vram_gb=vram_gb,
+                        is_integrated=integrated,
+                        label=_format_gpu_label(tag, idx, name, vram_gb, integrated),
+                        compute_capability=cap,
+                    )
+                )
+
+        xpu_mod = getattr(torch, "xpu", None)
+        if bool(xpu_mod is not None and xpu_mod.is_available()):
+            raw_xpu: list[tuple[int, str, float]] = []
+            max_vram = 0.0
+            for idx in range(_safe_device_count(xpu_mod, True)):
+                try:
+                    name = str(xpu_mod.get_device_name(idx))
+                except Exception:
+                    name = f"Intel GPU {idx}"
+                try:
+                    props = xpu_mod.get_device_properties(idx)
+                    vram_gb = float(getattr(props, "total_memory", 0)) / (1024 ** 3)
+                except Exception:
+                    vram_gb = 0.0
+                max_vram = max(max_vram, vram_gb)
+                raw_xpu.append((idx, name, vram_gb))
+
+            for idx, name, vram_gb in raw_xpu:
+                integrated = _is_integrated_gpu_name(name) or (0.0 < vram_gb <= 1.0 and max_vram >= 2.0)
+                gpus.append(
+                    ComputeDeviceInfo(
+                        id=f"xpu:{idx}",
+                        backend="xpu",
+                        index=idx,
+                        name=name,
+                        vram_gb=vram_gb,
+                        is_integrated=integrated,
+                        label=_format_gpu_label("XPU", idx, name, vram_gb, integrated),
+                    )
+                )
+
+        mps_backend = getattr(getattr(torch, "backends", None), "mps", None)
+        if bool(mps_backend is not None and mps_backend.is_available()):
+            ram_gb = _system_ram_gb()
+            ram_note = f" ({ram_gb:.0f} GB Unified)" if ram_gb >= 1.0 else ""
+            gpus.append(
+                ComputeDeviceInfo(
+                    id="mps",
+                    backend="mps",
+                    index=None,
+                    name="Apple Silicon (MPS)",
+                    vram_gb=ram_gb,
+                    is_integrated=False,
+                    label=f"Apple Silicon (MPS){ram_note}",
+                )
+            )
+
+    gpus.sort(
+        key=lambda d: (
+            _BACKEND_RANK.get(d.backend, 99),
+            1 if d.is_integrated else 0,
+            -d.vram_gb,
+            -(d.compute_capability[0] if d.compute_capability else 0),
+            -(d.compute_capability[1] if d.compute_capability else 0),
+            d.index if d.index is not None else 0,
+        )
+    )
+
+    if include_cpu:
+        cpu_name = platform.processor() or platform.machine() or "CPU"
+        gpus.append(
+            ComputeDeviceInfo(
+                id="cpu",
+                backend="cpu",
+                index=None,
+                name=cpu_name,
+                vram_gb=_system_ram_gb(),
+                is_integrated=False,
+                label=f"CPU - {cpu_name}",
+            )
+        )
+    return gpus
+
+
+def set_active_torch_device(device_str: Optional[str]) -> None:
+    """Activate indexed CUDA/ROCm/XPU device before loading weights."""
+    base, idx = _parse_device_spec(device_str)
+    if idx is None:
+        return
+    try:
+        import torch
+
+        if base in ("cuda", "rocm") and torch.cuda.is_available():
+            if hasattr(torch.cuda, "set_device"):
+                torch.cuda.set_device(idx)
+        elif base == "xpu" and hasattr(torch, "xpu") and torch.xpu.is_available():
+            if hasattr(torch.xpu, "set_device"):
+                torch.xpu.set_device(idx)
+    except Exception:
+        pass
+
+
 def detect_hardware_profile(preferred: Optional[str] = None) -> HardwareProfile:
     """Detect available hardware and return adaptive inference tuning parameters.
 
-    ``preferred`` accepts ``None`` / ``"auto"`` / ``"gpu"`` (auto-pick best GPU,
-    falling back to CPU), or an explicit backend: ``"cuda"``, ``"rocm"``,
-    ``"xpu"``, ``"mps"``, ``"cpu"`` (with optional ``:N`` device index).
-    When an explicitly requested GPU backend is unavailable, gracefully falls
-    back to CPU.
+    ``preferred`` accepts ``None`` (reads ``AMVERGE_AI_DEVICE`` if set, else auto-picks
+    the highest-ranked discrete GPU), ``"auto"`` / ``"gpu"``, or an explicit backend
+    (``"cuda"``, ``"rocm"``, ``"xpu"``, ``"mps"``, ``"cpu"``, with optional ``:N`` index).
     """
     import torch
 
-    pref_raw = (preferred or "").strip().lower()
-    base_pref = pref_raw.split(":", 1)[0] if pref_raw else ""
-
-    cuda_avail = bool(getattr(torch, "cuda", None) and torch.cuda.is_available())
-    xpu_mod = getattr(torch, "xpu", None)
-    xpu_avail = bool(xpu_mod is not None and xpu_mod.is_available())
-    mps_backend = getattr(getattr(torch, "backends", None), "mps", None)
-    mps_avail = bool(mps_backend is not None and mps_backend.is_available())
+    effective = preferred if preferred is not None else os.environ.get("AMVERGE_AI_DEVICE")
+    base_pref, req_idx = _parse_device_spec(effective)
 
     if base_pref == "cpu":
         return _build_cpu_profile()
 
+    devices = list_compute_devices(include_cpu=False)
+
+    def _pick_for_backend(targets: tuple[BackendKind, ...]) -> Optional[ComputeDeviceInfo]:
+        matches = [d for d in devices if d.backend in targets]
+        if not matches:
+            return None
+        if req_idx is not None:
+            for d in matches:
+                if d.index == req_idx:
+                    return d
+        return matches[0]
+
+    chosen: Optional[ComputeDeviceInfo] = None
     if base_pref in ("cuda", "rocm"):
-        if cuda_avail:
-            return _build_cuda_or_rocm_profile(torch)
-        return _build_cpu_profile()
+        chosen = _pick_for_backend(("cuda", "rocm"))
+        if chosen is None:
+            return _build_cpu_profile()
+    elif base_pref == "xpu":
+        chosen = _pick_for_backend(("xpu",))
+        if chosen is None:
+            return _build_cpu_profile()
+    elif base_pref == "mps":
+        chosen = _pick_for_backend(("mps",))
+        if chosen is None:
+            return _build_cpu_profile()
+    else:
+        chosen = devices[0] if devices else None
 
-    if base_pref == "xpu":
-        if xpu_avail:
-            return _build_xpu_profile(torch)
+    if chosen is None:
         return _build_cpu_profile()
-
-    if base_pref == "mps":
-        if mps_avail:
-            return _build_mps_profile()
-        return _build_cpu_profile()
-
-    # Auto / "gpu" / empty priority order: cuda (or rocm) > xpu > mps > cpu
-    if cuda_avail:
-        return _build_cuda_or_rocm_profile(torch)
-    if xpu_avail:
-        return _build_xpu_profile(torch)
-    if mps_avail:
+    if chosen.backend in ("cuda", "rocm"):
+        return _build_cuda_or_rocm_profile(torch, dev_idx=chosen.index or 0)
+    if chosen.backend == "xpu":
+        return _build_xpu_profile(torch, dev_idx=chosen.index or 0)
+    if chosen.backend == "mps":
         return _build_mps_profile()
     return _build_cpu_profile()
 
