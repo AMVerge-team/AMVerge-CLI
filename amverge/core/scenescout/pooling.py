@@ -465,15 +465,107 @@ def compute_decode_target_size(
     return int(tw), int(th)
 
 
+def winning_row_for_scene(
+    raw_scores: np.ndarray,
+    scene_index: int,
+    smap: Optional[np.ndarray],
+) -> int:
+    """Return the matrix row index that achieved MaxSim for ``scene_index``."""
+    if smap is None:
+        return int(scene_index)
+    if len(smap) == 0 or len(raw_scores) == 0:
+        return 0
+    lo = int(np.searchsorted(smap, scene_index, side="left"))
+    if lo < len(smap) and int(smap[lo]) == scene_index:
+        hi = int(np.searchsorted(smap, scene_index, side="right"))
+        return lo + int(np.argmax(raw_scores[lo:hi]))
+    rows = np.flatnonzero(smap == scene_index)
+    if rows.size == 0:
+        return 0
+    return int(rows[int(np.argmax(raw_scores[rows]))])
+
+
+def extract_unit_vector(
+    blob: bytes,
+    dtype: str,
+    vector_count: int,
+    dim: int,
+    row_idx: int,
+) -> np.ndarray:
+    """Extract row ``row_idx`` from a packed embedding buffer as a unit-norm float32 1D vector."""
+    np_dtype = np.float16 if dtype == "float16" else np.float32
+    mat = np.frombuffer(blob, dtype=np_dtype).reshape(vector_count, dim)
+    vec = np.asarray(mat[row_idx], dtype=np.float32)
+    norm = float(np.linalg.norm(vec))
+    if norm > 1e-8 and abs(norm - 1.0) > 1e-4:
+        vec = vec / norm
+    return np.ascontiguousarray(vec, dtype=np.float32)
+
+
+FrameFingerprint = tuple[np.ndarray, Optional[np.ndarray], Optional[np.ndarray]]
+THUMB_FP_SIZE: tuple[int, int] = (32, 18)
+
+
+def decode_thumbnail_fingerprint(blob: Optional[bytes]) -> Optional[FrameFingerprint]:
+    """Decode compressed thumbnail bytes into a normalized 32x18 RGB, luma-centered, and gradient fingerprint."""
+    if not blob:
+        return None
+    try:
+        import io
+        from PIL import Image
+
+        with Image.open(io.BytesIO(blob)) as img:
+            resized = img.convert("RGB").resize(THUMB_FP_SIZE, Image.Resampling.BILINEAR)
+            arr = np.asarray(resized, dtype=np.float32) * np.float32(1.0 / 255.0)
+    except Exception:
+        return None
+
+    rgb = np.ascontiguousarray(arr, dtype=np.float32)
+    centered = (arr - np.float32(arr.mean())).reshape(-1)
+    norm = float(np.linalg.norm(centered))
+    centered_unit = (centered / np.float32(norm)).astype(np.float32, copy=False) if norm > 1e-4 else None
+
+    gx = np.diff(arr, axis=1).reshape(-1)
+    gy = np.diff(arr, axis=0).reshape(-1)
+    grad = np.concatenate((gx, gy))
+    gnorm = float(np.linalg.norm(grad))
+    grad_unit = (grad / np.float32(gnorm)).astype(np.float32, copy=False) if gnorm > 1e-4 else None
+    return rgb, centered_unit, grad_unit
+
+
+def frame_fingerprint_similarity(fp_a: FrameFingerprint, fp_b: FrameFingerprint) -> float:
+    """Blend pixel L1, 90th-percentile local pixel agreement, Pearson NCC, and edge-gradient cosine."""
+    rgb_a, unit_a, grad_a = fp_a
+    rgb_b, unit_b, grad_b = fp_b
+    pix_diff = np.mean(np.abs(rgb_a - rgb_b), axis=-1).reshape(-1)
+    l1_sim = 1.0 - float(np.mean(pix_diff))
+    k = int(0.90 * (pix_diff.size - 1))
+    p90_sim = 1.0 - float(np.partition(pix_diff, k)[k])
+    ncc = max(0.0, float(np.dot(unit_a, unit_b))) if (unit_a is not None and unit_b is not None) else l1_sim
+    grad_cos = max(0.0, float(np.dot(grad_a, grad_b))) if (grad_a is not None and grad_b is not None) else l1_sim
+    return 0.25 * l1_sim + 0.25 * p90_sim + 0.25 * ncc + 0.25 * grad_cos
+
+
+def frame_similarity_cutoff(similar_threshold: float) -> float:
+    """Derive the Stage 2 visual frame cutoff from ``similar_threshold``."""
+    return max(0.50, float(np.clip(similar_threshold, 0.50, 0.99)) - 0.05)
+
+
 __all__ = [
     "BLANK_DETAIL_THRESHOLD",
     "DEFAULT_PRESET",
+    "FrameFingerprint",
     "INDEXING_PRESETS",
     "PoolingConfig",
     "SAMPLING_STRATEGY_ADAPTIVE_V1",
+    "THUMB_FP_SIZE",
     "cluster_and_pool_scene",
     "compute_decode_target_size",
     "compute_naflex_target_size",
+    "decode_thumbnail_fingerprint",
+    "extract_unit_vector",
+    "frame_fingerprint_similarity",
+    "frame_similarity_cutoff",
     "pack_scene_map",
     "plan_scene_slots",
     "quantize_embeddings_fp16",
@@ -482,4 +574,5 @@ __all__ = [
     "score_av_frame_quality",
     "score_frame_quality",
     "select_opening_indices",
+    "winning_row_for_scene",
 ]

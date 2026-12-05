@@ -59,6 +59,8 @@ def _search(req: dict, root: Optional[Path], device: Optional[str]) -> dict:
         start_subjects=list(req.get("start_subjects") or []),
         include_unclear=bool(req.get("include_unclear", False)),
         skip_edges_ms=int(req.get("skip_edges_ms", 0)),
+        hide_similar=bool(req.get("hide_similar", False)),
+        similar_threshold=float(req.get("similar_threshold", 0.90)),
     )
 
     query = req.get("query")
