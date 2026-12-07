@@ -12,9 +12,11 @@ Two rules the rest of the package depends on:
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import contextlib
 import importlib.util
 import os
+from pathlib import Path
 import threading
 import time
 from typing import Callable
@@ -22,6 +24,12 @@ from typing import Callable
 import numpy as np
 
 from .types import EMBEDDING_MODEL_VERSION
+
+SUPPORTED_IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"})
+SUPPORTED_IMAGE_LABEL = "PNG, JPG, JPEG, WebP, BMP, GIF"
+_QUERY_IMAGE_CACHE_MAX = 32
+_QUERY_IMAGE_CACHE_LOCK = threading.Lock()
+_QUERY_IMAGE_CACHE: OrderedDict[tuple[str, int, int, int, str], np.ndarray] = OrderedDict()
 
 _MODEL = None
 _PROCESSOR = None
@@ -115,6 +123,8 @@ def standby_model() -> bool:
     from .cache import clear_embedding_cache
 
     clear_embedding_cache()
+    with _QUERY_IMAGE_CACHE_LOCK:
+        _QUERY_IMAGE_CACHE.clear()
     with _LOAD_LOCK:
         if _MODEL is None:
             return False
@@ -155,6 +165,8 @@ def unload_model() -> bool:
     from .cache import clear_embedding_cache
 
     clear_embedding_cache()
+    with _QUERY_IMAGE_CACHE_LOCK:
+        _QUERY_IMAGE_CACHE.clear()
     with _LOAD_LOCK:
         if _MODEL is None and _PROCESSOR is None:
             return False
@@ -561,6 +573,50 @@ def embed_text(query: str, *, device: str | None = None, max_patches: int = 256)
         )
 
 
+def _validate_image_path(image_path: str | Path) -> Path:
+    p = Path(image_path)
+    if not p.is_file():
+        raise ValueError(f"Reference image not found: {image_path}")
+    ext = p.suffix.lower()
+    if ext not in SUPPORTED_IMAGE_EXTENSIONS:
+        shown = ext or "(no extension)"
+        raise ValueError(f"Unsupported image format '{shown}'. Supported formats: {SUPPORTED_IMAGE_LABEL}.")
+    return p
+
+
+def _load_rgb_image(image_path: str | Path):
+    """Validate, EXIF-orient, alpha-composite, and convert a reference image to RGB."""
+    from PIL import Image, ImageOps, UnidentifiedImageError
+
+    p = _validate_image_path(image_path)
+    try:
+        with Image.open(p) as raw:
+            img = ImageOps.exif_transpose(raw)
+            has_alpha = img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info)
+            if has_alpha:
+                rgba = img.convert("RGBA")
+                # Composite transparent cutouts onto a dark neutral canvas instead of exposing unpremultiplied RGB garbage
+                bg = Image.new("RGBA", rgba.size, (18, 18, 20, 255))
+                return Image.alpha_composite(bg, rgba).convert("RGB")
+            return img.convert("RGB")
+    except (UnidentifiedImageError, OSError, ValueError) as exc:
+        raise ValueError(f"Could not read reference image '{p.name}': {exc}") from exc
+
+
+def _image_cache_key(image_path: str | Path, max_patches: int, device_str: str) -> tuple[str, int, int, int, str]:
+    p = Path(image_path)
+    try:
+        resolved = str(p.resolve()).replace("\\", "/").lower()
+    except OSError:
+        resolved = str(p).replace("\\", "/").lower()
+    try:
+        st = p.stat()
+        mtime_ns, size = int(st.st_mtime_ns), int(st.st_size)
+    except OSError:
+        mtime_ns, size = 0, 0
+    return (resolved, mtime_ns, size, int(max_patches), device_str)
+
+
 def embed_image(image_path: str, *, device: str | None = None, max_patches: int = 256) -> np.ndarray:
     """Embed a reference image, for image-to-scene search.
 
@@ -568,27 +624,39 @@ def embed_image(image_path: str, *, device: str | None = None, max_patches: int 
     Out: identical to :func:`embed_text`, shape ``(D,)`` float32 L2-normalised,
          because `search.search()` takes either one without caring which.
     """
-    from PIL import Image
-
     from ..infra.cuda_lock import cuda_forward_guard
 
+    p = _validate_image_path(image_path)
     model, processor, device_str = _load(device)
 
-    with Image.open(image_path) as image:
-        pil_image = image.convert("RGB")
+    key = _image_cache_key(p, max_patches, device_str)
+    with _QUERY_IMAGE_CACHE_LOCK:
+        cached = _QUERY_IMAGE_CACHE.get(key)
+        if cached is not None:
+            _QUERY_IMAGE_CACHE.move_to_end(key)
+            return cached.copy()
 
+    pil_image = _load_rgb_image(p)
     with cuda_forward_guard(device_str):
         features = _encode_images(
             [pil_image], model, processor, device_str, max_num_patches=max_patches
         )
 
-        return (
+        vec = (
             _normalize(features)
             .float()
             .cpu()
             .numpy()
             .astype(np.float32)[0]
         )
+
+    with _QUERY_IMAGE_CACHE_LOCK:
+        _QUERY_IMAGE_CACHE[key] = vec.copy()
+        _QUERY_IMAGE_CACHE.move_to_end(key)
+        while len(_QUERY_IMAGE_CACHE) > _QUERY_IMAGE_CACHE_MAX:
+            _QUERY_IMAGE_CACHE.popitem(last=False)
+
+    return vec
 
 
 def _encode_frame_chunk(batch: list[np.ndarray], model, processor, device_str: str, max_patches: int) -> np.ndarray:
