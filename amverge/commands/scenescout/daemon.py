@@ -104,6 +104,8 @@ def _add(req: dict, root: Optional[Path], device: Optional[str], on_progress: Ca
 
     detected_ranges: list[tuple[int, int]] = []
     req_batch = req.get("batch_size")
+    raw_qid = req.get("queue_item_id")
+    queue_item_id = int(raw_qid) if raw_qid is not None else None
     count = indexing.index_video(
         path,
         video,
@@ -119,6 +121,8 @@ def _add(req: dict, root: Optional[Path], device: Optional[str], on_progress: Ca
         scene_cache_dir=req.get("scene_cache_dir"),
         out_scenes=detected_ranges,
         indexing_quality=str(req.get("indexing_quality") or "balanced"),
+        queue_item_id=queue_item_id,
+        source_folder=req.get("source_folder"),
     )
     return {
         "status": "ok",

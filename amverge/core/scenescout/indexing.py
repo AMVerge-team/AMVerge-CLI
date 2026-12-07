@@ -222,6 +222,8 @@ def index_video(
     out_scenes: Optional[list[tuple[int, int]]] = None,
     indexing_quality: str = DEFAULT_PRESET,
     pooling_config: Optional[PoolingConfig] = None,
+    queue_item_id: Optional[int] = None,
+    source_folder: Optional[str] = None,
 ) -> int:
     """index one video into a database and return scenes written."""
     from ..infra.hardware import set_background_priority
@@ -406,6 +408,7 @@ def index_video(
         fps=fps,
         width=width,
         height=height,
+        explicit_root=source_folder,
     )
 
     scoutdb.insert_video_scenes(
@@ -417,7 +420,12 @@ def index_video(
         scene_map=scene_map,
         dtype=pooling_cfg.dtype,
     )
-    scoutdb.mark_video_complete(database, video_id)
+    scoutdb.mark_video_complete(
+        database,
+        video_id,
+        queue_item_id=queue_item_id,
+        video_filepath=str(video_path),
+    )
     report("done", len(scenes), len(scenes))
     log(
         f"[diag] scene scout {video_path.name} | indexed {len(scenes)} scenes "

@@ -329,6 +329,7 @@ def upsert_video(
     fps: Optional[float] = None,
     width: Optional[int] = None,
     height: Optional[int] = None,
+    explicit_root: Optional[str] = None,
 ) -> int:
     """insert or reset a video row and clear any prior scenes/embeddings."""
     p = Path(path)
@@ -377,7 +378,7 @@ def upsert_video(
             conn.execute("SELECT id FROM processed_videos WHERE filepath = ?", (str(filepath),)).fetchone()[0]
         )
         _clear_video_children(conn, video_id)
-        record_media_root(conn, str(filepath))
+        record_media_root(conn, str(filepath), explicit_root=explicit_root)
         _touch_updated_metadata(conn)
 
     invalidate_embedding_cache(p)
@@ -515,9 +516,20 @@ def insert_scenes(
     invalidate_embedding_cache(p)
 
 
-def mark_video_complete(path: str | Path, video_id: int) -> None:
+def mark_video_complete(
+    path: str | Path,
+    video_id: int,
+    *,
+    queue_item_id: Optional[int] = None,
+    video_filepath: Optional[str] = None,
+) -> None:
     with connect(path) as conn:
         conn.execute("UPDATE processed_videos SET status = 'completed' WHERE id = ?", (video_id,))
+        if "index_queue" in _table_names(conn):
+            if queue_item_id is not None:
+                conn.execute("DELETE FROM index_queue WHERE id = ?", (int(queue_item_id),))
+            elif video_filepath:
+                conn.execute("DELETE FROM index_queue WHERE path = ?", (str(video_filepath),))
         _touch_updated_metadata(conn)
     invalidate_embedding_cache(path)
 

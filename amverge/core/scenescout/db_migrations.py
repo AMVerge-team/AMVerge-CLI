@@ -18,6 +18,7 @@ from .db_schema import (
     _open_strict_ro,
     _seed_or_touch_metadata,
     _table_names,
+    ensure_queue_columns,
     get_or_create_config,
 )
 from .types import (
@@ -690,6 +691,7 @@ def migrate_database(path: str | Path) -> bool:
         if already_v4:
             conn.execute("BEGIN IMMEDIATE")
             try:
+                ensure_queue_columns(conn)
                 _rebuild_scene_motion_fk(conn)
                 _seed_or_touch_metadata(conn, is_fresh=False, fallback_created_at=fallback_created)
                 conn.execute("COMMIT")
@@ -719,6 +721,7 @@ def migrate_database(path: str | Path) -> bool:
             for (v_fp,) in conn.execute("SELECT filepath FROM processed_videos").fetchall():
                 record_media_root(conn, v_fp)
 
+            ensure_queue_columns(conn)
             _seed_or_touch_metadata(conn, is_fresh=False, fallback_created_at=fallback_created)
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.execute("COMMIT")
