@@ -42,8 +42,8 @@ def _search(req: dict, root: Optional[Path], device: Optional[str]) -> dict:
         req_id = req.get("id")
         _reply({"id": req_id, "status": "progress", "stage": "loading_model", "done": 0, "total": 100})
         unsub_progress = embedding.subscribe_load_progress(
-            lambda done, total: _reply(
-                {"id": req_id, "status": "progress", "stage": "loading_model", "done": done, "total": total}
+            lambda stage, done, total: _reply(
+                {"id": req_id, "status": "progress", "stage": stage, "done": done, "total": total}
             )
         )
 

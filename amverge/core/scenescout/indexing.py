@@ -373,7 +373,7 @@ def index_video(
 
         report("loading_model", 0, 100)
         log(f"[diag] scene scout {video_path.name} | loading SigLIP 2 model weights...")
-        unsub_load = subscribe_load_progress(lambda done, total: report("loading_model", done, total))
+        unsub_load = subscribe_load_progress(lambda stage, done, total: report(stage, done, total))
 
     last_log_pct = -1
 
