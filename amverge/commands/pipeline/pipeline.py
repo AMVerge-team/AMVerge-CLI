@@ -44,7 +44,7 @@ def available_ops() -> dict[str, bool]:
     """Which pipeline operations have their extras installed.
 
     Computed on first call rather than at import. Each _check_op_* import pulls
-    an ML stack, and cli.py imports this module for every command — so doing it
+    an ML stack, and cli.py imports this module for every command - so doing it
     at module scope made `amverge --help` load torch. @cache keeps the
     compute-once semantics the module constant used to have.
     """
