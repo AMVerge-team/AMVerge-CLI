@@ -24,6 +24,14 @@ from ...core.interpolation.weight_loader import (
     get_weight_path as _interp_weight_path,
 )
 from ...core.interpolation.flowframes import FLOWFRAMES_MODELS, is_flowframes_model_installed, flowframes_available
+from ...core.characters.registry import (
+    CHARACTER_REGISTRY,
+    get_character_models_dir,
+    get_model_path as _char_model_path,
+    is_model_downloaded as _char_is_downloaded,
+    download_model as _char_download,
+    delete_model as _char_delete,
+)
 from ...core.infra.config import get_amverge_config_dir
 
 
@@ -77,19 +85,26 @@ def models(
     interpolation_only: bool = typer.Option(False, "--interpolation", "-i", help="Show only interpolation models"),
     flowframes_only: bool = typer.Option(False, "--flowframes", "-ff", help="Show only Flowframes models"),
     depth_only: bool = typer.Option(False, "--depth", "-d", help="Show only depth models"),
+    characters_only: bool = typer.Option(False, "--characters", "-c", help="Show only character recognition models"),
     delete: Optional[str] = typer.Option(None, "--delete", help="Delete a model by key"),
     download: Optional[str] = typer.Option(None, "--download", help="Download a model by key"),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Show file paths and hashes"),
     show_storage: bool = typer.Option(False, "--storage", help="Show storage directories"),
     emit_json: bool = typer.Option(False, "--json", hidden=True, help="Emit machine-readable JSON instead of tables"),
 ) -> None:
-    """Manage model files (upscaling, interpolation, depth, and Flowframes).
+    """Manage model files (upscaling, interpolation, depth, characters, and Flowframes).
 
     Without options, lists all models from all registries with download status.
-    Use --upscale, --interpolation, --depth, or --flowframes to filter. Use --delete to remove a model,
+    Use --upscale, --interpolation, --depth, --characters, or --flowframes to filter. Use --delete to remove a model,
     --download to fetch one.
     """
-    show_both = not upscale_only and not interpolation_only and not flowframes_only and not depth_only
+    show_both = (
+        not upscale_only
+        and not interpolation_only
+        and not flowframes_only
+        and not depth_only
+        and not characters_only
+    )
 
     if emit_json:
         _models_json(
@@ -98,6 +113,7 @@ def models(
             depth=show_both or depth_only,
             interpolation=show_both or interpolation_only,
             upscale=show_both or upscale_only,
+            characters=show_both or characters_only,
         )
         return
 
@@ -110,15 +126,16 @@ def models(
         console.print(f"  Interpolation: [dim]{os.path.join(get_models_dir(), 'interpolation')}[/dim]")
         console.print(f"  Flowframes:    [dim]%LOCALAPPDATA%\\Flowframes\\FlowframesData\\pkgs\\[/dim]")
         console.print(f"  Depth:         [dim]{os.path.join(os.path.dirname(get_models_dir()), 'depth')}[/dim]")
+        console.print(f"  Characters:    [dim]{get_character_models_dir()}[/dim]")
         console.print(f"  FFmpeg:        [dim]{os.path.dirname(os.path.dirname(WEIGHTS_DIR))}/ffmpeg/bin[/dim]")
         return
 
     if delete:
-        _handle_delete(delete, upscale_only, interpolation_only, flowframes_only, depth_only, show_both)
+        _handle_delete(delete, upscale_only, interpolation_only, flowframes_only, depth_only, characters_only, show_both)
         return
 
     if download:
-        _handle_download_action(download, upscale_only, interpolation_only, flowframes_only, depth_only, show_both)
+        _handle_download_action(download, upscale_only, interpolation_only, flowframes_only, depth_only, characters_only, show_both)
         return
 
     if show_both or upscale_only:
@@ -135,16 +152,21 @@ def models(
         if upscale_only or interpolation_only or flowframes_only:
             console.print()
         _show_depth_table(verbose)
+    if show_both or characters_only:
+        if upscale_only or interpolation_only or flowframes_only or depth_only:
+            console.print()
+        _show_characters_table(verbose)
 
 
-def _handle_delete(key, upscale_only, interpolation_only, flowframes_only, depth_only, show_both):
+def _handle_delete(key, upscale_only, interpolation_only, flowframes_only, depth_only, characters_only, show_both):
     from ...core.depth import MODEL_CONFIGS
     in_upscale = key in UPSCALE_REGISTRY or key in get_ml_models() or key in get_onnx_models() or key == "anime4k"
     in_interp = key in INTERPOLATION_REGISTRY
     in_ff = key in FLOWFRAMES_MODELS
     in_depth = key in MODEL_CONFIGS
+    in_chars = key in CHARACTER_REGISTRY
 
-    if not in_upscale and not in_interp and not in_ff and not in_depth:
+    if not in_upscale and not in_interp and not in_ff and not in_depth and not in_chars:
         fail(f"Unknown key: {key}")
         raise typer.Exit(1)
 
@@ -154,6 +176,8 @@ def _handle_delete(key, upscale_only, interpolation_only, flowframes_only, depth
         _do_interp_delete(key)
     if in_depth and (show_both or depth_only):
         _do_depth_delete(key)
+    if in_chars and (show_both or characters_only):
+        _do_character_delete(key)
     if in_ff:
         fail("Flowframes models are managed by Flowframes.exe, not amverge")
 
@@ -195,14 +219,15 @@ def _do_interp_delete(key):
         fail(f"Not on disk: {key}")
 
 
-def _handle_download_action(key, upscale_only, interpolation_only, flowframes_only, depth_only, show_both):
+def _handle_download_action(key, upscale_only, interpolation_only, flowframes_only, depth_only, characters_only, show_both):
     from ...core.depth import MODEL_CONFIGS
     in_upscale = key in get_ml_models() or key == "anime4k" or key in get_onnx_models()
     in_interp = key in INTERPOLATION_REGISTRY
     in_ff = key in FLOWFRAMES_MODELS
     in_depth = key in MODEL_CONFIGS
+    in_chars = key in CHARACTER_REGISTRY
 
-    if not in_upscale and not in_interp and not in_ff and not in_depth:
+    if not in_upscale and not in_interp and not in_ff and not in_depth and not in_chars:
         fail(f"Unknown key: {key}")
         raise typer.Exit(1)
 
@@ -212,6 +237,8 @@ def _handle_download_action(key, upscale_only, interpolation_only, flowframes_on
         _do_interp_download(key)
     if in_depth and (show_both or depth_only):
         _do_depth_download(key)
+    if in_chars and (show_both or characters_only):
+        _do_character_download(key)
     if in_ff:
         fail("Flowframes models are managed by Flowframes.exe, not amverge")
 
@@ -242,7 +269,7 @@ def _do_interp_download(key):
     ok(f"Downloaded: {key}")
 
 
-def _models_json(delete, download, depth, interpolation, upscale):
+def _models_json(delete, download, depth, interpolation, upscale, characters=True):
     import json
 
     if download:
@@ -250,7 +277,7 @@ def _models_json(delete, download, depth, interpolation, upscale):
     elif delete:
         result = {"result": _json_delete(delete)}
     else:
-        payload = {"depth": [], "interpolation": [], "upscale": []}
+        payload = {"depth": [], "interpolation": [], "upscale": [], "characters": []}
         if upscale:
             for key, entry in UPSCALE_REGISTRY.items():
                 payload["upscale"].append(_upscale_json_entry(key, entry))
@@ -261,9 +288,29 @@ def _models_json(delete, download, depth, interpolation, upscale):
         if interpolation:
             for key, entry in INTERPOLATION_REGISTRY.items():
                 payload["interpolation"].append(_interp_json_entry(key, entry))
+        if characters:
+            for key, entry in CHARACTER_REGISTRY.items():
+                payload["characters"].append(_character_json_entry(key, entry))
         result = payload
 
     print(json.dumps(result), flush=True)
+
+
+def _character_json_entry(key, entry):
+    path = _char_model_path(key)
+    on_disk = os.path.getsize(path) if os.path.exists(path) else 0
+    size = on_disk or entry.get("size_bytes", 0)
+    return {
+        "key": key,
+        "name": entry.get("name", key),
+        "method": entry.get("method", "onnx"),
+        "file": entry.get("file", ""),
+        "sizeBytes": size,
+        "downloaded": _char_is_downloaded(key),
+        "label": entry.get("license", ""),
+        "summary": entry.get("description", ""),
+        "license": entry.get("license", ""),
+    }
 
 
 def _depth_json_entry(key, cfg):
@@ -369,6 +416,13 @@ def _json_download(key):
             return {"ok": True, "action": "download", "key": key, "message": f"Downloaded: {key}"}
         return {"ok": False, "action": "download", "key": key, "message": f"Failed: {key}"}
 
+    if key in CHARACTER_REGISTRY:
+        try:
+            _char_download(key)
+            return {"ok": True, "action": "download", "key": key, "message": f"Downloaded: {key}"}
+        except Exception as exc:
+            return {"ok": False, "action": "download", "key": key, "message": str(exc)}
+
     return {"ok": False, "action": "download", "key": key, "message": f"Unknown key: {key}"}
 
 
@@ -393,6 +447,11 @@ def _json_delete(key):
         path = _interp_weight_path(key)
         if os.path.exists(path):
             os.unlink(path)
+            return {"ok": True, "action": "delete", "key": key, "message": f"Deleted: {key}"}
+        return {"ok": False, "action": "delete", "key": key, "message": f"Not on disk: {key}"}
+
+    if key in CHARACTER_REGISTRY:
+        if _char_delete(key):
             return {"ok": True, "action": "delete", "key": key, "message": f"Deleted: {key}"}
         return {"ok": False, "action": "delete", "key": key, "message": f"Not on disk: {key}"}
 
@@ -553,4 +612,46 @@ def _show_depth_table(verbose):
     console.print()
     total = sum(1 for k in MODEL_CONFIGS if _depth_is_downloaded(k))
     console.print(f"  [dim]{total}/{len(MODEL_CONFIGS)} depth models downloaded[/]  "
+                  f"[dim]--download <key> | --delete <key> | --verbose | --storage[/]")
+
+
+def _do_character_delete(key):
+    if _char_delete(key):
+        ok(f"Deleted: {key}")
+    else:
+        fail(f"Not on disk: {key}")
+
+
+def _do_character_download(key):
+    entry = CHARACTER_REGISTRY[key]
+    console.print(f"  Downloading [accent]{entry.get('name', key)}[/accent]...")
+    _char_download(key)
+    ok(f"Downloaded: {key}")
+
+
+def _show_characters_table(verbose):
+    if verbose:
+        columns = ("Key", "bright_black", {}), ("File", "bright_black", {}), ("Size", "bright_black", {}), ("Hash", "bright_black", {}), ("Status", "bright_black", {})
+    else:
+        columns = ("Model", "bright_black", {}), ("License", "bright_black", {"width": 10}), ("Size", "bright_black", {}), ("", "bright_black", {})
+
+    table = make_table(*columns, title=None)
+
+    for key, entry in CHARACTER_REGISTRY.items():
+        downloaded = _char_is_downloaded(key)
+        path = _char_model_path(key)
+        size = _format_size(os.path.getsize(path)) if os.path.exists(path) else _format_size(entry.get("size_bytes", 0))
+        status = "[accent]downloaded[/]" if downloaded else "[muted]not downloaded[/]"
+
+        if verbose:
+            file = entry.get("file", "-")
+            hash_val = (entry.get("hash", "")[:12] + "...") if entry.get("hash") else "-"
+            table.add_row(f"[bold]{key}[/]", file, size, hash_val, status)
+        else:
+            table.add_row(f"[bold]{entry.get('name', key)}[/]", entry.get("license", "-"), size, status)
+
+    console.print(table)
+    console.print()
+    total = sum(1 for k in CHARACTER_REGISTRY if _char_is_downloaded(k))
+    console.print(f"  [dim]{total}/{len(CHARACTER_REGISTRY)} character models downloaded[/]  "
                   f"[dim]--download <key> | --delete <key> | --verbose | --storage[/]")

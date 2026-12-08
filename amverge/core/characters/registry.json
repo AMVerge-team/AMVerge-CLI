@@ -1,0 +1,40 @@
+{
+  "models": {
+    "anime-head-v2m": {
+      "name": "Anime Head Detector v2m",
+      "method": "onnx",
+      "category": "characters",
+      "file": "anime_head_detect_v2m.onnx",
+      "url": "https://huggingface.co/deepghs/anime_head_detection/resolve/06604feee81983792a57c21081e539c0ae229833/head_detect_v2.0_m/model.onnx",
+      "hash": "2cecb8d89d38d8902b27d232ff3b69b30ce83d8621fa3f80940b89f5c412e3dd",
+      "size_bytes": 103461826,
+      "license": "MIT",
+      "description": "Head detection (anime characters)",
+      "source": "deepghs anime_head_detection head_detect_v2.0_m (YOLOv8m, 79.1 GFLOPS)"
+    },
+    "anime-person-v1m": {
+      "name": "Anime Person Detector v1m",
+      "method": "onnx",
+      "category": "characters",
+      "file": "anime_person_detect_v1m.onnx",
+      "url": "https://huggingface.co/deepghs/anime_person_detection/resolve/e39c744c22432ad01f91dd254fe2b02c8d878b8c/person_detect_v1.1_m/model.onnx",
+      "hash": "c80365a98ca8388fd2f01fd5abea0439e92265bceceb048bef38b0849303467c",
+      "size_bytes": 103459671,
+      "license": "MIT",
+      "description": "Whole-person detection (anime), to catch heads the head model misses",
+      "source": "deepghs anime_person_detection person_detect_v1.1_m (YOLOv8m, 9.53k GFLOPS)"
+    },
+    "anime-ccip-b36": {
+      "name": "Anime CCIP B36",
+      "method": "onnx",
+      "category": "characters",
+      "file": "anime_ccip_b36.onnx",
+      "url": "https://huggingface.co/deepghs/ccip_onnx/resolve/eb2acdd29af1703388d3d0c04221add322bc9110/ccip-caformer_b36-24/model_feat.onnx",
+      "hash": "c1e7333a55c2ad9e03cd340c635e96c9c1d86f0836fa7eae65720e7c9c94ee51",
+      "size_bytes": 383591416,
+      "license": "OpenRAIL",
+      "description": "Character identity embeddings (anime), 768-d CCIP vectors",
+      "source": "deepghs ccip_onnx ccip-caformer_b36-24 (CAFormer-B36, character-image embedding)"
+    }
+  }
+}

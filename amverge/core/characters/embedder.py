@@ -1,0 +1,146 @@
+from __future__ import annotations
+
+import math
+from typing import Any, Optional, Sequence
+
+import numpy as np
+from PIL import Image
+
+from .detector import select_providers
+
+CROP_SIZE = 384
+EMBED_DIM = 768
+CROP_SCALE = 1.9
+
+CLIP_MEAN = np.array([0.48145466, 0.4578275, 0.40821072], dtype=np.float32)
+CLIP_STD = np.array([0.26862954, 0.2613026, 0.2757771], dtype=np.float32)
+
+NORM_FLOOR = 200.0
+NORM_FULL = 400.0
+FULL_HEIGHT = 0.12
+
+
+def crop_head(
+    rgb: np.ndarray,
+    bbox: Sequence[float],
+    scale: float = CROP_SCALE,
+    out_size: int = CROP_SIZE,
+) -> np.ndarray:
+    """Extract a `scale`x square crop centred on `bbox`, resized to `out_size`x`out_size`.
+
+    Out-of-bounds pixels are filled with black (0, 0, 0). Uses PIL bilinear
+    resampling (which widens its filter when downscaling for antialiasing,
+    matching AutoScene's `ccip::crop`).
+    """
+    x1, y1, x2, y2 = float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3])
+    side = max(x2 - x1, y2 - y1) * float(scale)
+    if side <= 0.0:
+        return np.zeros((out_size, out_size, 3), dtype=np.uint8)
+    cx = (x1 + x2) / 2.0
+    cy = (y1 + y2) / 2.0
+    left = int(math.floor(cx - side / 2.0))
+    top = int(math.floor(cy - side / 2.0))
+    span = max(1, int(math.ceil(side)))
+    right = left + span
+    bottom = top + span
+
+    img = Image.fromarray(rgb, mode="RGB")
+    # PIL Image.crop fills out-of-bounds areas with black (0, 0, 0)
+    cropped = img.crop((left, top, right, bottom))
+    resized = cropped.resize((out_size, out_size), Image.Resampling.BILINEAR)
+    return np.asarray(resized, dtype=np.uint8)
+
+
+def preprocess_crops(crops: Sequence[np.ndarray]) -> np.ndarray:
+    """Convert RGB uint8 crops (384, 384, 3) to CLIP-normalized NCHW float32 tensor."""
+    if not crops:
+        return np.zeros((0, 3, CROP_SIZE, CROP_SIZE), dtype=np.float32)
+    batch = np.stack(crops, axis=0).astype(np.float32) / 255.0
+    batch = (batch - CLIP_MEAN[None, None, None, :]) / CLIP_STD[None, None, None, :]
+    return np.ascontiguousarray(batch.transpose(0, 3, 1, 2), dtype=np.float32)
+
+
+def unit_normalize(vec: np.ndarray) -> tuple[np.ndarray, float]:
+    """L2-normalize a raw embedding vector, returning `(unit_vec, raw_norm)`.
+
+    Returns `(zeros, 0.0)` if any element is non-finite or norm is zero.
+    """
+    arr = np.asarray(vec, dtype=np.float32).reshape(-1)
+    if not np.all(np.isfinite(arr)):
+        return np.zeros_like(arr, dtype=np.float32), 0.0
+    raw_norm = float(np.linalg.norm(arr))
+    if not math.isfinite(raw_norm) or raw_norm <= 1e-12:
+        return np.zeros_like(arr, dtype=np.float32), 0.0
+    return (arr / raw_norm).astype(np.float32), raw_norm
+
+
+def compute_clarity(
+    raw_norm: float,
+    rel_height: float,
+    norm_floor: float = NORM_FLOOR,
+    norm_full: float = NORM_FULL,
+    full_height: float = FULL_HEIGHT,
+) -> float:
+    """Compute AutoScene's CCIP clarity/quality score in [0.0, 1.0].
+
+    Formula: `clamp((norm - 200) / (400 - 200), 0, 1) * sqrt(clamp(h / 0.12, 0, 1))`
+    """
+    if not (math.isfinite(raw_norm) and math.isfinite(rel_height)):
+        return 0.0
+    n = (raw_norm - norm_floor) / max(norm_full - norm_floor, 1e-6)
+    n = max(0.0, min(1.0, n))
+    s = math.sqrt(max(0.0, min(1.0, rel_height / max(full_height, 1e-6))))
+    return float(n * s)
+
+
+class CcipEmbedder:
+    """ONNX Runtime wrapper for `anime-ccip-b36` (768-d character embeddings)."""
+
+    def __init__(
+        self,
+        model_path: Optional[str] = None,
+        *,
+        session: Any = None,
+        batch_size: int = 8,
+        providers: Optional[list[str]] = None,
+    ) -> None:
+        if session is None:
+            if not model_path:
+                raise ValueError("Either model_path or session must be provided")
+            import onnxruntime as ort
+
+            eps = providers if providers is not None else select_providers()
+            sess_opts = ort.SessionOptions()
+            sess_opts.log_severity_level = 3
+            session = ort.InferenceSession(model_path, sess_options=sess_opts, providers=eps)
+        self.session = session
+        self.input_name: str = self.session.get_inputs()[0].name
+        self.batch_size = max(1, int(batch_size))
+
+    def embed_crops(self, crops: Sequence[np.ndarray]) -> list[tuple[np.ndarray, float]]:
+        """Embed a sequence of (384, 384, 3) uint8 RGB crops.
+
+        Returns list of `(unit_768d_embedding, raw_l2_norm)`.
+        """
+        if not crops:
+            return []
+        results: list[tuple[np.ndarray, float]] = []
+        for start in range(0, len(crops), self.batch_size):
+            chunk = crops[start : start + self.batch_size]
+            tensor = preprocess_crops(chunk)
+            out = self.session.run(None, {self.input_name: tensor})[0]
+            out_arr = np.asarray(out, dtype=np.float32)
+            if out_arr.ndim == 1:
+                out_arr = out_arr[None, :]
+            for i in range(len(chunk)):
+                results.append(unit_normalize(out_arr[i]))
+        return results
+
+    def embed_head(
+        self,
+        rgb: np.ndarray,
+        bbox: Sequence[float],
+        scale: float = CROP_SCALE,
+    ) -> tuple[np.ndarray, float]:
+        crop = crop_head(rgb, bbox, scale=scale, out_size=CROP_SIZE)
+        return self.embed_crops([crop])[0]
