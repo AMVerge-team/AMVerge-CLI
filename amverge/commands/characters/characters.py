@@ -56,6 +56,10 @@ def scan(
             clamped = max(0, min(100, int(percent)))
             _emit_ipc(f"PROGRESS|{current}|{total}|{clamped}|{message}")
 
+    def on_preview(payload: dict) -> None:
+        if ipc:
+            _emit_ipc(f"PREVIEW|{json.dumps(payload, separators=(',', ':'))}")
+
     try:
         result = scan_episodes(
             input_data,
@@ -64,6 +68,7 @@ def scan(
             mode=mode,
             stage_cb=on_stage if ipc else None,
             progress_cb=on_progress if ipc else None,
+            preview_cb=on_preview if ipc else None,
         )
     except Exception as exc:
         if ipc:

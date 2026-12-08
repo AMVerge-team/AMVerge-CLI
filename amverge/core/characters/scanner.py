@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import os
+import time
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
 
@@ -18,6 +19,10 @@ from .tracker import Observation, Track, TrackerParams, track_scene
 DECODE_MAX_W = 1280
 DECODE_MAX_H = 720
 THUMB_SIZE = 160
+LIVE_THUMB_SIZE = 128
+LIVE_PREVIEW_MIN_QUALITY = 0.35
+LIVE_PREVIEW_IMMEDIATE_COUNT = 6
+LIVE_PREVIEW_INTERVAL_SEC = 0.25
 THUMB_CONTEXT = 1.7
 FULL_STRIDE = 6
 
@@ -164,14 +169,19 @@ def probe_video_fps(video_path: str) -> float:
     return 24.0
 
 
-def save_character_thumbnail(rgb_crop: np.ndarray, dest_path: str | Path) -> str:
-    """Save a head crop RGB array as a 160x160 WebP thumbnail."""
+def save_character_thumbnail(
+    rgb_crop: np.ndarray,
+    dest_path: str | Path,
+    size: int = THUMB_SIZE,
+    quality: int = 85,
+) -> str:
+    """Save a head crop RGB array as a square WebP thumbnail."""
     dest = Path(dest_path)
     dest.parent.mkdir(parents=True, exist_ok=True)
     img = Image.fromarray(rgb_crop, mode="RGB")
-    if img.size != (THUMB_SIZE, THUMB_SIZE):
-        img = img.resize((THUMB_SIZE, THUMB_SIZE), Image.Resampling.BILINEAR)
-    img.save(str(dest), format="WEBP", quality=85)
+    if img.size != (size, size):
+        img = img.resize((size, size), Image.Resampling.BILINEAR)
+    img.save(str(dest), format="WEBP", quality=quality)
     return str(dest)
 
 
@@ -186,6 +196,7 @@ def scan_episodes(
     frame_reader: Optional[Callable[[str, Sequence[float]], tuple[list[tuple[int, np.ndarray]], float]]] = None,
     stage_cb: Optional[Callable[[str, str], None]] = None,
     progress_cb: Optional[Callable[[int, int, int, str], None]] = None,
+    preview_cb: Optional[Callable[[dict[str, Any]], None]] = None,
 ) -> dict[str, Any]:
     """Run end-to-end anime character recognition across episodes and scenes."""
     if mode not in ("fast", "full"):
@@ -199,12 +210,23 @@ def scan_episodes(
         if progress_cb:
             progress_cb(cur, total, pct, msg)
 
-    os.makedirs(str(thumbs_dir), exist_ok=True)
+    thumbs_path = Path(thumbs_dir)
+    os.makedirs(str(thumbs_path), exist_ok=True)
+
+    episodes = input_data.get("episodes") or []
+    total_scenes = sum(len(ep.get("scenes") or []) for ep in episodes)
 
     # 1. Ensure models are downloaded and loaded.
     if detector is None or embedder is None:
-        emit_stage("models", "Preparing anime character recognition models...")
-        model_paths = ensure_models()
+        emit_stage("models", "Checking / downloading character models...")
+        model_paths = ensure_models(
+            progress_cb=(
+                (lambda pct, msg: emit_progress(0, total_scenes, min(5, int(round(pct * 0.05))), msg))
+                if progress_cb
+                else None
+            )
+        )
+        emit_stage("init", "Loading head detector & CCIP embedder...")
         if detector is None:
             detector = AnimeDetector.from_paths(
                 model_paths["anime-head-v2m"],
@@ -215,8 +237,6 @@ def scan_episodes(
             embedder = CcipEmbedder(model_paths["anime-ccip-b36"])
 
     reader = frame_reader or read_video_frames
-    episodes = input_data.get("episodes") or []
-    total_scenes = sum(len(ep.get("scenes") or []) for ep in episodes)
 
     emit_stage("detect", f"Scanning {total_scenes} scenes ({mode} mode)...")
 
@@ -232,6 +252,10 @@ def scan_episodes(
         track_inputs: list[TrackInput] = []
         track_thumbs: dict[int, Optional[np.ndarray]] = {}
         processed_scenes = 0
+        faces_found = 0
+        tracks_found = 0
+        preview_seq = 0
+        last_preview_time = 0.0
 
         for ep in episodes:
             ep_id = str(ep["episodeId"])
@@ -268,6 +292,7 @@ def scan_episodes(
                 base_frame = int(round(start_sec * fps))
 
                 samples_for_tracker: list[tuple[int, list[Observation]]] = []
+                best_scene_obs: Optional[Observation] = None
                 for sample_idx, (local_frame, rgb) in enumerate(decoded):
                     h, w = rgb.shape[:2]
                     dets = detector.detect(rgb)
@@ -293,17 +318,23 @@ def scan_episodes(
                         rel_h = max(0.0, norm_bbox[3] - norm_bbox[1])
                         q = compute_clarity(raw_norm, rel_h)
                         thumb_crop = crop_head(rgb, d.bbox, scale=THUMB_CONTEXT, out_size=THUMB_SIZE)
-                        obs_list.append(
-                            Observation(
-                                frame=abs_frame,
-                                bbox=norm_bbox,
-                                score=d.score,
-                                norm=raw_norm,
-                                quality=q,
-                                embedding=vec,
-                                thumb_rgb=thumb_crop,
-                            )
+                        obs = Observation(
+                            frame=abs_frame,
+                            bbox=norm_bbox,
+                            score=d.score,
+                            norm=raw_norm,
+                            quality=q,
+                            embedding=vec,
+                            thumb_rgb=thumb_crop,
                         )
+                        obs_list.append(obs)
+                        faces_found += 1
+                        if (
+                            obs.quality >= LIVE_PREVIEW_MIN_QUALITY
+                            and obs.thumb_rgb is not None
+                            and (best_scene_obs is None or obs.quality > best_scene_obs.quality)
+                        ):
+                            best_scene_obs = obs
                     if obs_list:
                         samples_for_tracker.append((abs_frame, obs_list))
 
@@ -340,14 +371,43 @@ def scan_episodes(
                         )
                     )
                     track_thumbs[tid] = tr.best_obs.thumb_rgb
+                    tracks_found += 1
 
                 processed_scenes += 1
+
+                if preview_cb is not None and best_scene_obs is not None and best_scene_obs.thumb_rgb is not None:
+                    now = time.monotonic()
+                    if (
+                        preview_seq < LIVE_PREVIEW_IMMEDIATE_COUNT
+                        or (now - last_preview_time) >= LIVE_PREVIEW_INTERVAL_SEC
+                    ):
+                        live_path = thumbs_path / f"_live_{preview_seq:04d}.webp"
+                        save_character_thumbnail(
+                            best_scene_obs.thumb_rgb,
+                            live_path,
+                            size=LIVE_THUMB_SIZE,
+                            quality=80,
+                        )
+                        preview_seq += 1
+                        last_preview_time = now
+                        preview_cb(
+                            {
+                                "thumbPath": str(live_path),
+                                "episodeName": ep_name,
+                                "sceneIndex": processed_scenes,
+                                "totalScenes": total_scenes,
+                                "facesFound": faces_found,
+                                "tracksFound": tracks_found,
+                                "quality": round(float(best_scene_obs.quality), 3),
+                            }
+                        )
+
                 pct = int(round((processed_scenes / max(1, total_scenes)) * 85))
                 emit_progress(
                     processed_scenes,
                     total_scenes,
                     pct,
-                    f"Scanned {processed_scenes}/{total_scenes} scenes",
+                    f"{ep_name} · Scene {processed_scenes}/{total_scenes} ({faces_found} heads · {tracks_found} tracks)",
                 )
 
         store.conn.commit()
@@ -388,6 +448,12 @@ def scan_episodes(
         store.conn.commit()
         store.rebuild_scene_characters()
         clusters = store.build_character_clusters()
+
+    for live_file in thumbs_path.glob("_live_*.webp"):
+        try:
+            live_file.unlink()
+        except OSError:
+            pass
 
     emit_progress(total_scenes, total_scenes, 100, f"Found {len(clusters)} characters")
     emit_stage("done", f"Detected {len(clusters)} characters across {total_scenes} scenes")

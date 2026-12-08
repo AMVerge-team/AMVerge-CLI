@@ -529,6 +529,17 @@ class TestScannerAndCli:
 
         stages = []
         progress = []
+        previews = []
+        preview_sizes = []
+
+        def on_preview(payload):
+            previews.append(payload)
+            p = Path(payload["thumbPath"])
+            assert p.is_file()
+            with Image.open(p) as im:
+                assert im.format == "WEBP"
+                preview_sizes.append(im.size)
+
         result = scan_episodes(
             input_data,
             db_path=db,
@@ -539,6 +550,7 @@ class TestScannerAndCli:
             frame_reader=fake_reader,
             stage_cb=lambda s, m: stages.append((s, m)),
             progress_cb=lambda cur, tot, pct, m: progress.append((cur, tot, pct, m)),
+            preview_cb=on_preview,
         )
 
         assert result["totalScenes"] == 2
@@ -554,7 +566,26 @@ class TestScannerAndCli:
         assert any(s == "detect" for s, _ in stages)
         assert any(s == "cluster" for s, _ in stages)
         assert any(s == "done" for s, _ in stages)
+        # Per-scene progress updates include episode name, scene index, heads, and tracks
+        scene_progress = [p for p in progress if "Scene " in p[3]]
+        assert len(scene_progress) == 2
+        assert scene_progress[0][0] == 1 and scene_progress[0][1] == 2
+        assert "Episode 1" in scene_progress[0][3]
+        assert "heads" in scene_progress[0][3] and "tracks" in scene_progress[0][3]
+        assert scene_progress[1][0] == 2 and scene_progress[1][1] == 2
         assert progress[-1][2] == 100
+        # Live previews emitted for both scenes (first 6 immediate), 128x128 WebP, and cleaned up after scan
+        assert len(previews) == 2
+        assert preview_sizes == [(128, 128), (128, 128)]
+        assert previews[0]["episodeName"] == "Episode 1"
+        assert previews[0]["sceneIndex"] == 1
+        assert previews[0]["totalScenes"] == 2
+        assert previews[0]["facesFound"] > 0
+        assert previews[0]["tracksFound"] == 1
+        assert previews[0]["quality"] >= 0.35
+        assert previews[1]["sceneIndex"] == 2
+        assert previews[1]["tracksFound"] == 2
+        assert list(thumbs.glob("_live_*.webp")) == []
 
     def test_cli_list_rename_merge_and_scan_ipc(self, tmp_path: Path):
         db = tmp_path / "cli.db"
@@ -605,16 +636,38 @@ class TestScannerAndCli:
         assert res_suggest.exit_code == 0, res_suggest.output
         assert json.loads(res_suggest.stdout) == {"suggestions": []}
 
-        # scan --ipc emits STAGE|, PROGRESS|, RESULT| on stdout
+        # scan --ipc emits STAGE|, PREVIEW|, PROGRESS|, RESULT| on stdout
         inp = tmp_path / "input.json"
         inp.write_text(json.dumps({"episodes": []}), encoding="utf-8")
         thumbs = tmp_path / "thumbs_ipc"
 
-        def _fake_scan(input_data, db_path, thumbs_dir, mode="fast", stage_cb=None, progress_cb=None):
+        def _fake_scan(
+            input_data,
+            db_path,
+            thumbs_dir,
+            mode="fast",
+            stage_cb=None,
+            progress_cb=None,
+            preview_cb=None,
+        ):
             if stage_cb:
                 stage_cb("detect", "Scanning")
+            if preview_cb:
+                preview_cb(
+                    {
+                        "thumbPath": str(Path(thumbs_dir) / "_live_0000.webp"),
+                        "episodeName": "Episode 1",
+                        "sceneIndex": 1,
+                        "totalScenes": 2,
+                        "facesFound": 3,
+                        "tracksFound": 1,
+                        "quality": 0.85,
+                    }
+                )
             if progress_cb:
-                progress_cb(1, 1, 100, "Done")
+                progress_cb(1, 2, 43, "Episode 1 · Scene 1/2 (3 heads · 1 tracks)")
+                progress_cb(2, 2, 85, "Episode 1 · Scene 2/2 (6 heads · 2 tracks)")
+                progress_cb(2, 2, 100, "Done")
             return {"dbPath": str(db_path), "characters": [], "totalTracks": 0, "totalScenes": 0}
 
         with patch("amverge.core.characters.scanner.scan_episodes", side_effect=_fake_scan):
@@ -637,8 +690,16 @@ class TestScannerAndCli:
         assert res_ipc.exit_code == 0, res_ipc.output
         lines = [ln for ln in res_ipc.stdout.splitlines() if ln.strip()]
         assert lines[0] == "STAGE|detect|Scanning"
-        assert lines[1] == "PROGRESS|1|1|100|Done"
-        assert lines[2].startswith("RESULT|")
-        res_payload = json.loads(lines[2].split("|", 1)[1])
+        assert lines[1].startswith("PREVIEW|")
+        preview_payload = json.loads(lines[1].split("|", 1)[1])
+        assert preview_payload["episodeName"] == "Episode 1"
+        assert preview_payload["sceneIndex"] == 1
+        assert preview_payload["facesFound"] == 3
+        assert preview_payload["tracksFound"] == 1
+        assert lines[2] == "PROGRESS|1|2|43|Episode 1 · Scene 1/2 (3 heads · 1 tracks)"
+        assert lines[3] == "PROGRESS|2|2|85|Episode 1 · Scene 2/2 (6 heads · 2 tracks)"
+        assert lines[4] == "PROGRESS|2|2|100|Done"
+        assert lines[5].startswith("RESULT|")
+        res_payload = json.loads(lines[5].split("|", 1)[1])
         assert res_payload["totalScenes"] == 0
         assert res_payload["characters"] == []
