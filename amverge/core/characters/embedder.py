@@ -109,7 +109,13 @@ class CcipEmbedder:
                 raise ValueError("Either model_path or session must be provided")
             import onnxruntime as ort
 
-            eps = providers if providers is not None else select_providers()
+            # CAFormer-B36 splits into ~173 tiny CoreML partitions on macOS (2.7x slower than CPU),
+            # while CUDA/DirectML accelerate it cleanly.
+            eps = (
+                providers
+                if providers is not None
+                else [p for p in select_providers() if p != "CoreMLExecutionProvider"] or ["CPUExecutionProvider"]
+            )
             sess_opts = ort.SessionOptions()
             sess_opts.log_severity_level = 3
             session = ort.InferenceSession(model_path, sess_options=sess_opts, providers=eps)

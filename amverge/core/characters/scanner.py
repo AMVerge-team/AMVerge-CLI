@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 import os
 import time
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
 
@@ -51,8 +52,8 @@ def sample_scene_timestamps(
             ts = [start_sec + duration * 0.5]
         return [min(end_sec, max(start_sec, t)) for t in ts]
 
-    # fast mode
-    fracs = [0.20, 0.35, 0.50, 0.65, 0.80] if duration > 4.0 else [0.20, 0.50, 0.80]
+    # fast mode: 2 frames for short scenes (<=4s), 3 frames for longer scenes
+    fracs = [0.20, 0.50, 0.80] if duration > 4.0 else [0.30, 0.70]
     return [start_sec + duration * f for f in fracs]
 
 
@@ -132,6 +133,92 @@ def _read_frames_cv2(video_path: str, timestamps: Sequence[float]) -> tuple[list
         return frames, fps
     finally:
         cap.release()
+
+
+class SequentialVideoReader:
+    """Keeps one PyAV container open per episode and decodes forward for nearby timestamps.
+
+    Avoids re-opening the file and flushing/seeking from keyframes on every scene.
+    """
+
+    SEEK_GAP_SEC = 4.0
+
+    def __init__(self, video_path: str) -> None:
+        self.video_path = video_path
+        self._container: Any = None
+        self._stream: Any = None
+        self._decoder: Any = None
+        self.fps: float = 24.0
+        self._time_base: float = 1.0 / 24.0
+        self._last_ts: float = -1.0
+
+    def __enter__(self) -> "SequentialVideoReader":
+        if self.video_path and os.path.isfile(self.video_path):
+            try:
+                import av
+
+                self._container = av.open(self.video_path)
+                if self._container.streams.video:
+                    self._stream = self._container.streams.video[0]
+                    self._stream.thread_type = "AUTO"
+                    if self._stream.average_rate:
+                        self.fps = float(self._stream.average_rate)
+                    self._time_base = (
+                        float(self._stream.time_base) if self._stream.time_base else (1.0 / self.fps)
+                    )
+                    self._decoder = self._container.decode(self._stream)
+            except Exception:
+                self.close()
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self._container is not None:
+            try:
+                self._container.close()
+            except Exception:
+                pass
+        self._container = None
+        self._stream = None
+        self._decoder = None
+
+    def read(self, timestamps: Sequence[float]) -> tuple[list[tuple[int, np.ndarray]], float]:
+        if self._container is None or self._stream is None:
+            return read_video_frames(self.video_path, timestamps)
+
+        frames: list[tuple[int, np.ndarray]] = []
+        half_frame = 0.5 / max(self.fps, 1.0)
+        for idx, ts in enumerate(timestamps):
+            need_seek = (
+                self._decoder is None
+                or self._last_ts < 0.0
+                or ts < self._last_ts - half_frame
+                or (ts - self._last_ts) > self.SEEK_GAP_SEC
+            )
+            if need_seek:
+                target_pts = max(0, int(ts / self._time_base)) if self._time_base > 0 else 0
+                try:
+                    self._container.seek(target_pts, stream=self._stream, any_frame=False, backward=True)
+                    self._decoder = self._container.decode(self._stream)
+                except Exception:
+                    return read_video_frames(self.video_path, timestamps)
+
+            chosen: Optional[np.ndarray] = None
+            frame_idx = int(round(ts * self.fps))
+            assert self._decoder is not None
+            for frame in self._decoder:
+                f_ts = float(frame.pts * self._time_base) if frame.pts is not None else ts
+                self._last_ts = f_ts
+                if f_ts >= ts - half_frame or chosen is None:
+                    chosen = frame.to_ndarray(format="rgb24")
+                    frame_idx = int(round(f_ts * self.fps))
+                if f_ts >= ts - half_frame:
+                    break
+            if chosen is not None:
+                frames.append((frame_idx if frame_idx >= 0 else idx, _resize_frame_if_needed(chosen)))
+        return frames, self.fps
 
 
 def read_video_frames(video_path: str, timestamps: Sequence[float]) -> tuple[list[tuple[int, np.ndarray]], float]:
@@ -230,7 +317,7 @@ def scan_episodes(
         if detector is None:
             detector = AnimeDetector.from_paths(
                 model_paths["anime-head-v2m"],
-                model_paths["anime-person-v1m"],
+                model_paths["anime-person-v1m"] if mode == "full" else None,
                 params=DetectorParams(),
             )
         if embedder is None:
@@ -246,7 +333,7 @@ def scan_episodes(
         min_tracks=2 if total_scenes >= 4 else 1,
     )
 
-    with CharacterStore(db_path) as store:
+    with CharacterStore(db_path) as store, ExitStack() as stack:
         store.clear_scan_data()
 
         track_inputs: list[TrackInput] = []
@@ -264,7 +351,10 @@ def scan_episodes(
             store.upsert_episode(ep_id, ep_name, source_path)
 
             ep_fps = probe_video_fps(source_path) if mode == "full" and source_path else 24.0
-
+            use_seq_reader = frame_reader is None and bool(source_path and os.path.isfile(source_path))
+            seq_reader = stack.enter_context(SequentialVideoReader(source_path)) if use_seq_reader else None
+            if seq_reader is not None and mode == "full":
+                ep_fps = seq_reader.fps
             for sc in ep.get("scenes") or []:
                 clip_id = str(sc["clipId"])
                 start_sec = float(sc["startSec"])
@@ -281,14 +371,18 @@ def scan_episodes(
                     thumb_path=thumb_path,
                 )
 
-                # Prefer cut clip if it exists on disk; otherwise seek inside sourcePath.
-                use_clip = bool(clip_path and os.path.isfile(str(clip_path)))
-                video_file = str(clip_path) if use_clip else source_path
-                sample_start = 0.0 if use_clip else start_sec
-                sample_end = max(0.0, end_sec - start_sec) if use_clip else end_sec
-                timestamps = sample_scene_timestamps(sample_start, sample_end, mode=mode, fps=ep_fps)
-
-                decoded, fps = reader(video_file, timestamps)
+                if seq_reader is not None:
+                    use_clip = False
+                    timestamps = sample_scene_timestamps(start_sec, end_sec, mode=mode, fps=ep_fps)
+                    decoded, fps = seq_reader.read(timestamps)
+                else:
+                    # Prefer cut clip if it exists on disk; otherwise seek inside sourcePath.
+                    use_clip = bool(clip_path and os.path.isfile(str(clip_path)))
+                    video_file = str(clip_path) if use_clip else source_path
+                    sample_start = 0.0 if use_clip else start_sec
+                    sample_end = max(0.0, end_sec - start_sec) if use_clip else end_sec
+                    timestamps = sample_scene_timestamps(sample_start, sample_end, mode=mode, fps=ep_fps)
+                    decoded, fps = reader(video_file, timestamps)
                 base_frame = int(round(start_sec * fps))
 
                 samples_for_tracker: list[tuple[int, list[Observation]]] = []
