@@ -20,6 +20,39 @@ NORM_FULL = 400.0
 FULL_HEIGHT = 0.12
 
 
+def crop_portrait(
+    rgb: np.ndarray,
+    bbox: Sequence[float],
+    context: float = 2.0,
+    face_y: float = 0.4,
+    out_size: int = 224,
+) -> np.ndarray:
+    """Frame a head-and-shoulders square portrait strictly inside the frame (zero black bars).
+
+    Ported from AutoScene's `portrait_region`: places the head centre at `face_y` (40% down)
+    with `context`x width around the head, clamped inside `[0, W] x [0, H]`.
+    """
+    h, w = int(rgb.shape[0]), int(rgb.shape[1])
+    x1, y1, x2, y2 = float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3])
+    side = max(x2 - x1, y2 - y1)
+    if side <= 0.0 or w <= 0 or h <= 0:
+        return np.zeros((out_size, out_size, 3), dtype=np.uint8)
+    cx = (x1 + x2) / 2.0
+    cy = (y1 + y2) / 2.0
+    r = side * float(context)
+    fit = min(w / r, h / r, 1.0)
+    r = max(1.0, r * fit)
+    x0 = max(0.0, min(cx - r / 2.0, float(w) - r))
+    y0 = max(0.0, min(cy - r * float(face_y), float(h) - r))
+    left = int(round(x0))
+    top = int(round(y0))
+    right = min(w, max(left + 1, int(round(x0 + r))))
+    bottom = min(h, max(top + 1, int(round(y0 + r))))
+    cropped = Image.fromarray(rgb, mode="RGB").crop((left, top, right, bottom))
+    resized = cropped.resize((out_size, out_size), Image.Resampling.BILINEAR)
+    return np.asarray(resized, dtype=np.uint8)
+
+
 def crop_head(
     rgb: np.ndarray,
     bbox: Sequence[float],

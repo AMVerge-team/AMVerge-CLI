@@ -12,19 +12,19 @@ from PIL import Image
 
 from .cluster import ClusterParams, TrackInput, cluster_tracks
 from .detector import AnimeDetector, DetectorParams
-from .embedder import CROP_SCALE, CROP_SIZE, CcipEmbedder, compute_clarity, crop_head
+from .embedder import CROP_SCALE, CROP_SIZE, CcipEmbedder, compute_clarity, crop_head, crop_portrait
 from .registry import ensure_models
 from .store import CharacterStore, make_scene_key
 from .tracker import Observation, Track, TrackerParams, track_scene
 
 DECODE_MAX_W = 1280
 DECODE_MAX_H = 720
-THUMB_SIZE = 160
+THUMB_SIZE = 224
 LIVE_THUMB_SIZE = 128
 LIVE_PREVIEW_MIN_QUALITY = 0.35
 LIVE_PREVIEW_IMMEDIATE_COUNT = 6
 LIVE_PREVIEW_INTERVAL_SEC = 0.25
-THUMB_CONTEXT = 1.7
+THUMB_CONTEXT = 2.0
 FULL_STRIDE = 6
 
 
@@ -411,7 +411,7 @@ def scan_episodes(
                         )
                         rel_h = max(0.0, norm_bbox[3] - norm_bbox[1])
                         q = compute_clarity(raw_norm, rel_h)
-                        thumb_crop = crop_head(rgb, d.bbox, scale=THUMB_CONTEXT, out_size=THUMB_SIZE)
+                        thumb_crop = crop_portrait(rgb, d.bbox, context=THUMB_CONTEXT, out_size=THUMB_SIZE)
                         obs = Observation(
                             frame=abs_frame,
                             bbox=norm_bbox,
@@ -515,8 +515,19 @@ def scan_episodes(
         for idx, cl in enumerate(result.clusters, start=1):
             cid = cl.pin_key or f"char_{idx:03d}"
             char_ids.append(cid)
-            # Pick highest-quality member track for character thumbnail.
-            best_member_i = max(cl.member_indices, key=lambda mi: track_inputs[mi].quality)
+            # Pick clearest + most typical portrait (quality + cosine similarity to cluster centroid)
+            # so a stray back-of-head outlier does not beat a clear front-facing shot.
+            centroid = np.mean([track_inputs[mi].embedding for mi in cl.member_indices], axis=0)
+            c_norm = float(np.linalg.norm(centroid))
+            if c_norm > 1e-6:
+                centroid = centroid / c_norm
+
+            def _portrait_rank(mi: int) -> float:
+                ti = track_inputs[mi]
+                sim = float(np.dot(ti.embedding, centroid)) if c_norm > 1e-6 else 0.0
+                return 0.55 * ti.quality + 0.45 * max(0.0, sim)
+
+            best_member_i = max(cl.member_indices, key=_portrait_rank)
             best_tid = track_inputs[best_member_i].track_id
             thumb_rgb = track_thumbs.get(best_tid)
             saved_thumb: Optional[str] = None

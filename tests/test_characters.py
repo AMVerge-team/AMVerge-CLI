@@ -562,7 +562,7 @@ class TestScannerAndCli:
         assert Path(ch["thumbnailPath"]).is_file()
         with Image.open(ch["thumbnailPath"]) as im:
             assert im.format == "WEBP"
-            assert im.size == (160, 160)
+            assert im.size == (224, 224)
         assert any(s == "detect" for s, _ in stages)
         assert any(s == "cluster" for s, _ in stages)
         assert any(s == "done" for s, _ in stages)
