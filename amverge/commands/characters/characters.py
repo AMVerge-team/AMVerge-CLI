@@ -185,6 +185,26 @@ def rename_character(
         ok(f"Renamed {char_id} to {name}")
 
 
+@characters.command("delete")
+def delete_characters_cmd(
+    db: Path = typer.Option(..., "--db", help="Path to SQLite character database"),
+    ids: str = typer.Option(..., "--ids", help="Comma-separated character IDs to delete"),
+    as_json: bool = typer.Option(False, "--json", help="Emit machine-readable JSON"),
+) -> None:
+    """Delete one or more irrelevant character clusters from the database."""
+    from ...core.characters.store import CharacterStore
+
+    id_list = [s.strip() for s in ids.split(",") if s.strip()]
+    with CharacterStore(db) as store:
+        clusters = store.delete_characters(id_list)
+
+    payload = {"dbPath": str(db), "characters": clusters}
+    if as_json:
+        _emit_json(payload)
+    else:
+        ok(f"Removed {len(id_list)} character(s)")
+
+
 @characters.command("suggest-names")
 def suggest_names_cmd(
     db: Path = typer.Option(..., "--db", help="Path to SQLite character database"),

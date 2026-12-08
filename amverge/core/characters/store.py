@@ -538,3 +538,17 @@ class CharacterStore:
             raise KeyError(f"Character not found: {char_id}")
         self.conn.commit()
         return self.build_character_clusters()
+
+    def delete_characters(self, char_ids: Sequence[str]) -> list[dict[str, Any]]:
+        """Delete one or more irrelevant character clusters and return updated clusters."""
+        ids = [c.strip() for c in char_ids if c and c.strip()]
+        if not ids:
+            return self.build_character_clusters()
+        placeholders = ",".join("?" for _ in ids)
+        cur = self.conn.cursor()
+        cur.execute(f"DELETE FROM character_pins WHERE character_id IN ({placeholders})", ids)
+        cur.execute(f"DELETE FROM track_assignments WHERE character_id IN ({placeholders})", ids)
+        cur.execute(f"DELETE FROM scene_characters WHERE character_id IN ({placeholders})", ids)
+        cur.execute(f"DELETE FROM characters WHERE id IN ({placeholders})", ids)
+        self.conn.commit()
+        return self.build_character_clusters()
