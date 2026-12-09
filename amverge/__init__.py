@@ -191,6 +191,16 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     'download_model': ('.core.depth', 'download_model'),
     'generate_depth_map': ('.core.depth', 'generate_depth_map'),
     'is_model_downloaded': ('.core.depth', 'is_model_downloaded'),
+    # .core.vocals
+    'VOCAL_REGISTRY': ('.core.vocals', 'VOCAL_REGISTRY'),
+    'VocalSeparator': ('.core.vocals', 'VocalSeparator'),
+    'delete_vocal_model': ('.core.vocals', 'delete_vocal_model'),
+    'download_vocal_model': ('.core.vocals', 'download_vocal_model'),
+    'ensure_vocal_model': ('.core.vocals', 'ensure_vocal_model'),
+    'extract_vocals': ('.core.vocals', 'extract_vocals'),
+    'get_vocal_model_path': ('.core.vocals', 'get_vocal_model_path'),
+    'get_vocal_models_dir': ('.core.vocals', 'get_vocal_models_dir'),
+    'is_vocal_model_downloaded': ('.core.vocals', 'is_vocal_model_downloaded'),
 }
 
 # names whose import is optional: on importerror they degrade to these
@@ -204,12 +214,21 @@ _OPTIONAL_FALLBACKS: dict[str, Any] = {
     'SystemMonitor': None,
     'UPSCALE_AVAILABLE': False,
     'UPSCALE_MODEL_KEYS': [],
+    'VOCAL_REGISTRY': {},
+    'VocalSeparator': None,
+    'delete_vocal_model': None,
     'download_model': None,
+    'download_vocal_model': None,
     'download_weights': None,
+    'ensure_vocal_model': None,
+    'extract_vocals': None,
     'format_eta': lambda s: "--:--",
     'generate_depth_map': None,
+    'get_vocal_model_path': None,
+    'get_vocal_models_dir': None,
     'get_weight_path': None,
     'is_model_downloaded': None,
+    'is_vocal_model_downloaded': None,
     'is_weight_downloaded': None,
     'load_weights_if_available': None,
     'sample_cpu': None,
@@ -338,4 +357,9 @@ __all__ = [
     "DEPTH_AVAILABLE", "generate_depth_map",
     "download_model", "is_model_downloaded",
     "MODEL_CONFIGS", "COLMAPS",
+    # vocals
+    "VOCAL_REGISTRY", "VocalSeparator", "extract_vocals",
+    "ensure_vocal_model", "download_vocal_model",
+    "is_vocal_model_downloaded", "delete_vocal_model",
+    "get_vocal_model_path", "get_vocal_models_dir",
 ]

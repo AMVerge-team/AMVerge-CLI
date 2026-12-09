@@ -25,6 +25,7 @@ VOCALS_REGISTRY: dict[str, dict[str, Any]] = {
     key: _build_model_entry(key, raw)
     for key, raw in _registry_data.get("models", {}).items()
 }
+VOCAL_REGISTRY = VOCALS_REGISTRY
 
 
 def get_vocal_model(key: str = DEFAULT_VOCAL_MODEL) -> Optional[dict[str, Any]]:
@@ -33,6 +34,9 @@ def get_vocal_model(key: str = DEFAULT_VOCAL_MODEL) -> Optional[dict[str, Any]]:
 
 def get_vocals_dir() -> str:
     return os.path.join(get_amverge_config_dir(), "models", "vocals")
+
+
+get_vocal_models_dir = get_vocals_dir
 
 
 def get_vocal_model_path(key: str = DEFAULT_VOCAL_MODEL) -> str:
@@ -72,3 +76,23 @@ def download_vocal_model(
         )
     except Exception as exc:
         raise RuntimeError(f"Download failed for {label}: {exc}") from exc
+
+
+def ensure_vocal_model(
+    key: str = DEFAULT_VOCAL_MODEL,
+    progress_cb: Optional[Callable[[int, str], None]] = None,
+    retries: int = 3,
+) -> str:
+    """Ensure the vocal isolation model is downloaded and return its local path."""
+    if not is_vocal_model_downloaded(key):
+        download_vocal_model(key, progress_cb=progress_cb, retries=retries)
+    return get_vocal_model_path(key)
+
+
+def delete_vocal_model(key: str = DEFAULT_VOCAL_MODEL) -> bool:
+    """Delete a downloaded vocal isolation model file. Returns True if removed."""
+    path = get_vocal_model_path(key)
+    if os.path.exists(path):
+        os.remove(path)
+        return True
+    return False

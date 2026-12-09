@@ -430,6 +430,30 @@ Audio is trimmed to match kept video segments; use `--no-audio` to drop.
 
 ---
 
+### `amverge vocals extract`
+
+Isolate vocals and anime voicelines from a video or audio file using UVR-MDX-NET-Voc_FT (ONNX Runtime).
+
+```bash
+amverge vocals extract --input episode.mp4 --output vocals.mp3
+amverge vocals extract -i episode.mp4 -o line.wav --start 12.5 --end 20.0 --format wav
+amverge vocals extract -i episode.mp4 -o vocals.mp3 --model uvr_mdx_voc_ft --ipc
+```
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--input / -i` | required | Input video or audio file |
+| `--output / -o` | required | Output audio file path |
+| `--start` | - | Optional start time in seconds |
+| `--end` | - | Optional end time in seconds |
+| `--format / -f` | `mp3` | Output format: `mp3` or `wav` |
+| `--model / -m` | `uvr_mdx_voc_ft` | Vocal isolation model key |
+| `--ipc` | false | Emit newline-delimited IPC events (`STAGE`, `PROGRESS`, `RESULT`, `ERROR`) to stdout |
+
+Requires `pip install "amverge[vocals]"` and `ffmpeg` on PATH. Model weights are downloaded automatically on first run.
+
+---
+
 ### `amverge pipeline`
 
 Chain deadframe removal, AI upscaling, and frame interpolation into a single run.
