@@ -29,6 +29,7 @@ def scan(
     db: Path = typer.Option(..., "--db", help="Path to SQLite character database"),
     thumbs_dir: Path = typer.Option(..., "--thumbs-dir", help="Directory to save character WebP thumbnails"),
     mode: str = typer.Option("fast", "--mode", help="Scan mode: fast or full"),
+    embedder: str = typer.Option("ccip", "--embedder", help="Embedding backend: ccip or dinov2"),
     ipc: bool = typer.Option(False, "--ipc", help="Emit newline-delimited IPC lines on stdout"),
     as_json: bool = typer.Option(False, "--json", help="Emit final JSON result on stdout"),
 ) -> None:
@@ -66,6 +67,7 @@ def scan(
             db_path=db,
             thumbs_dir=thumbs_dir,
             mode=mode,
+            embedder_name=embedder,
             stage_cb=on_stage if ipc else None,
             progress_cb=on_progress if ipc else None,
             preview_cb=on_preview if ipc else None,
@@ -224,6 +226,44 @@ def suggest_names_cmd(
     banner("characters suggest-names")
     if not suggestions:
         console.print("[dim]No matches found.[/dim]")
+        return
+
+    table = make_table(
+        ("Character ID", "bold", {}),
+        ("Suggested Name", None, {}),
+        ("Confidence", None, {"justify": "right"}),
+    )
+    for s in suggestions:
+        table.add_row(s["characterId"], s["suggestedName"], f"{s['confidence']:.3f}")
+    console.print(table)
+
+
+@characters.command("auto-name")
+def auto_name_cmd(
+    db: Path = typer.Option(..., "--db", help="Path to SQLite character database"),
+    min_confidence: float = typer.Option(0.35, "--min-confidence", help="Minimum Danbooru character tag confidence"),
+    as_json: bool = typer.Option(False, "--json", help="Emit machine-readable JSON"),
+) -> None:
+    """Auto-name characters using Camais03/camie-tagger-v2 ONNX character tags."""
+    from ...core.characters.tagger import auto_name_characters
+
+    try:
+        suggestions = auto_name_characters(str(db), min_confidence=min_confidence)
+    except Exception as exc:
+        if as_json:
+            _emit_json({"error": str(exc)})
+        else:
+            fail(str(exc))
+        raise typer.Exit(1)
+
+    payload = {"suggestions": suggestions}
+    if as_json:
+        _emit_json(payload)
+        return
+
+    banner("characters auto-name")
+    if not suggestions:
+        console.print("[dim]No character tag matches found.[/dim]")
         return
 
     table = make_table(

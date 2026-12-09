@@ -183,3 +183,98 @@ class CcipEmbedder:
     ) -> tuple[np.ndarray, float]:
         crop = crop_head(rgb, bbox, scale=scale, out_size=CROP_SIZE)
         return self.embed_crops([crop])[0]
+
+
+DINO_REID_MODEL_ID = "AARecords/AAR-AnimeReID"
+
+
+class DinoReIdEmbedder:
+    """Optional DINOv2 character ReID embedder (`AARecords/AAR-AnimeReID`, Apache 2.0).
+
+    Runs in FP16 on CUDA/MPS or FP32 on CPU, returning unit-normalized CLS embeddings.
+    Requires `torch` and `transformers` (installed via the `scout` or `all` AI pack).
+    """
+
+    norm_floor: float = 0.0
+    norm_full: float = 1.0
+
+    def __init__(
+        self,
+        model_id: str = DINO_REID_MODEL_ID,
+        *,
+        batch_size: int = 8,
+        device: Optional[str] = None,
+        model: Any = None,
+        processor: Any = None,
+    ) -> None:
+        self.batch_size = max(1, int(batch_size))
+        self.model_id = model_id
+
+        if model is not None and processor is not None:
+            self.model = model
+            self.processor = processor
+            self.device = device or "cpu"
+            self._dtype = None
+            return
+
+        try:
+            import torch
+            from transformers import AutoImageProcessor, AutoModel
+        except ImportError as exc:
+            raise RuntimeError(
+                "DINOv2 embedder requires PyTorch and transformers. "
+                "Install the 'scout' or 'all' AI pack in Settings -> Dependencies."
+            ) from exc
+
+        if device is None:
+            if torch.cuda.is_available():
+                device = "cuda"
+            elif getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
+                device = "mps"
+            else:
+                device = "cpu"
+        self.device = device
+        self._dtype = torch.float16 if device in ("cuda", "mps") else torch.float32
+
+        # AAR-AnimeReID stores the DINOv2 backbone under the `backbone` subfolder on HuggingFace.
+        try:
+            self.processor = AutoImageProcessor.from_pretrained(model_id, subfolder="backbone")
+            self.model = AutoModel.from_pretrained(model_id, subfolder="backbone")
+        except Exception:
+            self.processor = AutoImageProcessor.from_pretrained(model_id)
+            self.model = AutoModel.from_pretrained(model_id)
+
+        self.model.to(device=self.device, dtype=self._dtype).eval()
+
+    def embed_crops(self, crops: Sequence[np.ndarray]) -> list[tuple[np.ndarray, float]]:
+        """Embed a sequence of uint8 RGB crops into unit-normalized CLS vectors."""
+        if not crops:
+            return []
+
+        import torch
+
+        results: list[tuple[np.ndarray, float]] = []
+        with torch.inference_mode():
+            for start in range(0, len(crops), self.batch_size):
+                chunk = crops[start : start + self.batch_size]
+                pil_images = [Image.fromarray(c, mode="RGB") for c in chunk]
+                inputs = self.processor(images=pil_images, return_tensors="pt")
+                pixel_values = inputs["pixel_values"]
+                if self._dtype is not None:
+                    pixel_values = pixel_values.to(device=self.device, dtype=self._dtype)
+                else:
+                    pixel_values = pixel_values.to(device=self.device)
+                outputs = self.model(pixel_values=pixel_values)
+                cls_tokens = outputs.last_hidden_state[:, 0].float().cpu().numpy()
+                for i in range(len(chunk)):
+                    results.append(unit_normalize(cls_tokens[i]))
+        return results
+
+    def embed_head(
+        self,
+        rgb: np.ndarray,
+        bbox: Sequence[float],
+        scale: float = CROP_SCALE,
+    ) -> tuple[np.ndarray, float]:
+        crop = crop_head(rgb, bbox, scale=scale, out_size=CROP_SIZE)
+        return self.embed_crops([crop])[0]

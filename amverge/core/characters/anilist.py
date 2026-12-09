@@ -95,29 +95,86 @@ def _download_portrait_crop(url: str, timeout: int = 15) -> Optional[np.ndarray]
     return np.asarray(resized, dtype=np.uint8)
 
 
+def _score_character_against_cast(ch: dict[str, Any], cast_emb: np.ndarray) -> Optional[float]:
+    """Score a character against a cast portrait embedding using top-K prototypes (mean of top-2)."""
+    protos = ch.get("prototypes") or []
+    valid_sims: list[float] = []
+    for p in protos:
+        if p is not None and p.shape == cast_emb.shape:
+            valid_sims.append(float(np.dot(p, cast_emb)))
+    if valid_sims:
+        valid_sims.sort(reverse=True)
+        top = valid_sims[:2]
+        return float(sum(top) / len(top))
+
+    centroid = ch.get("centroid")
+    if centroid is None or centroid.size == 0 or centroid.shape != cast_emb.shape:
+        return None
+    return float(np.dot(centroid, cast_emb))
+
+
 def match_cast_embeddings(
     characters: list[dict[str, Any]],
     cast_entries: list[dict[str, Any]],
     min_cos: float = DEFAULT_MIN_COS,
 ) -> list[dict[str, Any]]:
-    """Greedy 1-to-1 cosine matching between character centroids and cast portrait embeddings."""
+    """Optimal 1-to-1 matching between character prototypes/centroids and cast portrait embeddings.
+
+    Uses Hungarian assignment (`scipy.optimize.linear_sum_assignment`) when scipy is
+    available, falling back to greedy 1-to-1 matching otherwise.
+    """
+    valid_chars = [
+        ch
+        for ch in characters
+        if (ch.get("prototypes") or (ch.get("centroid") is not None and ch["centroid"].size > 0))
+    ]
+    valid_cast = [e for e in cast_entries if e.get("embedding") is not None]
+    if not valid_chars or not valid_cast:
+        return []
+
+    n_chars = len(valid_chars)
+    n_cast = len(valid_cast)
+    scores = np.full((n_chars, n_cast), -1.0, dtype=np.float32)
+
+    for i, ch in enumerate(valid_chars):
+        for j, entry in enumerate(valid_cast):
+            s = _score_character_against_cast(ch, entry["embedding"])
+            if s is not None:
+                scores[i, j] = s
+
+    suggestions: list[dict[str, Any]] = []
+    try:
+        from scipy.optimize import linear_sum_assignment
+
+        cost = np.where(scores >= min_cos, -scores, 0.0)
+        row_ind, col_ind = linear_sum_assignment(cost)
+        for r, c in zip(row_ind.tolist(), col_ind.tolist()):
+            cos = float(scores[r, c])
+            if cos >= min_cos:
+                suggestions.append(
+                    {
+                        "characterId": str(valid_chars[r]["id"]),
+                        "suggestedName": str(valid_cast[c]["name"]),
+                        "confidence": round(cos, 4),
+                        "portraitUrl": str(valid_cast[c]["portraitUrl"]),
+                    }
+                )
+        suggestions.sort(key=lambda item: item["confidence"], reverse=True)
+        return suggestions
+    except ImportError:
+        pass
+
+    # Fallback: greedy 1-to-1 matching.
     pairs: list[tuple[float, str, str, str]] = []
-    for ch in characters:
-        centroid = ch.get("centroid")
-        if centroid is None or centroid.size == 0:
-            continue
-        for entry in cast_entries:
-            emb = entry.get("embedding")
-            if emb is None or emb.shape != centroid.shape:
-                continue
-            cos = float(np.dot(centroid, emb))
+    for i, ch in enumerate(valid_chars):
+        for j, entry in enumerate(valid_cast):
+            cos = float(scores[i, j])
             if cos >= min_cos:
                 pairs.append((cos, str(ch["id"]), str(entry["name"]), str(entry["portraitUrl"])))
 
     pairs.sort(key=lambda item: item[0], reverse=True)
     used_chars: set[str] = set()
     used_names: set[str] = set()
-    suggestions: list[dict[str, Any]] = []
     for cos, cid, name, url in pairs:
         if cid in used_chars or name in used_names:
             continue
@@ -146,8 +203,11 @@ def suggest_names(
     """Suggest AniList character names for clusters stored in `db_path`."""
     with CharacterStore(db_path) as store:
         characters = store.get_characters_with_centroids()
+        top_embs = store.get_character_top_embeddings(top_k=5)
     if not characters:
         return []
+    for ch in characters:
+        ch["prototypes"] = top_embs.get(ch["id"], [])
 
     fetcher = cast_fetcher or fetch_anilist_cast
     cast = fetcher(anime_title)

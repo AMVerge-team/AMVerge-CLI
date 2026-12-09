@@ -58,13 +58,15 @@ class Observation:
     quality: float
     embedding: np.ndarray  # unit-length float32
     thumb_rgb: Optional[np.ndarray] = field(default=None, repr=False)
+    has_face: bool = False
 
     @property
     def height(self) -> float:
         return max(0.0, self.bbox[3] - self.bbox[1])
 
     def clarity_key(self) -> tuple[float, float, int]:
-        return (self.quality, self.height, self.frame)
+        face_bonus = 0.35 if self.has_face else 0.0
+        return (self.quality + face_bonus, self.height, self.frame)
 
 
 @dataclass

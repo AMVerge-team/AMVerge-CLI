@@ -35,6 +35,17 @@
       "license": "OpenRAIL",
       "description": "Character identity embeddings (anime), 768-d CCIP vectors",
       "source": "deepghs ccip_onnx ccip-caformer_b36-24 (CAFormer-B36, character-image embedding)"
+    },
+    "anime-face-v14s": {
+      "name": "Anime Face Detector v1.4s",
+      "method": "onnx",
+      "category": "characters",
+      "file": "anime_face_detect_v14s.onnx",
+      "url": "https://huggingface.co/deepghs/anime_face_detection/resolve/main/face_detect_v1.4_s/model.onnx",
+      "size_bytes": 44583229,
+      "license": "MIT",
+      "description": "Frontal face detection (anime), used to prefer frontal-face portraits",
+      "source": "deepghs anime_face_detection face_detect_v1.4_s (YOLOv8s)"
     }
   }
 }

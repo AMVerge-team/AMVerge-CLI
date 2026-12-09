@@ -111,7 +111,7 @@ class TestCharacterRegistry:
         payload = json.loads(res.stdout)
         assert "characters" in payload
         keys = {m["key"] for m in payload["characters"]}
-        assert keys == {"anime-head-v2m", "anime-person-v1m", "anime-ccip-b36"}
+        assert keys == {"anime-head-v2m", "anime-person-v1m", "anime-ccip-b36", "anime-face-v14s"}
         for m in payload["characters"]:
             assert m["sizeBytes"] > 0
             assert "downloaded" in m
@@ -646,6 +646,7 @@ class TestScannerAndCli:
             db_path,
             thumbs_dir,
             mode="fast",
+            embedder_name="ccip",
             stage_cb=None,
             progress_cb=None,
             preview_cb=None,
@@ -703,3 +704,234 @@ class TestScannerAndCli:
         res_payload = json.loads(lines[5].split("|", 1)[1])
         assert res_payload["totalScenes"] == 0
         assert res_payload["characters"] == []
+
+
+# ---------------------------------------------------------------------------
+# 8. SOTA Tiers: k-Reciprocal Re-Ranking, Frontal-Face Gate, Embedder, Auto-Name
+# ---------------------------------------------------------------------------
+
+class TestSotaTiers:
+    def test_k_reciprocal_rerank_skips_small_and_sharpens_clusters(self):
+        from amverge.core.characters.cluster import k_reciprocal_rerank
+
+        small = np.eye(4, dtype=np.float32)
+        assert np.allclose(k_reciprocal_rerank(small), small)
+
+        # Build two clear 4-item clusters (N = 8) with slight cross-cluster noise.
+        rng = np.random.default_rng(42)
+        c1 = np.array([_basis_vec(0, 16) + 0.05 * rng.standard_normal(16) for _ in range(4)], dtype=np.float32)
+        c2 = np.array([_basis_vec(1, 16) + 0.05 * rng.standard_normal(16) for _ in range(4)], dtype=np.float32)
+        embs = np.vstack([c1, c2])
+        embs = embs / np.linalg.norm(embs, axis=1, keepdims=True)
+        sim = embs @ embs.T
+
+        reranked = k_reciprocal_rerank(sim, k1=4, k2=2, lambda_val=0.30)
+        assert reranked.shape == (8, 8)
+        assert np.allclose(reranked, reranked.T, atol=1e-5)
+        # Intra-cluster similarity remains higher than inter-cluster similarity.
+        intra = float(np.mean(reranked[:4, :4][~np.eye(4, dtype=bool)]))
+        inter = float(np.mean(reranked[:4, 4:]))
+        assert intra > inter + 0.5
+
+    def test_anilist_top_k_prototypes_and_hungarian_assignment(self):
+        # Greedy would pair char_a with Alice (0.90), leaving char_b with Bob (0.62) -> sum 1.52.
+        # Hungarian pairs char_a with Bob (0.88) and char_b with Alice (0.85) -> sum 1.73.
+        alice = _basis_vec(0, 16)
+        bob = _basis_vec(1, 16)
+        chars = [
+            {
+                "id": "char_a",
+                "centroid": _blend_vec(0, 1, 0.5, 16),
+                "prototypes": [
+                    0.90 * alice + 0.4359 * _basis_vec(2, 16),
+                    0.88 * bob + 0.475 * _basis_vec(3, 16),
+                ],
+            },
+            {
+                "id": "char_b",
+                "centroid": _blend_vec(0, 1, 0.5, 16),
+                "prototypes": [
+                    0.85 * alice + 0.5268 * _basis_vec(4, 16),
+                    0.62 * bob + 0.7846 * _basis_vec(5, 16),
+                ],
+            },
+        ]
+        # Construct exact dot products via 2 prototypes each:
+        chars[0]["prototypes"] = [
+            np.array([0.90, 0.88] + [0.0] * 14, dtype=np.float32),
+            np.array([0.90, 0.88] + [0.0] * 14, dtype=np.float32),
+        ]
+        chars[1]["prototypes"] = [
+            np.array([0.85, 0.62] + [0.0] * 14, dtype=np.float32),
+            np.array([0.85, 0.62] + [0.0] * 14, dtype=np.float32),
+        ]
+        cast = [
+            {"name": "Alice", "portraitUrl": "https://img/alice.jpg", "embedding": alice},
+            {"name": "Bob", "portraitUrl": "https://img/bob.jpg", "embedding": bob},
+        ]
+        matches = match_cast_embeddings(chars, cast, min_cos=0.60)
+        by_id = {m["characterId"]: m["suggestedName"] for m in matches}
+        assert len(by_id) == 2
+        try:
+            import scipy.optimize  # noqa: F401
+            assert by_id == {"char_a": "Bob", "char_b": "Alice"}
+        except ImportError:
+            assert set(by_id.values()) == {"Alice", "Bob"}
+
+    def test_frontal_face_portrait_preference(self, tmp_path):
+        from amverge.core.characters.detector import face_overlaps_head
+
+        assert face_overlaps_head((110.0, 110.0, 150.0, 150.0), (100.0, 100.0, 180.0, 180.0), 0.3)
+        assert not face_overlaps_head((300.0, 300.0, 340.0, 340.0), (100.0, 100.0, 180.0, 180.0), 0.3)
+
+        # Scene 1: red frame (back of head, NO face, slightly higher raw norm)
+        # Scene 2: blue frame (frontal face, HAS face, slightly lower raw norm)
+        red_frame = np.full((360, 640, 3), (220, 20, 20), dtype=np.uint8)
+        blue_frame = np.full((360, 640, 3), (20, 20, 220), dtype=np.uint8)
+
+        class _MockDetector:
+            def detect(self, rgb):
+                return [Det(bbox=(200.0, 80.0, 320.0, 200.0), score=0.95)]
+
+            def detect_faces(self, rgb):
+                # Only blue frame has a frontal face
+                if int(rgb[0, 0, 2]) > 150:
+                    return [Det(bbox=(220.0, 100.0, 300.0, 180.0), score=0.92)]
+                return []
+
+        class _MockEmbedder:
+            def embed_crops(self, crops):
+                out = []
+                for c in crops:
+                    is_blue = int(c[c.shape[0] // 2, c.shape[1] // 2, 2]) > 150
+                    raw_norm = 340.0 if is_blue else 390.0
+                    out.append((_basis_vec(0, 32), raw_norm))
+                return out
+
+        def _fake_reader(_video, timestamps):
+            # Scene 1 starts at 0.0 -> red; Scene 2 starts at 5.0 -> blue
+            frame = blue_frame if timestamps[0] >= 4.0 else red_frame
+            return [(int(round(t * 24)), frame) for t in timestamps], 24.0
+
+        input_data = {
+            "episodes": [
+                {
+                    "episodeId": "ep1",
+                    "episodeName": "Ep 1",
+                    "sourcePath": "",
+                    "scenes": [
+                        {"clipId": "c1", "startSec": 0.0, "endSec": 3.0},
+                        {"clipId": "c2", "startSec": 5.0, "endSec": 8.0},
+                    ],
+                }
+            ]
+        }
+        thumbs = tmp_path / "thumbs"
+        res = scan_episodes(
+            input_data,
+            db_path=tmp_path / "face.db",
+            thumbs_dir=thumbs,
+            mode="fast",
+            detector=_MockDetector(),
+            embedder=_MockEmbedder(),
+            frame_reader=_fake_reader,
+        )
+        assert len(res["characters"]) == 1
+        thumb_path = res["characters"][0]["thumbnailPath"]
+        assert thumb_path is not None
+        saved = np.asarray(Image.open(thumb_path).convert("RGB"))
+        # Blue frontal-face frame should have won over red back-of-head frame!
+        assert float(saved[:, :, 2].mean()) > float(saved[:, :, 0].mean())
+
+    def test_scan_cli_embedder_flag_parsing(self, tmp_path):
+        inp = tmp_path / "in.json"
+        inp.write_text(json.dumps({"episodes": []}), encoding="utf-8")
+        captured: dict[str, str] = {}
+
+        def _fake_scan(_data, db_path, thumbs_dir, mode="fast", embedder_name="ccip", **_kw):
+            captured["embedder_name"] = embedder_name
+            return {"dbPath": str(db_path), "characters": [], "totalTracks": 0, "totalScenes": 0}
+
+        with patch("amverge.core.characters.scanner.scan_episodes", side_effect=_fake_scan):
+            res = runner.invoke(
+                app,
+                [
+                    "characters",
+                    "scan",
+                    "--input-json",
+                    str(inp),
+                    "--db",
+                    str(tmp_path / "emb.db"),
+                    "--thumbs-dir",
+                    str(tmp_path / "thumbs"),
+                    "--embedder",
+                    "dinov2",
+                    "--json",
+                ],
+            )
+        assert res.exit_code == 0, res.output
+        assert captured["embedder_name"] == "dinov2"
+
+    def test_auto_name_tag_formatting_and_cli(self, tmp_path):
+        from amverge.core.characters.tagger import CamieTagger, format_danbooru_character_tag
+
+        assert format_danbooru_character_tag("kurapika") == "Kurapika"
+        assert format_danbooru_character_tag("gon_freecss") == "Gon Freecss"
+        assert format_danbooru_character_tag("killua_zoldyck_(hunter_x_hunter)") == "Killua Zoldyck"
+
+        # Save a dummy thumbnail and test CamieTagger with mocked ONNX session
+        thumb_file = tmp_path / "char_001.webp"
+        Image.fromarray(np.full((64, 64, 3), 128, dtype=np.uint8)).save(str(thumb_file), format="WEBP")
+
+        metadata = {
+            "model_info": {"img_size": 64},
+            "dataset_info": {
+                "tag_mapping": {
+                    "idx_to_tag": {"0": "1boy", "1": "gon_freecss", "2": "kurapika"},
+                    "tag_to_category": {"1boy": "general", "gon_freecss": "character", "kurapika": "character"},
+                }
+            },
+        }
+        # Logits: 1boy=5.0 (general, ignored), gon_freecss=2.0 (~0.88), kurapika=-2.0 (~0.12)
+        logits = np.array([[5.0, 2.0, -2.0]], dtype=np.float32)
+        tagger = CamieTagger(
+            session=_FakeSession(lambda _: logits, input_shape=(1, 3, 64, 64)),
+            metadata=metadata,
+        )
+        pred = tagger.predict_character(thumb_file, min_confidence=0.35)
+        assert pred is not None
+        assert pred[0] == "Gon Freecss"
+        assert pred[1] > 0.85
+
+        db_path = tmp_path / "autoname.db"
+        with CharacterStore(db_path) as store:
+            store.upsert_character("char_001", "Character 1", str(thumb_file), _basis_vec(0, 16))
+            store.conn.commit()
+
+        with patch(
+            "amverge.core.characters.tagger.auto_name_characters",
+            return_value=[
+                {
+                    "characterId": "char_001",
+                    "suggestedName": "Gon Freecss",
+                    "confidence": 0.8808,
+                    "portraitUrl": None,
+                }
+            ],
+        ):
+            res = runner.invoke(
+                app,
+                ["characters", "auto-name", "--db", str(db_path), "--json"],
+            )
+        assert res.exit_code == 0, res.output
+        payload = json.loads(res.stdout)
+        assert payload == {
+            "suggestions": [
+                {
+                    "characterId": "char_001",
+                    "suggestedName": "Gon Freecss",
+                    "confidence": 0.8808,
+                    "portraitUrl": None,
+                }
+            ]
+        }

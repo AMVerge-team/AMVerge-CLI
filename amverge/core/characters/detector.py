@@ -74,6 +74,25 @@ def box_iou(a: Sequence[float], b: Sequence[float]) -> float:
     return inter / denom if denom > 0.0 else 0.0
 
 
+def face_overlaps_head(
+    face_bbox: Sequence[float],
+    head_bbox: Sequence[float],
+    threshold: float = 0.3,
+) -> bool:
+    """Return True if a detected face box overlaps a head box with IoU or containment >= threshold."""
+    if box_iou(face_bbox, head_bbox) >= threshold:
+        return True
+    x1 = max(face_bbox[0], head_bbox[0])
+    y1 = max(face_bbox[1], head_bbox[1])
+    x2 = min(face_bbox[2], head_bbox[2])
+    y2 = min(face_bbox[3], head_bbox[3])
+    inter = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+    if inter <= 0.0:
+        return False
+    face_area = max(0.0, face_bbox[2] - face_bbox[0]) * max(0.0, face_bbox[3] - face_bbox[1])
+    return face_area > 0.0 and (inter / face_area) >= threshold
+
+
 def person_head(bbox: Sequence[float], share: float = 0.35) -> tuple[float, float, float, float]:
     """Top `share` of a person bounding box, representing the implied head."""
     return (
@@ -305,16 +324,18 @@ class YoloDetector:
 
 
 class AnimeDetector:
-    """Combined anime head + person detector using AutoScene's `union_heads` rule."""
+    """Combined anime head + person (+ optional frontal face) detector using `union_heads`."""
 
     def __init__(
         self,
         head_detector: YoloDetector,
         person_detector: Optional[YoloDetector] = None,
         params: DetectorParams = DetectorParams(),
+        face_detector: Optional[YoloDetector] = None,
     ) -> None:
         self.head_detector = head_detector
         self.person_detector = person_detector
+        self.face_detector = face_detector
         self.params = params
 
     @classmethod
@@ -324,10 +345,22 @@ class AnimeDetector:
         person_model_path: Optional[str] = None,
         params: DetectorParams = DetectorParams(),
         providers: Optional[list[str]] = None,
+        face_model_path: Optional[str] = None,
     ) -> "AnimeDetector":
         heads = YoloDetector(head_model_path, providers=providers)
         persons = YoloDetector(person_model_path, providers=providers) if person_model_path else None
-        return cls(heads, persons, params=params)
+        faces = YoloDetector(face_model_path, providers=providers) if face_model_path else None
+        return cls(heads, persons, params=params, face_detector=faces)
+
+    def detect_faces(self, rgb: np.ndarray) -> list[Det]:
+        """Run optional frontal face detector on an RGB frame."""
+        if self.face_detector is None:
+            return []
+        return self.face_detector.detect(
+            rgb,
+            conf=self.params.det_threshold,
+            nms_iou=self.params.nms_iou,
+        )
 
     def detect(self, rgb: np.ndarray) -> list[Det]:
         frame_h = int(rgb.shape[0])

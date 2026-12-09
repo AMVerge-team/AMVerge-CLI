@@ -1,9 +1,38 @@
 from __future__ import annotations
 
 from .anilist import fetch_anilist_cast, match_cast_embeddings, suggest_names
-from .cluster import ClusterParams, ClusterResult, TrackInput, ahc_cluster, build_prototypes, cluster_tracks
-from .detector import AnimeDetector, Det, DetectorParams, YoloDetector, box_iou, one_head, person_head, sits_on, union_heads
-from .embedder import CROP_SCALE, CROP_SIZE, EMBED_DIM, CcipEmbedder, compute_clarity, crop_head, preprocess_crops, unit_normalize
+from .cluster import (
+    ClusterParams,
+    ClusterResult,
+    TrackInput,
+    ahc_cluster,
+    build_prototypes,
+    cluster_tracks,
+    k_reciprocal_rerank,
+)
+from .detector import (
+    AnimeDetector,
+    Det,
+    DetectorParams,
+    YoloDetector,
+    box_iou,
+    face_overlaps_head,
+    one_head,
+    person_head,
+    sits_on,
+    union_heads,
+)
+from .embedder import (
+    CROP_SCALE,
+    CROP_SIZE,
+    EMBED_DIM,
+    CcipEmbedder,
+    DinoReIdEmbedder,
+    compute_clarity,
+    crop_head,
+    preprocess_crops,
+    unit_normalize,
+)
 from .registry import (
     CHARACTER_REGISTRY,
     REQUIRED_CHARACTER_MODELS,
@@ -17,6 +46,7 @@ from .registry import (
 )
 from .scanner import sample_scene_timestamps, scan_episodes
 from .store import CharacterStore, compute_duration_score, compute_edit_score
+from .tagger import CamieTagger, auto_name_characters, format_danbooru_character_tag
 from .tracker import Observation, Track, TrackerParams, track_scene
 
 __all__ = [

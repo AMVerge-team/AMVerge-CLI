@@ -11,9 +11,19 @@ import numpy as np
 from PIL import Image
 
 from .cluster import ClusterParams, TrackInput, cluster_tracks
-from .detector import AnimeDetector, DetectorParams
-from .embedder import CROP_SCALE, CROP_SIZE, CcipEmbedder, compute_clarity, crop_head, crop_portrait
-from .registry import ensure_models
+from .detector import AnimeDetector, DetectorParams, face_overlaps_head
+from .embedder import (
+    CROP_SCALE,
+    CROP_SIZE,
+    NORM_FLOOR,
+    NORM_FULL,
+    CcipEmbedder,
+    DinoReIdEmbedder,
+    compute_clarity,
+    crop_head,
+    crop_portrait,
+)
+from .registry import ensure_models, get_model_path, is_model_downloaded
 from .store import CharacterStore, make_scene_key
 from .tracker import Observation, Track, TrackerParams, track_scene
 
@@ -278,8 +288,9 @@ def scan_episodes(
     thumbs_dir: str | Path,
     *,
     mode: str = "fast",
+    embedder_name: str = "ccip",
     detector: Optional[AnimeDetector] = None,
-    embedder: Optional[CcipEmbedder] = None,
+    embedder: Optional[Any] = None,
     frame_reader: Optional[Callable[[str, Sequence[float]], tuple[list[tuple[int, np.ndarray]], float]]] = None,
     stage_cb: Optional[Callable[[str, str], None]] = None,
     progress_cb: Optional[Callable[[int, int, int, str], None]] = None,
@@ -288,6 +299,8 @@ def scan_episodes(
     """Run end-to-end anime character recognition across episodes and scenes."""
     if mode not in ("fast", "full"):
         raise ValueError(f"Unsupported scan mode: {mode!r} (expected 'fast' or 'full')")
+    if embedder_name not in ("ccip", "dinov2"):
+        raise ValueError(f"Unsupported embedder: {embedder_name!r} (expected 'ccip' or 'dinov2')")
 
     def emit_stage(stage: str, msg: str) -> None:
         if stage_cb:
@@ -306,22 +319,33 @@ def scan_episodes(
     # 1. Ensure models are downloaded and loaded.
     if detector is None or embedder is None:
         emit_stage("models", "Checking / downloading character models...")
+        needed_keys: list[str] = ["anime-head-v2m"]
+        if mode == "full":
+            needed_keys.append("anime-person-v1m")
+        if embedder is None and embedder_name == "ccip":
+            needed_keys.append("anime-ccip-b36")
         model_paths = ensure_models(
+            keys=needed_keys,
             progress_cb=(
                 (lambda pct, msg: emit_progress(0, total_scenes, min(5, int(round(pct * 0.05))), msg))
                 if progress_cb
                 else None
-            )
+            ),
         )
-        emit_stage("init", "Loading head detector & CCIP embedder...")
+        face_model_path = get_model_path("anime-face-v14s") if is_model_downloaded("anime-face-v14s") else None
+        emit_stage("init", f"Loading head detector & {embedder_name.upper()} embedder...")
         if detector is None:
             detector = AnimeDetector.from_paths(
                 model_paths["anime-head-v2m"],
-                model_paths["anime-person-v1m"] if mode == "full" else None,
+                model_paths.get("anime-person-v1m") if mode == "full" else None,
                 params=DetectorParams(),
+                face_model_path=face_model_path,
             )
         if embedder is None:
-            embedder = CcipEmbedder(model_paths["anime-ccip-b36"])
+            if embedder_name == "dinov2":
+                embedder = DinoReIdEmbedder()
+            else:
+                embedder = CcipEmbedder(model_paths["anime-ccip-b36"])
 
     reader = frame_reader or read_video_frames
 
@@ -392,12 +416,16 @@ def scan_episodes(
                     dets = detector.detect(rgb)
                     if not dets:
                         continue
+                    face_dets = detector.detect_faces(rgb) if hasattr(detector, "detect_faces") else []
                     crops = [crop_head(rgb, d.bbox, scale=CROP_SCALE, out_size=CROP_SIZE) for d in dets]
                     embs = embedder.embed_crops(crops)
                     abs_frame = (base_frame + local_frame) if use_clip else local_frame
                     if mode == "fast":
                         # Keep monotonic sample frame indices aligned with episode timeline.
                         abs_frame = base_frame + sample_idx
+
+                    emb_norm_floor = float(getattr(embedder, "norm_floor", NORM_FLOOR))
+                    emb_norm_full = float(getattr(embedder, "norm_full", NORM_FULL))
 
                     obs_list: list[Observation] = []
                     for d, (vec, raw_norm) in zip(dets, embs):
@@ -410,7 +438,13 @@ def scan_episodes(
                             d.bbox[3] / float(h),
                         )
                         rel_h = max(0.0, norm_bbox[3] - norm_bbox[1])
-                        q = compute_clarity(raw_norm, rel_h)
+                        q = compute_clarity(
+                            raw_norm,
+                            rel_h,
+                            norm_floor=emb_norm_floor,
+                            norm_full=emb_norm_full,
+                        )
+                        has_face = any(face_overlaps_head(f.bbox, d.bbox, 0.3) for f in face_dets)
                         thumb_crop = crop_portrait(rgb, d.bbox, context=THUMB_CONTEXT, out_size=THUMB_SIZE)
                         obs = Observation(
                             frame=abs_frame,
@@ -420,6 +454,7 @@ def scan_episodes(
                             quality=q,
                             embedding=vec,
                             thumb_rgb=thumb_crop,
+                            has_face=has_face,
                         )
                         obs_list.append(obs)
                         faces_found += 1
@@ -462,6 +497,7 @@ def scan_episodes(
                             embedding=tr.embedding,
                             quality=tr.quality,
                             dets=len(tr.dets),
+                            has_face=bool(tr.best_obs.has_face),
                         )
                     )
                     track_thumbs[tid] = tr.best_obs.thumb_rgb
@@ -525,7 +561,8 @@ def scan_episodes(
             def _portrait_rank(mi: int) -> float:
                 ti = track_inputs[mi]
                 sim = float(np.dot(ti.embedding, centroid)) if c_norm > 1e-6 else 0.0
-                return 0.55 * ti.quality + 0.45 * max(0.0, sim)
+                face_bonus = 0.35 if ti.has_face else 0.0
+                return 0.55 * ti.quality + 0.45 * max(0.0, sim) + face_bonus
 
             best_member_i = max(cl.member_indices, key=_portrait_rank)
             best_tid = track_inputs[best_member_i].track_id

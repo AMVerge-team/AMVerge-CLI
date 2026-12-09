@@ -42,6 +42,7 @@ class TrackInput:
     dets: int
     pin: Optional[str] = None
     forbid: set[str] = field(default_factory=set)
+    has_face: bool = False
 
 
 @dataclass
@@ -250,6 +251,78 @@ def _seen_together_map(tracks: Sequence[TrackInput], groups: Sequence[_Group]) -
     return adj
 
 
+def k_reciprocal_rerank(
+    sim_matrix: np.ndarray,
+    k1: int = 12,
+    k2: int = 4,
+    lambda_val: float = 0.30,
+) -> np.ndarray:
+    """k-Reciprocal re-ranking (Zhong et al., CVPR 2017) in pure NumPy.
+
+    Blends original cosine distance with Jaccard distance over expanded
+    k-reciprocal neighbor sets: `d_final = (1 - lambda_val) * d_orig + lambda_val * d_jaccard`.
+    Returns a symmetric similarity matrix `1.0 - d_final`. Skips if `N < 6`.
+    """
+    sim = np.asarray(sim_matrix, dtype=np.float32)
+    n = sim.shape[0]
+    if n < 6 or sim.ndim != 2 or sim.shape[1] != n:
+        return sim.copy()
+
+    k1_eff = max(1, min(int(k1), n - 1))
+    k2_eff = max(1, min(int(k2), n - 1))
+    lam = float(max(0.0, min(1.0, lambda_val)))
+
+    d_orig = np.clip(1.0 - sim, 0.0, 2.0).astype(np.float32)
+    np.fill_diagonal(d_orig, 0.0)
+    initial_rank = np.argsort(d_orig, axis=1)
+
+    V = np.zeros((n, n), dtype=np.float32)
+    k1_half = max(1, int(round(k1_eff / 2.0)))
+
+    for i in range(n):
+        forward_k1 = initial_rank[i, : k1_eff + 1]
+        backward_k1 = initial_rank[forward_k1, : k1_eff + 1]
+        fi = np.where(backward_k1 == i)[0]
+        k_recip = forward_k1[fi]
+        if k_recip.size == 0:
+            k_recip = np.array([i], dtype=initial_rank.dtype)
+
+        exp_parts = [k_recip]
+        k_recip_set = set(k_recip.tolist())
+        for cand in k_recip:
+            cand_fwd = initial_rank[cand, : k1_half + 1]
+            cand_bwd = initial_rank[cand_fwd, : k1_half + 1]
+            cand_recip = cand_fwd[np.where(cand_bwd == cand)[0]]
+            if cand_recip.size > 0:
+                overlap = sum(1 for c in cand_recip.tolist() if c in k_recip_set)
+                if overlap > (2.0 / 3.0) * float(cand_recip.size):
+                    exp_parts.append(cand_recip)
+
+        k_recip_exp = np.unique(np.concatenate(exp_parts))
+        weights = np.exp(-d_orig[i, k_recip_exp])
+        w_sum = float(np.sum(weights))
+        if w_sum > 1e-12:
+            V[i, k_recip_exp] = weights / w_sum
+
+    if k2_eff > 1:
+        V_qe = np.zeros_like(V)
+        for i in range(n):
+            V_qe[i] = np.mean(V[initial_rank[i, :k2_eff]], axis=0)
+        V = V_qe
+
+    row_sums = np.sum(V, axis=1)
+    d_jaccard = np.ones((n, n), dtype=np.float32)
+    for i in range(n):
+        min_sum = np.sum(np.minimum(V[i], V), axis=1)
+        denom = np.maximum(row_sums[i] + row_sums - min_sum, 1e-9)
+        d_jaccard[i] = 1.0 - (min_sum / denom)
+
+    d_final = (1.0 - lam) * d_orig + lam * d_jaccard
+    d_final = 0.5 * (d_final + d_final.T)
+    np.fill_diagonal(d_final, 0.0)
+    return (1.0 - d_final).astype(np.float32)
+
+
 def _run_ahc_pass(
     tracks: Sequence[TrackInput],
     groups: list[_Group],
@@ -265,6 +338,8 @@ def _run_ahc_pass(
     sums = np.stack([g.emb_sum for g in groups], axis=0).astype(np.float32)  # (k, D)
     weights = np.array([g.weight for g in groups], dtype=np.float32)
     sim = (sums @ sums.T) / np.maximum(np.outer(weights, weights), 1e-9)
+    if mode == _TogetherMode.APART and k >= 6:
+        sim = k_reciprocal_rerank(sim)
     np.fill_diagonal(sim, -np.inf)
 
     norms = np.linalg.norm(sums, axis=1)

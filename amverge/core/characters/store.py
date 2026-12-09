@@ -307,6 +307,29 @@ class CharacterStore:
             )
         return out
 
+    def get_character_top_embeddings(self, top_k: int = 5) -> dict[str, list[np.ndarray]]:
+        """Return up to `top_k` highest-quality track embeddings per character."""
+        rows = self.conn.execute(
+            """
+            SELECT ta.character_id, t.embedding
+            FROM track_assignments ta
+            JOIN tracks t ON t.track_id = ta.track_id
+            WHERE ta.assignment IN ('auto', 'pinned')
+            ORDER BY ta.character_id ASC, t.quality DESC
+            """
+        ).fetchall()
+        by_char: dict[str, list[np.ndarray]] = {}
+        limit = max(1, int(top_k))
+        for r in rows:
+            cid = str(r["character_id"])
+            bucket = by_char.setdefault(cid, [])
+            if len(bucket) >= limit:
+                continue
+            vec = decode_vec(r["embedding"])
+            if vec is not None and vec.size > 0:
+                bucket.append(vec)
+        return by_char
+
     def rebuild_scene_characters(self) -> None:
         """Recompute `scene_characters` scores from current `track_assignments`."""
         cur = self.conn.cursor()
