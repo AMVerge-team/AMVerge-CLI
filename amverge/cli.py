@@ -33,6 +33,7 @@ from .commands.deadframes.deadframes import deadframes
 from .commands.pipeline.pipeline import pipeline
 from .commands.preview.proxy import preview_proxy
 from .commands.scenescout.scout import scout
+from .commands.vocals.vocals import vocals
 
 app = typer.Typer(
     name="amverge",
@@ -82,6 +83,9 @@ app.command()(pipeline)
 # scene scout: a sub-app rather than a command, since its verbs share one
 # storage root and are namespaced under `amverge scout ...`
 app.add_typer(scout)
+
+# vocals: AI vocal / voiceline isolation
+app.add_typer(vocals)
 
 # info
 app.command()(usage)

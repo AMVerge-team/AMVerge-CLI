@@ -1,0 +1,22 @@
+{
+  "_source": {
+    "uvr": "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/"
+  },
+  "models": {
+    "uvr_mdx_voc_ft": {
+      "method": "onnx",
+      "name": "UVR-MDX-NET Vocals FT",
+      "description": "Lightweight vocal and voiceline isolation (MIT)",
+      "credit": "by Anjok07 / UVR (MIT License)",
+      "file": "UVR-MDX-NET-Voc_FT.onnx",
+      "size_bytes": 66762490,
+      "n_fft": 7680,
+      "dim_f": 3072,
+      "dim_t": 256,
+      "hop_length": 1024,
+      "compensate": 1.021,
+      "sample_rate": 44100,
+      "primary_stem": "vocals"
+    }
+  }
+}
