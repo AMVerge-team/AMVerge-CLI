@@ -7,6 +7,10 @@ from ...ui import banner, console
 
 
 _CLI_ENTRIES = [
+    ("v1.5.5", [
+        "Scene Scout: synced v4 index_queue schema (ensure_queue_columns, status/position index) and atomic completion cleanup",
+        "Scene Scout: emit distinct downloading_model progress stage only when the SigLIP 2 snapshot is not cached locally",
+    ]),
     ("v1.5.0", [
         "Scene Scout: FP16 multi-vector embeddings with adaptive per-frame pooling and quality scoring, plus MaxSim late-interaction search over the packed embedding matrices",
         "Scene Scout: --quality instant|fast|balanced|thorough indexing presets, balanced by default",

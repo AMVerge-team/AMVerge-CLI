@@ -339,6 +339,8 @@ def add(
     ),
     merge_short: bool = typer.Option(False, "--merge-short", hidden=True),
     scene_cache_dir: Optional[Path] = typer.Option(None, "--scene-cache-dir", hidden=True),
+    queue_item_id: Optional[int] = typer.Option(None, "--queue-item-id", hidden=True),
+    source_folder: Optional[str] = typer.Option(None, "--source-folder", hidden=True),
     quality: str = typer.Option("balanced", "--quality", help="Indexing quality preset: instant, fast, balanced, or thorough"),
     as_json: bool = typer.Option(False, "--json", help="Emit progress and result as JSON lines"),
 ) -> None:
@@ -413,6 +415,8 @@ def add(
             merge_short=merge_short,
             scene_cache_dir=scene_cache_dir,
             indexing_quality=quality,
+            queue_item_id=queue_item_id,
+            source_folder=source_folder,
         )
     except (NotImplementedError, SceneScoutModelUnavailable) as exc:
         if as_json:

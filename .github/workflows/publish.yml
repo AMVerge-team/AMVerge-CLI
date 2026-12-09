@@ -1,7 +1,7 @@
 name: Publish to PyPI
 
 # Releases run from a tag: `git tag v0.3.0 && git push origin v0.3.0`.
-# Uses PyPI Trusted Publishing (OIDC), so no API token is stored anywhere —
+# Uses PyPI Trusted Publishing (OIDC), so no API token is stored anywhere -
 # configure the publisher once at
 # https://pypi.org/manage/project/amverge/settings/publishing/ with:
 #   owner/repo:     AMVerge-team/AMVerge-CLI

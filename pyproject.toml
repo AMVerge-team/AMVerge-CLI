@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "amverge"
 # Single-sourced from amverge/__version__.py, which `amverge version` and the
-# library both report — the two drifted apart when this was hardcoded.
+# library both report - the two drifted apart when this was hardcoded.
 dynamic = ["version"]
 description = "AMVerge Features as a CLI Tool and Python Library"
 readme = "README.md"
