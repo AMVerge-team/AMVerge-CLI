@@ -190,7 +190,7 @@ def decode_audio_pcm(
     if not raw:
         raise RuntimeError("No audio stream decoded from input")
 
-    # Ensure length is a multiple of 8 bytes (2 channels * 4 bytes float32)
+    # ensure length is a multiple of 8 bytes (2 channels * 4 bytes float32)
     usable = (len(raw) // 8) * 8
     audio = np.frombuffer(raw[:usable], dtype=np.float32).reshape(-1, 2).T.copy()
     return audio
@@ -296,7 +296,7 @@ class VocalSeparator:
         chunk_len = self.chunk_samples
         step = chunk_len // 2
 
-        # Pad start and end by `step` so 50% Hann overlap-add has uniform weight = 1.0
+        # pad start and end by `step` so 50% hann overlap-add has uniform weight = 1.0
         pad_left = step
         padded_len = pad_left + total_samples + step
         if padded_len < chunk_len:

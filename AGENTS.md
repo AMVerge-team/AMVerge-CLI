@@ -8,7 +8,7 @@ AMVerge features as a CLI tool and Python library. Ports the AMVerge desktop app
 - **Commit style:** prefix tag in parentheses: `(add)` new features, `(fix)` bug fixes, `(update)` refactors/formatting/chores. Example: `(fix) wizard: handle KeyboardInterrupt during path input`.
 - **Commit author:** always commit under the user's account. Do NOT add a `Co-Authored-By: Claude` trailer or any self-attribution.
 - **Commit per task:** separate commit after each task/logical change. Do not batch unrelated changes.
-- **No code comments:** do NOT add comments when writing or modifying code. Put any needed explanation in the commit message or this file.
+- **Concise lowercase comments only:** Keep comments purposeful, easy to read, one line long, and strictly all lowercase — never leave long multi-line comment walls or dead code.
 - **No em dashes:** never use `-` in any prose, docs, README, or commit messages. Use a comma, colon, parentheses, or plain hyphen `-` instead.
 - **Rich style= params:** theme names (`accent`, `muted`, etc.) only resolve inside markup strings `[accent]text[/]`. They do NOT work in `style=`, `header_style=`, or `title_style=` kwargs - use literal hex `#22c55e bold` there instead.
 
