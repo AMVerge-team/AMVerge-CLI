@@ -24,6 +24,7 @@ Port of the AMVerge desktop app backend by [Crptk](https://github.com/crptk). Sp
 - **Frame Interpolation** - Python RIFE (PyTorch CUDA/CPU) + Flowframes 1.42.0 integration (free 1.36.0 planned)
 - **Depth Maps** - per-frame monocular depth estimation via Depth-Anything-V2 (GPU/CPU)
 - **Deadframe Removal** - optical flow + ORB homography + motion-area analysis (OpenCV)
+- **Character Recognition** - anime head detection, tracking, CCIP clustering, Camie Tagger v2 auto-naming, and AniList cast matching (ONNX)
 - **Pipeline** - chain deadframes + upscale + interpolate, save/load presets, interactive or TUI
 - **Smart cut** - copy (stream copy, snapped to keyframes) or full re-encode, your choice
 - **15 codec profiles** - H.264, HEVC, AV1, ProRes with hardware (NVENC) support
@@ -46,6 +47,21 @@ Port of the AMVerge desktop app backend by [Crptk](https://github.com/crptk). Sp
 ```bash
 pip install amverge
 ```
+
+Optional extras:
+
+| Extra | Install | What It Adds |
+|---|---|---|
+| `ml` | `pip install "amverge[ml]"` | TransNetV2 ML scene detection (PyTorch) |
+| `edge` | `pip install "amverge[edge]"` | Canny edge scene detection (OpenCV) |
+| `upscale` | `pip install "amverge[upscale]"` | ShuffleCUGAN & ArtCNN AI upscaling |
+| `interpolation` | `pip install "amverge[interpolation]"` | RIFE PyTorch frame interpolation |
+| `depth` | `pip install "amverge[depth]"` | Depth-Anything-V2 monocular depth maps |
+| `deadframes` | `pip install "amverge[deadframes]"` | Optical flow deadframe removal |
+| `scout` | `pip install "amverge[scout]"` | Scene Scout SigLIP 2 semantic search |
+| `characters` | `pip install "amverge[characters]"` | Anime character recognition & auto-naming (ONNX) |
+| `discord` | `pip install "amverge[discord]"` | Discord Rich Presence |
+| `all` | `pip install "amverge[all]"` | All optional features |
 
 See [docs/installation.md](docs/installation.md) for FFmpeg setup, optional dependencies, and dev install.
 
@@ -75,14 +91,35 @@ amverge deadframes episode.mp4 --auto --safe  # auto-calibrate, only drop truly 
 amverge pipeline                      # chain deadframes + upscale + interpolate
 amverge pipeline --load my-preset     # load saved pipeline preset
 amverge pipeline --list               # list saved presets
+amverge characters scan --input-json scenes.json --db chars.db --thumbs-dir ./thumbs
+amverge characters auto-name --db chars.db
+amverge characters suggest-names --db chars.db --anime "Frieren"
+amverge characters list --db chars.db
+amverge characters rename --db chars.db --id char_001 --name "Frieren"
+amverge characters merge --db chars.db --target char_001 --sources char_002
+amverge characters delete --db chars.db --ids char_009
 ```
 
 ```python
-from amverge import detect_scenes
+from amverge import detect_scenes, scan_episodes, auto_name_characters, CharacterStore
 
 result = detect_scenes("episode.mp4")
 for scene in result.scenes:
     print(scene.index, scene.start, scene.end, scene.path)
+
+# Character recognition (requires pip install "amverge[characters]")
+input_data = {
+    "episodes": [{
+        "episodeId": "ep01",
+        "episodePath": "episode.mp4",
+        "scenes": [{"id": f"s_{s.index}", "start": s.start, "end": s.end} for s in result.scenes],
+    }]
+}
+scan_episodes(input_data, db_path="chars.db", thumbs_dir="./thumbs")
+auto_name_characters("chars.db")
+with CharacterStore("chars.db") as store:
+    for c in store.build_character_clusters():
+        print(c["name"], c["sceneCount"])
 ```
 
 ---
@@ -146,6 +183,7 @@ AMVerge-CLI/
 │   │   ├── interpolation/       interpolate, flowframes, flowframes-path
 │   │   ├── depth/                depth-map
 │   │   ├── deadframes/           deadframes
+│   │   ├── characters/           characters (scan, list, merge, rename, delete, suggest-names, auto-name)
 │   │   ├── pipeline/              pipeline
 │   │   ├── info/                info, probe
 │   │   ├── sidecar/             backend, rpc_server (hidden)
@@ -166,6 +204,7 @@ AMVerge-CLI/
 │       ├── interpolation/       RIFE PyTorch inference, Flowframes 1.42.0 integration
 │       ├── depth/                Depth-Anything-V2 monocular depth estimation
 │       ├── deadframes/           deadframe removal via optical flow + ORB homography
+│       ├── characters/           anime head detection, tracking, CCIP clustering, auto-naming
 │       ├── pipeline/              operation-chaining presets (JSON save/load)
 │       ├── video/               probe_utils, scene_utils, video metadata
 │       └── wrappers/            public class wrappers (AmvergeVideo, SceneDetector, etc.)
@@ -214,6 +253,7 @@ Runnable Python scripts for every feature. Each with its own README:
 | [upscale/](examples/upscale/) | ML / Anime4K / ArtCNN super-resolution |
 | [interpolation/](examples/interpolation/) | RIFE PyTorch + Flowframes 1.42.0 (free 1.36.0 planned) |
 | [depth/](examples/depth/) | Depth-Anything-V2 monocular depth estimation |
+| [characters/](examples/characters/) | Anime character recognition, clustering, and auto-naming |
 
 ```bash
 pip install amverge[ml,edge,discord]

@@ -92,6 +92,21 @@ amverge deadframes episode.mp4
 amverge deadframes episode.mp4 --auto --safe
 ```
 
+### Character Recognition
+
+```bash
+pip install "amverge[characters]"
+```
+
+Adds onnxruntime, Pillow, NumPy, and OpenCV for anime character detection, tracking, CCIP clustering, Camie Tagger v2 auto-naming, and AniList cast matching.
+
+```bash
+amverge characters scan --input-json scenes.json --db characters.db --thumbs-dir ./thumbs
+amverge characters auto-name --db characters.db
+amverge characters suggest-names --db characters.db --anime "Frieren"
+amverge characters list --db characters.db
+```
+
 ### Pipeline (Operation Chaining)
 
 No extra deps beyond what each operation needs. Install at least 2 of deadframes, upscale, interpolation:
@@ -124,7 +139,7 @@ amverge flowframes-path "C:\Flowframes\Flowframes.exe"
 ### All at once
 
 ```bash
-pip install amverge[ml,edge,discord,upscale,interpolation]
+pip install "amverge[ml,edge,discord,upscale,interpolation,characters]"
 ```
 
 ---

@@ -26,7 +26,8 @@ pip install amverge[interpolation] # + RIFE AI frame interpolation
 pip install amverge[flowframes]    # no extra deps (external Flowframes.exe)
 pip install amverge[edge]         # + Canny edge detection
 pip install amverge[discord]      # + Discord Rich Presence
-pip install amverge[ml,edge,discord,upscale,interpolation]  # everything
+pip install "amverge[characters]" # + anime character recognition (ONNX)
+pip install amverge[ml,edge,discord,upscale,interpolation,characters]  # everything
 ```
 
 Then run any script:
@@ -56,6 +57,7 @@ Scripts accept a video path as command-line argument. If none given, defaults to
 | [interpolation/](interpolation/) | RIFE PyTorch + Flowframes 1.42.0 frame interpolation (free 1.36.0 planned) | [interpolation] for RIFE, Flowframes for FF |
 | [custom-pipeline/](custom-pipeline/) | full end-to-end pipeline from scratch | [ml] |
 | [depth/](depth/) | monocular depth estimation (Depth-Anything-V2) | [depth] |
+| [characters/](characters/) | anime character detection, clustering, and auto-naming | [characters] |
 
 ---
 
@@ -113,6 +115,9 @@ examples/
 ├── custom-pipeline/
 │   ├── README.md
 │   └── full_pipeline.py
+├── characters/
+│   ├── README.md
+│   └── 01_scan_and_auto_name.py
 └── README.md
 ```
 

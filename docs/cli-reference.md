@@ -460,6 +460,34 @@ in `%APPDATA%/com.amverge.cli/pipelines/`.
 
 ---
 
+### `amverge characters`
+
+Detect, track, cluster, and name anime characters across scenes. Requires `pip install "amverge[characters]"`.
+
+```bash
+amverge characters scan --input-json scenes.json --db chars.db --thumbs-dir ./thumbs
+amverge characters scan --input-json scenes.json --db chars.db --thumbs-dir ./thumbs --mode full --embedder ccip --json
+amverge characters list --db chars.db
+amverge characters list --db chars.db --json
+amverge characters rename --db chars.db --id char_001 --name "Frieren"
+amverge characters merge --db chars.db --target char_001 --sources char_002,char_003
+amverge characters delete --db chars.db --ids char_009,char_010
+amverge characters auto-name --db chars.db --min-confidence 0.35
+amverge characters suggest-names --db chars.db --anime "Frieren" --min-cos 0.60
+```
+
+| Subcommand | Description |
+|---|---|
+| `scan` | Detect, track, and cluster characters from an episodes/scenes JSON file (`--input-json`, `--db`, `--thumbs-dir`, `--mode fast\|full`, `--embedder ccip\|dinov2`, `--ipc`, `--json`) |
+| `list` | List recognized character clusters and their ranked scenes (`--db`, `--json`) |
+| `rename` | Rename a character cluster (`--db`, `--id`, `--name`, `--json`) |
+| `merge` | Merge one or more source clusters into a target cluster (`--db`, `--target`, `--sources`, `--json`) |
+| `delete` | Delete one or more character clusters (`--db`, `--ids`, `--json`) |
+| `auto-name` | Auto-name characters using Camie Tagger v2 ONNX character tags (`--db`, `--min-confidence`, `--json`) |
+| `suggest-names` | Match character clusters against AniList cast portraits (`--db`, `--anime`, `--min-cos`, `--json`) |
+
+---
+
 ## Info Commands
 
 ```bash
