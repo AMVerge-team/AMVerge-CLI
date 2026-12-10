@@ -201,6 +201,20 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     'get_vocal_model_path': ('.core.vocals', 'get_vocal_model_path'),
     'get_vocal_models_dir': ('.core.vocals', 'get_vocal_models_dir'),
     'is_vocal_model_downloaded': ('.core.vocals', 'is_vocal_model_downloaded'),
+    # .core.characters
+    'CHARACTER_REGISTRY': ('.core.characters', 'CHARACTER_REGISTRY'),
+    'REQUIRED_CHARACTER_MODELS': ('.core.characters', 'REQUIRED_CHARACTER_MODELS'),
+    'CharacterStore': ('.core.characters', 'CharacterStore'),
+    'scan_episodes': ('.core.characters', 'scan_episodes'),
+    'auto_name_characters': ('.core.characters', 'auto_name_characters'),
+    'suggest_names': ('.core.characters', 'suggest_names'),
+    'fetch_anilist_cast': ('.core.characters', 'fetch_anilist_cast'),
+    'ensure_character_models': ('.core.characters', 'ensure_models'),
+    'download_character_model': ('.core.characters', 'download_model'),
+    'is_character_model_downloaded': ('.core.characters', 'is_model_downloaded'),
+    'delete_character_model': ('.core.characters', 'delete_model'),
+    'get_character_model_path': ('.core.characters', 'get_model_path'),
+    'get_character_models_dir': ('.core.characters', 'get_character_models_dir'),
 }
 
 # names whose import is optional: on importerror they degrade to these
@@ -235,6 +249,19 @@ _OPTIONAL_FALLBACKS: dict[str, Any] = {
     'sample_gpu': None,
     'upscale_model': None,
     'verify_weight_hash': None,
+    'CHARACTER_REGISTRY': {},
+    'REQUIRED_CHARACTER_MODELS': (),
+    'CharacterStore': None,
+    'scan_episodes': None,
+    'auto_name_characters': None,
+    'suggest_names': None,
+    'fetch_anilist_cast': None,
+    'ensure_character_models': None,
+    'download_character_model': None,
+    'is_character_model_downloaded': None,
+    'delete_character_model': None,
+    'get_character_model_path': None,
+    'get_character_models_dir': None,
 }
 
 
@@ -362,4 +389,11 @@ __all__ = [
     "ensure_vocal_model", "download_vocal_model",
     "is_vocal_model_downloaded", "delete_vocal_model",
     "get_vocal_model_path", "get_vocal_models_dir",
+    # characters
+    "CHARACTER_REGISTRY", "REQUIRED_CHARACTER_MODELS",
+    "CharacterStore", "scan_episodes",
+    "auto_name_characters", "suggest_names", "fetch_anilist_cast",
+    "ensure_character_models", "download_character_model",
+    "is_character_model_downloaded", "delete_character_model",
+    "get_character_model_path", "get_character_models_dir",
 ]

@@ -27,7 +27,8 @@ pip install amverge[flowframes]    # no extra deps (external Flowframes.exe)
 pip install amverge[edge]         # + Canny edge detection
 pip install amverge[discord]      # + Discord Rich Presence
 pip install "amverge[vocals]"     # + AI vocal / voiceline isolation (ONNX)
-pip install amverge[ml,edge,discord,upscale,interpolation,vocals]  # everything
+pip install "amverge[characters]" # + anime character recognition (ONNX)
+pip install amverge[ml,edge,discord,upscale,interpolation,vocals,characters]  # everything
 ```
 
 Then run any script:
@@ -58,6 +59,7 @@ Scripts accept a video path as command-line argument. If none given, defaults to
 | [custom-pipeline/](custom-pipeline/) | full end-to-end pipeline from scratch | [ml] |
 | [depth/](depth/) | monocular depth estimation (Depth-Anything-V2) | [depth] |
 | [vocals/](vocals/) | AI vocal / voiceline isolation (UVR-MDX-NET-Voc_FT) | [vocals] |
+| [characters/](characters/) | anime character detection, clustering, and auto-naming | [characters] |
 
 ---
 
@@ -118,6 +120,9 @@ examples/
 ├── vocals/
 │   ├── README.md
 │   └── 01_extract_voicelines.py
+├── characters/
+│   ├── README.md
+│   └── 01_scan_and_auto_name.py
 └── README.md
 ```
 

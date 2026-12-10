@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "amverge"
 # Single-sourced from amverge/__version__.py, which `amverge version` and the
-# library both report — the two drifted apart when this was hardcoded.
+# library both report - the two drifted apart when this was hardcoded.
 dynamic = ["version"]
 description = "AMVerge Features as a CLI Tool and Python Library"
 readme = "README.md"
@@ -65,6 +65,7 @@ vocals        = ["onnxruntime>=1.16", "numpy>=1.26", "scipy>=1.10"]
 # Scene Scout: SigLIP 2 embeddings. transformers pulls the model, pillow encodes
 # the scene thumbnails stored in the database
 scout         = ["torch>=2.0", "transformers>=4.35", "pillow>=10.0", "numpy>=1.24", "opencv-python-headless>=4.9"]
+characters    = ["onnxruntime>=1.16", "pillow>=10.0", "numpy>=1.26", "opencv-python-headless>=4.9"]
 # NVDEC decode. own extra, out of `all`: needs Python 3.13+, torch pinned to
 # 2.14.*, and the CUDA 13 index, which drops every GPU before Turing
 nelux         = ["nelux>=0.21"]
@@ -93,4 +94,5 @@ include = [
     "amverge/core/upscaling/registry.json",
     "amverge/core/deadframes/registry.json",
     "amverge/core/vocals/registry.json",
+    "amverge/core/characters/registry.json",
 ]

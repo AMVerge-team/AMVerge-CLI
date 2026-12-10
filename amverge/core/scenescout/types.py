@@ -18,6 +18,7 @@ EMBEDDING_MODEL_VERSION = "google/siglip2-so400m-patch16-naflex"
 SCHEMA_VERSION = 4
 
 SchemaStatus = Literal["ready", "needs_upgrade", "unsupported_newer"]
+ScoreKind = Literal["text", "image", "hybrid"]
 
 
 class SchemaUpgradeRequiredError(ValueError):
@@ -81,9 +82,12 @@ class SceneHit:
     thumbnail_b64: Optional[str] = None
     # {"start": tags, "end": tags}; none when indexed without motion
     motion: Optional[dict[str, Any]] = None
+    score_kind: Optional[ScoreKind] = None
+    text_score: Optional[float] = None
+    image_score: Optional[float] = None
 
     def to_json(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "videoPath": self.video_path,
             "sceneIndex": self.scene_index,
             "startMs": self.start_ms,
@@ -95,6 +99,13 @@ class SceneHit:
             "thumbnailB64": self.thumbnail_b64,
             "motion": self.motion,
         }
+        if self.score_kind is not None:
+            payload["scoreKind"] = self.score_kind
+        if self.text_score is not None:
+            payload["textScore"] = round(self.text_score, 6)
+        if self.image_score is not None:
+            payload["imageScore"] = round(self.image_score, 6)
+        return payload
 
 
 @dataclass(frozen=True)

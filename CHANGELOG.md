@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.5.5
+
+- **Scene Scout queue schema & cleanup**: Synced the v4 `index_queue` schema (`ensure_queue_columns`, `idx_index_queue_status_pos`) with atomic completion cleanup.
+- **Model download progress stage**: Emit a distinct `downloading_model` progress stage only when the SigLIP 2 snapshot is not cached locally, keeping `loading_model` for cached loads.
+
 ## v1.5.0
 
 - **Multi-vector embeddings & MaxSim search**: FP16 multi-vector embeddings in the Scene Scout schema v4, adaptive multi-vector pooling with per-frame quality scoring, and MaxSim late-interaction search over the packed per-video embedding matrices.

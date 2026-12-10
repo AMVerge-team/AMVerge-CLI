@@ -633,3 +633,55 @@ sep = VocalSeparator(model_key="uvr_mdx_voc_ft")
 extract_vocals("clip1.mp4", "clip1_vocals.mp3", separator=sep)
 extract_vocals("clip2.mp4", "clip2_vocals.mp3", separator=sep)
 ```
+
+---
+
+### `amverge characters`
+
+Requires `pip install "amverge[characters]"`.
+
+```python
+from amverge import (
+    detect_scenes,
+    scan_episodes,
+    auto_name_characters,
+    suggest_names,
+    CharacterStore,
+    ensure_character_models,
+)
+
+# 1. Detect scenes
+result = detect_scenes("episode.mp4", thumbnails=False, similarity=False)
+input_data = {
+    "episodes": [
+        {
+            "episodeId": "ep01",
+            "episodePath": "episode.mp4",
+            "scenes": [
+                {"id": f"scene_{s.index:04d}", "start": s.start, "end": s.end}
+                for s in result.scenes
+            ],
+        }
+    ]
+}
+
+# 2. Scan and cluster characters
+scan_result = scan_episodes(
+    input_data,
+    db_path="characters.db",
+    thumbs_dir="./thumbs",
+    mode="fast",
+)
+
+# 3. Auto-name with Camie Tagger v2 or match against AniList cast
+suggestions = auto_name_characters("characters.db", min_confidence=0.35)
+# Or: suggestions = suggest_names("characters.db", anime="Frieren", min_cos=0.60)
+
+# 4. Inspect and manage clusters in CharacterStore
+with CharacterStore("characters.db") as store:
+    for s in suggestions:
+        store.rename_character(s["characterId"], s["suggestedName"])
+    clusters = store.build_character_clusters()
+    for c in clusters:
+        print(c["id"], c["name"], c["sceneCount"], f"{c['totalDurationSec']:.1f}s")
+```

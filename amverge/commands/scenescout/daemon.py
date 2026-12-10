@@ -42,8 +42,8 @@ def _search(req: dict, root: Optional[Path], device: Optional[str]) -> dict:
         req_id = req.get("id")
         _reply({"id": req_id, "status": "progress", "stage": "loading_model", "done": 0, "total": 100})
         unsub_progress = embedding.subscribe_load_progress(
-            lambda done, total: _reply(
-                {"id": req_id, "status": "progress", "stage": "loading_model", "done": done, "total": total}
+            lambda stage, done, total: _reply(
+                {"id": req_id, "status": "progress", "stage": stage, "done": done, "total": total}
             )
         )
 
@@ -63,10 +63,22 @@ def _search(req: dict, root: Optional[Path], device: Optional[str]) -> dict:
         similar_threshold=float(req.get("similar_threshold", 0.90)),
     )
 
-    query = req.get("query")
+    clean_query = str(req.get("query") or "").strip()
     image = req.get("image")
     flow = req.get("flow_from")
-    focus = query if query else (f"image={Path(image).name}" if image else "")
+    raw_weight = req.get("text_weight")
+    text_weight = float(raw_weight) if raw_weight is not None else 0.5
+    if not clean_query and not image and not flow:
+        return {"status": "error", "error": "Provide a text query, reference image, or flow clip"}
+
+    if image and clean_query:
+        focus = f"{clean_query} + image={Path(str(image)).name} (text_weight={text_weight:.2f})"
+    elif clean_query:
+        focus = clean_query
+    elif image:
+        focus = f"image={Path(str(image)).name}"
+    else:
+        focus = ""
     if flow:
         focus = f"{focus} flow-from={Path(str(flow['path'])).name}".strip()
     log(
@@ -80,14 +92,16 @@ def _search(req: dict, root: Optional[Path], device: Optional[str]) -> dict:
             hits, reply["flow"] = scoutsearch.search_flow(
                 str(flow["path"]),
                 options,
-                text=query or None,
+                text=clean_query or None,
                 start_ms=flow.get("start_ms"),
                 end_ms=flow.get("end_ms"),
             )
+        elif image and clean_query:
+            hits = scoutsearch.search_hybrid(clean_query, str(image), options, text_weight=text_weight)
         elif image:
             hits = scoutsearch.search_image(str(image), options)
         else:
-            hits = scoutsearch.search_text(query or "", options)
+            hits = scoutsearch.search_text(clean_query, options)
     finally:
         if unsub_progress is not None:
             unsub_progress()
@@ -104,6 +118,8 @@ def _add(req: dict, root: Optional[Path], device: Optional[str], on_progress: Ca
 
     detected_ranges: list[tuple[int, int]] = []
     req_batch = req.get("batch_size")
+    raw_qid = req.get("queue_item_id")
+    queue_item_id = int(raw_qid) if raw_qid is not None else None
     count = indexing.index_video(
         path,
         video,
@@ -119,6 +135,8 @@ def _add(req: dict, root: Optional[Path], device: Optional[str], on_progress: Ca
         scene_cache_dir=req.get("scene_cache_dir"),
         out_scenes=detected_ranges,
         indexing_quality=str(req.get("indexing_quality") or "balanced"),
+        queue_item_id=queue_item_id,
+        source_folder=req.get("source_folder"),
     )
     return {
         "status": "ok",

@@ -12,9 +12,11 @@ Two rules the rest of the package depends on:
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import contextlib
 import importlib.util
 import os
+from pathlib import Path
 import threading
 import time
 from typing import Callable
@@ -23,19 +25,25 @@ import numpy as np
 
 from .types import EMBEDDING_MODEL_VERSION
 
+SUPPORTED_IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"})
+SUPPORTED_IMAGE_LABEL = "PNG, JPG, JPEG, WebP, BMP, GIF"
+_QUERY_IMAGE_CACHE_MAX = 32
+_QUERY_IMAGE_CACHE_LOCK = threading.Lock()
+_QUERY_IMAGE_CACHE: OrderedDict[tuple[str, int, int, int, str], np.ndarray] = OrderedDict()
+
 _MODEL = None
 _PROCESSOR = None
 _DEVICE: str | None = None
 _LOAD_LOCK = threading.RLock()
 _PROGRESS_LOCK = threading.Lock()
-_PROGRESS_LISTENERS: list[Callable[[int, int], None]] = []
+_PROGRESS_LISTENERS: list[Callable[[str, int, int], None]] = []
 _ACTIVE_LOAD = False
-_LAST_PROGRESS: tuple[int, int] = (0, 100)
+_LAST_PROGRESS: tuple[str, int, int] = ("loading_model", 0, 100)
 
 
-def subscribe_load_progress(cb: Callable[[int, int], None]) -> Callable[[], None]:
-    """Subscribe to ``(done, total)`` updates while the SigLIP 2 model loads/downloads."""
-    snapshot: tuple[int, int] | None = None
+def subscribe_load_progress(cb: Callable[[str, int, int], None]) -> Callable[[], None]:
+    """Subscribe to ``(stage, done, total)`` updates while the SigLIP 2 model loads/downloads."""
+    snapshot: tuple[str, int, int] | None = None
     with _PROGRESS_LOCK:
         _PROGRESS_LISTENERS.append(cb)
         if _ACTIVE_LOAD:
@@ -56,17 +64,18 @@ def subscribe_load_progress(cb: Callable[[int, int], None]) -> Callable[[], None
     return _unsubscribe
 
 
-def _emit_load_progress(pct: int, *, force: bool = False) -> None:
+def _emit_load_progress(pct: int, *, stage: str = "loading_model", force: bool = False) -> None:
     global _LAST_PROGRESS
     clamped = max(0, min(100, int(pct)))
     with _PROGRESS_LOCK:
-        if not force and clamped <= _LAST_PROGRESS[0]:
+        prev_stage, prev_pct, _ = _LAST_PROGRESS
+        if not force and stage == prev_stage and clamped <= prev_pct:
             return
-        _LAST_PROGRESS = (clamped, 100)
+        _LAST_PROGRESS = (stage, clamped, 100)
         listeners = list(_PROGRESS_LISTENERS)
     for cb in listeners:
         try:
-            cb(clamped, 100)
+            cb(stage, clamped, 100)
         except Exception:
             pass
 
@@ -115,6 +124,8 @@ def standby_model() -> bool:
     from .cache import clear_embedding_cache
 
     clear_embedding_cache()
+    with _QUERY_IMAGE_CACHE_LOCK:
+        _QUERY_IMAGE_CACHE.clear()
     with _LOAD_LOCK:
         if _MODEL is None:
             return False
@@ -155,6 +166,8 @@ def unload_model() -> bool:
     from .cache import clear_embedding_cache
 
     clear_embedding_cache()
+    with _QUERY_IMAGE_CACHE_LOCK:
+        _QUERY_IMAGE_CACHE.clear()
     with _LOAD_LOCK:
         if _MODEL is None and _PROCESSOR is None:
             return False
@@ -219,10 +232,12 @@ def _make_snapshot_tqdm_class(on_bytes: Callable[[float, float | None], None]):
 def _model_snapshot(
     token: str | None,
     on_download_progress: Callable[[int], None] | None = None,
-) -> tuple[str, bool]:
-    """Return ``(snapshot_path, downloaded_online)``; two-arg helper when progress is passed."""
+    on_download_start: Callable[[], None] | None = None,
+) -> tuple[str, bool] | str:
+    """Return ``(snapshot_path, downloaded_online)``; two-arg helper when progress callbacks are passed."""
     from huggingface_hub import snapshot_download
 
+    has_callbacks = on_download_progress is not None or on_download_start is not None
     kwargs = {
         "repo_id": EMBEDDING_MODEL_VERSION,
         "token": token,
@@ -230,21 +245,22 @@ def _model_snapshot(
     }
     try:
         path = snapshot_download(**kwargs, local_files_only=True)
-        return (path, False) if on_download_progress is not None else path
+        return (path, False) if has_callbacks else path
     except Exception:
         try:
             online_kwargs = dict(kwargs)
+            if on_download_start is not None:
+                on_download_start()
             if on_download_progress is not None:
                 def _on_bytes(done_bytes: float, total_bytes: float | None) -> None:
                     if not total_bytes or total_bytes <= 0:
                         return
                     frac = max(0.0, min(1.0, done_bytes / float(total_bytes)))
-                    # reserve 2% -> 85% for the network download; remaining 15% is local load
-                    on_download_progress(2 + int(frac * 83))
+                    on_download_progress(int(frac * 100))
 
                 online_kwargs["tqdm_class"] = _make_snapshot_tqdm_class(_on_bytes)
             path = snapshot_download(**online_kwargs, local_files_only=False)
-            return (path, True) if on_download_progress is not None else path
+            return (path, True) if has_callbacks else path
         except Exception as exc:
             from ..infra.ipc import log
             detail = f"{type(exc).__name__}: {exc}"
@@ -258,7 +274,13 @@ def _model_snapshot(
 
 
 @contextlib.contextmanager
-def _load_heartbeat(start_pct: int, ceiling_pct: int, interval_s: float = 0.25):
+def _load_heartbeat(
+    start_pct: int,
+    ceiling_pct: int,
+    interval_s: float = 0.25,
+    *,
+    stage: str = "loading_model",
+):
     """Gently advance progress up to ``ceiling_pct`` while blocking native C++/PyTorch loads run."""
     stop = threading.Event()
 
@@ -266,7 +288,7 @@ def _load_heartbeat(start_pct: int, ceiling_pct: int, interval_s: float = 0.25):
         pct = start_pct
         while not stop.wait(interval_s) and pct < ceiling_pct:
             pct += 1
-            _emit_load_progress(pct)
+            _emit_load_progress(pct, stage=stage)
 
     t = threading.Thread(target=_tick, daemon=True)
     t.start()
@@ -301,7 +323,7 @@ def _load(device: str | None = None):
 
         with _PROGRESS_LOCK:
             _ACTIVE_LOAD = True
-            _LAST_PROGRESS = (0, 100)
+            _LAST_PROGRESS = ("loading_model", 0, 100)
 
         try:
             _emit_load_progress(2, force=True)
@@ -368,11 +390,14 @@ def _load(device: str | None = None):
 
             snapshot_path, downloaded_online = _model_snapshot(
                 token,
-                on_download_progress=lambda p: _emit_load_progress(28 + int(((p - 2) / 83.0) * 57)) if p >= 2 else None,
+                on_download_start=lambda: _emit_load_progress(0, stage="downloading_model", force=True),
+                on_download_progress=lambda p: _emit_load_progress(p, stage="downloading_model"),
             )
-            _emit_load_progress(86 if downloaded_online else 32)
+            if downloaded_online:
+                _emit_load_progress(100, stage="downloading_model")
+            _emit_load_progress(32, stage="loading_model", force=downloaded_online)
             processor = AutoProcessor.from_pretrained(snapshot_path, local_files_only=True)
-            _emit_load_progress(89 if downloaded_online else 38)
+            _emit_load_progress(38)
 
             base_kwargs: dict = {
                 "pretrained_model_name_or_path": snapshot_path,
@@ -381,12 +406,12 @@ def _load(device: str | None = None):
                 "attn_implementation": attn_impl,
                 "low_cpu_mem_usage": True,
             }
-            with _load_heartbeat(89 if downloaded_online else 38, 94 if downloaded_online else 88, interval_s=0.2):
+            with _load_heartbeat(38, 88, interval_s=0.2):
                 model = AutoModel.from_pretrained(**base_kwargs, local_files_only=True)
-            _emit_load_progress(95 if downloaded_online else 90)
+            _emit_load_progress(90)
 
             if device_str != "cpu":
-                with _load_heartbeat(95 if downloaded_online else 90, 98 if downloaded_online else 96, interval_s=0.2):
+                with _load_heartbeat(90, 96, interval_s=0.2):
                     model = model.to(device_str)
             _emit_load_progress(99)
 
@@ -400,7 +425,7 @@ def _load(device: str | None = None):
         finally:
             with _PROGRESS_LOCK:
                 _ACTIVE_LOAD = False
-                _LAST_PROGRESS = (0, 100)
+                _LAST_PROGRESS = ("loading_model", 0, 100)
 
 
 def _normalize(features):
@@ -561,6 +586,50 @@ def embed_text(query: str, *, device: str | None = None, max_patches: int = 256)
         )
 
 
+def _validate_image_path(image_path: str | Path) -> Path:
+    p = Path(image_path)
+    if not p.is_file():
+        raise ValueError(f"Reference image not found: {image_path}")
+    ext = p.suffix.lower()
+    if ext not in SUPPORTED_IMAGE_EXTENSIONS:
+        shown = ext or "(no extension)"
+        raise ValueError(f"Unsupported image format '{shown}'. Supported formats: {SUPPORTED_IMAGE_LABEL}.")
+    return p
+
+
+def _load_rgb_image(image_path: str | Path):
+    """Validate, EXIF-orient, alpha-composite, and convert a reference image to RGB."""
+    from PIL import Image, ImageOps, UnidentifiedImageError
+
+    p = _validate_image_path(image_path)
+    try:
+        with Image.open(p) as raw:
+            img = ImageOps.exif_transpose(raw)
+            has_alpha = img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info)
+            if has_alpha:
+                rgba = img.convert("RGBA")
+                # Composite transparent cutouts onto a dark neutral canvas instead of exposing unpremultiplied RGB garbage
+                bg = Image.new("RGBA", rgba.size, (18, 18, 20, 255))
+                return Image.alpha_composite(bg, rgba).convert("RGB")
+            return img.convert("RGB")
+    except (UnidentifiedImageError, OSError, ValueError) as exc:
+        raise ValueError(f"Could not read reference image '{p.name}': {exc}") from exc
+
+
+def _image_cache_key(image_path: str | Path, max_patches: int, device_str: str) -> tuple[str, int, int, int, str]:
+    p = Path(image_path)
+    try:
+        resolved = str(p.resolve()).replace("\\", "/").lower()
+    except OSError:
+        resolved = str(p).replace("\\", "/").lower()
+    try:
+        st = p.stat()
+        mtime_ns, size = int(st.st_mtime_ns), int(st.st_size)
+    except OSError:
+        mtime_ns, size = 0, 0
+    return (resolved, mtime_ns, size, int(max_patches), device_str)
+
+
 def embed_image(image_path: str, *, device: str | None = None, max_patches: int = 256) -> np.ndarray:
     """Embed a reference image, for image-to-scene search.
 
@@ -568,27 +637,39 @@ def embed_image(image_path: str, *, device: str | None = None, max_patches: int 
     Out: identical to :func:`embed_text`, shape ``(D,)`` float32 L2-normalised,
          because `search.search()` takes either one without caring which.
     """
-    from PIL import Image
-
     from ..infra.cuda_lock import cuda_forward_guard
 
+    p = _validate_image_path(image_path)
     model, processor, device_str = _load(device)
 
-    with Image.open(image_path) as image:
-        pil_image = image.convert("RGB")
+    key = _image_cache_key(p, max_patches, device_str)
+    with _QUERY_IMAGE_CACHE_LOCK:
+        cached = _QUERY_IMAGE_CACHE.get(key)
+        if cached is not None:
+            _QUERY_IMAGE_CACHE.move_to_end(key)
+            return cached.copy()
 
+    pil_image = _load_rgb_image(p)
     with cuda_forward_guard(device_str):
         features = _encode_images(
             [pil_image], model, processor, device_str, max_num_patches=max_patches
         )
 
-        return (
+        vec = (
             _normalize(features)
             .float()
             .cpu()
             .numpy()
             .astype(np.float32)[0]
         )
+
+    with _QUERY_IMAGE_CACHE_LOCK:
+        _QUERY_IMAGE_CACHE[key] = vec.copy()
+        _QUERY_IMAGE_CACHE.move_to_end(key)
+        while len(_QUERY_IMAGE_CACHE) > _QUERY_IMAGE_CACHE_MAX:
+            _QUERY_IMAGE_CACHE.popitem(last=False)
+
+    return vec
 
 
 def _encode_frame_chunk(batch: list[np.ndarray], model, processor, device_str: str, max_patches: int) -> np.ndarray:
