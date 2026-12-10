@@ -438,7 +438,12 @@ def search(
     database: list[str] = typer.Option([], "--db", help="Database to search (repeatable)"),
     video: list[str] = typer.Option([], "--video", help="Filter search to specific video filepath(s)"),
     exclude_video: list[str] = typer.Option([], "--exclude-video", help="Exclude specific video filepath(s) from search"),
-    image: Optional[Path] = typer.Option(None, "--image", help="Search by reference image instead"),
+    image: Optional[Path] = typer.Option(
+        None, "--image", help="Reference image to search with (can be combined with a text query)"
+    ),
+    text_weight: float = typer.Option(
+        0.5, "--text-weight", min=0.0, max=1.0, help="Balance between text (1.0) and image (0.0) when both are provided"
+    ),
     root: Optional[Path] = typer.Option(None, "--root", help="Scene Scout storage folder"),
     top_k: int = typer.Option(24, "--top-k", help="Maximum results"),
     threshold: float = typer.Option(-1.0, "--threshold", help="Minimum score, -1 disables"),
@@ -466,7 +471,8 @@ def search(
     from ...core.scenescout.types import SearchOptions
     from ...core.infra.ipc import log
 
-    if not query and not image and not flow_from:
+    clean_query = (query or "").strip()
+    if not clean_query and not image and not flow_from:
         fail("Give a search query, --image, or --flow-from")
         raise typer.Exit(1)
     unknown = [s for s in start_subject if s not in SUBJECT_TAGS]
@@ -485,7 +491,14 @@ def search(
         raise typer.Exit(1)
 
     started = time.perf_counter()
-    focus = query if query else (f"image={Path(image).name}" if image else "")
+    if image and clean_query:
+        focus = f"{clean_query} + image={Path(image).name} (text_weight={text_weight:.2f})"
+    elif clean_query:
+        focus = clean_query
+    elif image:
+        focus = f"image={Path(image).name}"
+    else:
+        focus = ""
     if flow_from:
         focus = f"{focus} flow-from={Path(flow_from).name}".strip()
     log(
@@ -512,12 +525,14 @@ def search(
     try:
         if flow_from:
             hits, flow_tags = scoutsearch.search_flow(
-                str(flow_from), options, text=query, start_ms=flow_start_ms, end_ms=flow_end_ms
+                str(flow_from), options, text=clean_query or None, start_ms=flow_start_ms, end_ms=flow_end_ms
             )
+        elif image and clean_query:
+            hits = scoutsearch.search_hybrid(clean_query, str(image), options, text_weight=text_weight)
         elif image:
             hits = scoutsearch.search_image(str(image), options)
         else:
-            hits = scoutsearch.search_text(query or "", options)
+            hits = scoutsearch.search_text(clean_query, options)
     except Exception as exc:
         log(f"[diag] scene scout search error: {type(exc).__name__}: {exc}")
         if as_json:
