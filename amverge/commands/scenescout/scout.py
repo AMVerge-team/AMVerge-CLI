@@ -342,6 +342,7 @@ def add(
     queue_item_id: Optional[int] = typer.Option(None, "--queue-item-id", hidden=True),
     source_folder: Optional[str] = typer.Option(None, "--source-folder", hidden=True),
     quality: str = typer.Option("balanced", "--quality", help="Indexing quality preset: instant, fast, balanced, or thorough"),
+    append: bool = typer.Option(False, "--append", help="Append only new pre-cut scenes using the database's existing preset"),
     as_json: bool = typer.Option(False, "--json", help="Emit progress and result as JSON lines"),
 ) -> None:
     """Index a video into a database.
@@ -417,6 +418,7 @@ def add(
             indexing_quality=quality,
             queue_item_id=queue_item_id,
             source_folder=source_folder,
+            append=append,
         )
     except (NotImplementedError, SceneScoutModelUnavailable) as exc:
         if as_json:

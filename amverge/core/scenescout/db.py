@@ -7,6 +7,7 @@ so listing databases and reporting status work without torch installed.
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from pathlib import Path
 from typing import Any, Optional
@@ -200,6 +201,12 @@ def list_videos(path: str | Path) -> list[IndexedVideo]:
             )
         if "processed_videos" not in tables:
             return []
+        ranges_by_vid: dict[int, list[tuple[int, int]]] = {}
+        if "scenes" in tables:
+            for vid, s_ms, e_ms in conn.execute(
+                "SELECT video_id, start_time_ms, end_time_ms FROM scenes ORDER BY video_id, scene_index"
+            ).fetchall():
+                ranges_by_vid.setdefault(int(vid), []).append((int(s_ms), int(e_ms)))
         pv_cols = _column_names(conn, "processed_videos")
         if "scene_count" in pv_cols and "preprocessing_configs" in tables:
             rows = conn.execute(
@@ -229,6 +236,7 @@ def list_videos(path: str | Path) -> list[IndexedVideo]:
                     fps=r[12],
                     width=r[13],
                     height=r[14],
+                    scene_ranges=ranges_by_vid.get(int(r[0]), []),
                 )
                 for r in rows
             ]
@@ -461,6 +469,155 @@ def insert_video_scenes(
         _touch_updated_metadata(conn)
 
     invalidate_embedding_cache(p)
+
+
+def get_video_indexing_profile(
+    path: str | Path,
+    video_filepath: str,
+) -> Optional[tuple[int, list[tuple[int, int]], Optional[str], Optional[int]]]:
+    """return (video_id, existing_ranges, preset, max_patches) for an indexed video."""
+    target_norm = os.path.normcase(os.path.normpath(video_filepath))
+    with connect_ro(path) as conn:
+        rows = conn.execute(
+            """
+            SELECT v.id, v.filepath, pc.sampling_config
+            FROM processed_videos v
+            LEFT JOIN preprocessing_configs pc ON pc.id = v.config_id
+            """
+        ).fetchall()
+        matched = next(
+            (r for r in rows if os.path.normcase(os.path.normpath(r[1])) == target_norm),
+            None,
+        )
+        if matched is None:
+            return None
+        vid = int(matched[0])
+        cfg = _parse_sampling_config(matched[2]) or {}
+        if not cfg:
+            fallback = conn.execute(
+                "SELECT sampling_config FROM preprocessing_configs ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            cfg = _parse_sampling_config(fallback[0]) or {} if fallback else {}
+        existing = [
+            (int(s), int(e))
+            for s, e in conn.execute(
+                "SELECT start_time_ms, end_time_ms FROM scenes WHERE video_id = ? ORDER BY scene_index",
+                (vid,),
+            ).fetchall()
+        ]
+    preset = cfg.get("preset") if isinstance(cfg.get("preset"), str) else None
+    max_patches = int(cfg["max_patches"]) if isinstance(cfg.get("max_patches"), (int, float)) else None
+    return vid, existing, preset, max_patches
+
+
+def append_video_scenes(
+    path: str | Path,
+    video_id: int,
+    scene_ranges: list[tuple[int, int]],
+    vectors,
+    thumbnails: Optional[list[Optional[bytes]]] = None,
+    *,
+    scene_map=None,
+    dtype: str = "float16",
+) -> int:
+    """append new scenes and embeddings onto an already-indexed video."""
+    import numpy as np
+
+    from .pooling import pack_scene_map, quantize_embeddings_fp16
+
+    if not scene_ranges:
+        return 0
+
+    mat = np.ascontiguousarray(vectors, dtype=np.float32)
+    if mat.ndim == 1:
+        mat = mat.reshape(len(scene_ranges), -1)
+    new_count = len(scene_ranges)
+    new_vec_count = int(mat.shape[0]) if mat.ndim == 2 else 0
+    new_dim = int(mat.shape[1]) if new_vec_count > 0 else 0
+    new_map = (
+        np.arange(new_count, dtype=np.uint32)
+        if scene_map is None
+        else np.asarray(scene_map, dtype=np.uint32).reshape(-1)
+    )
+
+    p = Path(path)
+    with connect(p) as conn:
+        max_row = conn.execute(
+            "SELECT COALESCE(MAX(scene_index), -1) FROM scenes WHERE video_id = ?",
+            (video_id,),
+        ).fetchone()
+        base_idx = int(max_row[0]) + 1 if max_row else 0
+
+        conn.executemany(
+            "INSERT INTO scenes (video_id, scene_index, start_time_ms, end_time_ms) VALUES (?, ?, ?, ?)",
+            [(video_id, base_idx + idx, int(s_ms), int(e_ms)) for idx, (s_ms, e_ms) in enumerate(scene_ranges)],
+        )
+
+        if new_vec_count > 0 and new_dim > 0:
+            emb_row = conn.execute(
+                "SELECT scene_count, vector_count, dim, dtype, embeddings, scene_map FROM video_embeddings WHERE video_id = ?",
+                (video_id,),
+            ).fetchone()
+            if emb_row and emb_row[4]:
+                old_scenes, old_vecs, old_dim, old_dtype_str, old_blob, old_map_blob = emb_row
+                old_np_dtype = np.float32 if str(old_dtype_str).lower() == "float32" else np.float16
+                old_mat = np.frombuffer(old_blob, dtype=old_np_dtype).reshape(int(old_vecs), int(old_dim)).astype(np.float32)
+                old_map = (
+                    np.arange(int(old_scenes), dtype=np.uint32)
+                    if old_map_blob is None
+                    else np.frombuffer(old_map_blob, dtype=np.uint32)
+                )
+                merged_mat = np.vstack([old_mat, mat])
+                merged_map = np.concatenate([old_map, new_map + np.uint32(base_idx)])
+                eff_dtype = "float32" if str(old_dtype_str).strip().lower() == "float32" else "float16"
+                total_scenes = base_idx + new_count
+                total_vecs = int(merged_mat.shape[0])
+                use_dim = int(merged_mat.shape[1])
+            else:
+                merged_mat = mat
+                merged_map = new_map + np.uint32(base_idx)
+                eff_dtype = "float32" if str(dtype).strip().lower() == "float32" else "float16"
+                total_scenes = base_idx + new_count
+                total_vecs = new_vec_count
+                use_dim = new_dim
+
+            store_mat = merged_mat if eff_dtype == "float32" else quantize_embeddings_fp16(merged_mat)
+            smap_blob = pack_scene_map(merged_map, total_scenes)
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO video_embeddings
+                    (video_id, scene_count, vector_count, dim, dtype, embeddings, scene_map)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (video_id, total_scenes, total_vecs, use_dim, eff_dtype, store_mat.tobytes(), smap_blob),
+            )
+
+        if thumbnails:
+            id_by_idx = dict(
+                conn.execute(
+                    "SELECT scene_index, id FROM scenes WHERE video_id = ? AND scene_index >= ?",
+                    (video_id, base_idx),
+                ).fetchall()
+            )
+            thumb_rows = [
+                (id_by_idx[base_idx + idx], thumb)
+                for idx, thumb in enumerate(thumbnails)
+                if thumb is not None and (base_idx + idx) in id_by_idx
+            ]
+            if thumb_rows:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO scene_thumbnails (scene_id, thumbnail) VALUES (?, ?)",
+                    thumb_rows,
+                )
+
+        conn.execute(
+            "UPDATE processed_videos SET scene_count = (SELECT COUNT(*) FROM scenes WHERE video_id = ?), status = 'completed' WHERE id = ?",
+            (video_id, video_id),
+        )
+        _touch_updated_metadata(conn)
+
+    invalidate_embedding_cache(p)
+    return new_count
 
 
 def insert_scenes(

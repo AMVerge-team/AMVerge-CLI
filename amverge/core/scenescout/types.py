@@ -169,6 +169,7 @@ class IndexedVideo:
     fps: Optional[float] = None
     width: Optional[int] = None
     height: Optional[int] = None
+    scene_ranges: list[tuple[int, int]] = field(default_factory=list)
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -188,6 +189,7 @@ class IndexedVideo:
             "fps": self.fps,
             "width": self.width,
             "height": self.height,
+            "sceneRanges": [[s, e] for s, e in self.scene_ranges],
         }
 
 

@@ -137,6 +137,7 @@ def _add(req: dict, root: Optional[Path], device: Optional[str], on_progress: Ca
         indexing_quality=str(req.get("indexing_quality") or "balanced"),
         queue_item_id=queue_item_id,
         source_folder=req.get("source_folder"),
+        append=bool(req.get("append", False)),
     )
     return {
         "status": "ok",
