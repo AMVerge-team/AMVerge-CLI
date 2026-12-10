@@ -33,6 +33,7 @@ from .commands.deadframes.deadframes import deadframes
 from .commands.pipeline.pipeline import pipeline
 from .commands.preview.proxy import preview_proxy
 from .commands.scenescout.scout import scout
+from .commands.vocals.vocals import vocals
 from .commands.characters.characters import characters
 
 app = typer.Typer(
@@ -84,6 +85,8 @@ app.command()(pipeline)
 # storage root and are namespaced under `amverge scout ...`
 app.add_typer(scout)
 
+# vocals: AI vocal / voiceline isolation
+app.add_typer(vocals)
 # anime character recognition for scenepacks (`amverge characters ...`)
 app.add_typer(characters)
 
