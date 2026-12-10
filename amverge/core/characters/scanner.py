@@ -3,7 +3,9 @@ from __future__ import annotations
 import math
 import os
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
 
@@ -36,6 +38,96 @@ LIVE_PREVIEW_IMMEDIATE_COUNT = 6
 LIVE_PREVIEW_INTERVAL_SEC = 0.25
 THUMB_CONTEXT = 2.0
 FULL_STRIDE = 6
+
+
+@dataclass(frozen=True)
+class ComputeBudget:
+    device: str
+    vram_gb: Optional[float]
+    ram_gb: float
+    decode_chunk_scenes: int
+    yolo_batch_size: int
+    embed_batch_size: int
+
+
+def _detect_system_ram_gb() -> float:
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            class _MemStatus(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = _MemStatus()
+            stat.dwLength = ctypes.sizeof(_MemStatus)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                return float(stat.ullTotalPhys) / (1024.0 ** 3)
+        except Exception:
+            pass
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("MemTotal:"):
+                    kb = float(line.split()[1])
+                    return kb / (1024.0 * 1024.0)
+    except Exception:
+        pass
+    try:
+        pages = os.sysconf("SC_PHYS_PAGES")
+        page_size = os.sysconf("SC_PAGE_SIZE")
+        if pages > 0 and page_size > 0:
+            return float(pages * page_size) / (1024.0 ** 3)
+    except Exception:
+        pass
+    return 8.0
+
+
+def _detect_vram_gb() -> Optional[float]:
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            free_bytes, total_bytes = torch.cuda.mem_get_info()
+            return float(max(free_bytes, total_bytes * 0.5)) / (1024.0 ** 3)
+    except Exception:
+        pass
+    return None
+
+
+def detect_compute_budget(providers: Optional[Sequence[str]] = None) -> ComputeBudget:
+    ram_gb = _detect_system_ram_gb()
+    vram_gb = _detect_vram_gb()
+    active_providers = list(providers) if providers is not None else []
+    uses_cuda = "CUDAExecutionProvider" in active_providers
+    uses_dml = "DmlExecutionProvider" in active_providers
+
+    if uses_cuda and vram_gb is not None:
+        if vram_gb >= 8.0:
+            return ComputeBudget("cuda", vram_gb, ram_gb, decode_chunk_scenes=32, yolo_batch_size=16, embed_batch_size=32)
+        if vram_gb >= 4.0:
+            return ComputeBudget("cuda", vram_gb, ram_gb, decode_chunk_scenes=20, yolo_batch_size=8, embed_batch_size=16)
+        return ComputeBudget("cuda", vram_gb, ram_gb, decode_chunk_scenes=12, yolo_batch_size=4, embed_batch_size=8)
+
+    if uses_dml:
+        if ram_gb >= 24.0:
+            return ComputeBudget("directml", vram_gb, ram_gb, decode_chunk_scenes=24, yolo_batch_size=8, embed_batch_size=16)
+        return ComputeBudget("directml", vram_gb, ram_gb, decode_chunk_scenes=16, yolo_batch_size=4, embed_batch_size=12)
+
+    if ram_gb >= 24.0:
+        return ComputeBudget("cpu", vram_gb, ram_gb, decode_chunk_scenes=8, yolo_batch_size=1, embed_batch_size=8)
+    if ram_gb >= 12.0:
+        return ComputeBudget("cpu", vram_gb, ram_gb, decode_chunk_scenes=6, yolo_batch_size=1, embed_batch_size=8)
+    return ComputeBudget("cpu", vram_gb, ram_gb, decode_chunk_scenes=4, yolo_batch_size=1, embed_batch_size=4)
 
 
 def sample_scene_timestamps(
@@ -112,12 +204,13 @@ def _read_frames_pyav(video_path: str, timestamps: Sequence[float]) -> tuple[lis
             for frame in container.decode(stream):
                 f_ts = float(frame.pts * time_base) if frame.pts is not None else ts
                 if f_ts >= ts - (0.5 / max(fps, 1.0)) or chosen is None:
-                    chosen = frame.to_ndarray(format="rgb24")
+                    nw, nh = _fit_decode_size(frame.width, frame.height)
+                    chosen = frame.reformat(width=nw, height=nh, format="rgb24").to_ndarray()
                     frame_idx = int(round(f_ts * fps))
                 if f_ts >= ts:
                     break
             if chosen is not None:
-                frames.append((frame_idx if frame_idx >= 0 else idx, _resize_frame_if_needed(chosen)))
+                frames.append((frame_idx if frame_idx >= 0 else idx, chosen))
     return frames, fps
 
 
@@ -158,33 +251,80 @@ class SequentialVideoReader:
         self._container: Any = None
         self._stream: Any = None
         self._decoder: Any = None
+        self._nelux: Any = None
+        self._nelux_total: int = 0
         self.fps: float = 24.0
         self._time_base: float = 1.0 / 24.0
         self._last_ts: float = -1.0
 
+    def _open_pyav(self) -> None:
+        import av
+
+        self._container = av.open(self.video_path)
+        if self._container.streams.video:
+            self._stream = self._container.streams.video[0]
+            self._stream.thread_type = "AUTO"
+            if self._stream.average_rate:
+                self.fps = float(self._stream.average_rate)
+            self._time_base = (
+                float(self._stream.time_base) if self._stream.time_base else (1.0 / self.fps)
+            )
+            self._decoder = self._container.decode(self._stream)
+
+    def _try_open_nelux(self) -> bool:
+        try:
+            import torch
+
+            if not torch.cuda.is_available():
+                return False
+            from ..detection.nelux_runtime import _get_nelux_video_reader
+
+            VideoReader = _get_nelux_video_reader()
+            probe_reader = VideoReader(self.video_path, decode_accelerator="nvdec")
+            w = int(getattr(probe_reader, "width", 0) or 0)
+            h = int(getattr(probe_reader, "height", 0) or 0)
+            fps = float(getattr(probe_reader, "fps", 0.0) or 24.0)
+            total = int(getattr(probe_reader, "total_frames", 0) or len(probe_reader) or 0)
+            if w <= 0 or h <= 0 or total <= 0:
+                return False
+            nw, nh = _fit_decode_size(w, h)
+            if (nw, nh) != (w, h):
+                try:
+                    self._nelux = VideoReader(
+                        self.video_path,
+                        seek_mode="approximate",
+                        decode_accelerator="nvdec",
+                        resize=(nw, nh),
+                    )
+                except TypeError:
+                    self._nelux = VideoReader(
+                        self.video_path,
+                        decode_accelerator="nvdec",
+                        resize=(nw, nh),
+                    )
+            else:
+                self._nelux = probe_reader
+            self.fps = fps if fps > 0.0 else 24.0
+            self._nelux_total = total
+            return True
+        except Exception:
+            self._nelux = None
+            return False
+
     def __enter__(self) -> "SequentialVideoReader":
         if self.video_path and os.path.isfile(self.video_path):
-            try:
-                import av
-
-                self._container = av.open(self.video_path)
-                if self._container.streams.video:
-                    self._stream = self._container.streams.video[0]
-                    self._stream.thread_type = "AUTO"
-                    if self._stream.average_rate:
-                        self.fps = float(self._stream.average_rate)
-                    self._time_base = (
-                        float(self._stream.time_base) if self._stream.time_base else (1.0 / self.fps)
-                    )
-                    self._decoder = self._container.decode(self._stream)
-            except Exception:
-                self.close()
+            if not self._try_open_nelux():
+                try:
+                    self._open_pyav()
+                except Exception:
+                    self.close()
         return self
 
     def __exit__(self, *_: object) -> None:
         self.close()
 
     def close(self) -> None:
+        self._nelux = None
         if self._container is not None:
             try:
                 self._container.close()
@@ -195,6 +335,35 @@ class SequentialVideoReader:
         self._decoder = None
 
     def read(self, timestamps: Sequence[float]) -> tuple[list[tuple[int, np.ndarray]], float]:
+        if self._nelux is not None:
+            try:
+                indices = [
+                    min(self._nelux_total - 1, max(0, int(round(ts * self.fps))))
+                    for ts in timestamps
+                ]
+                if not indices:
+                    return [], self.fps
+                batch = self._nelux.get_batch(indices)
+                arr = batch.detach().cpu().numpy() if hasattr(batch, "detach") else np.asarray(batch)
+                if arr.ndim == 3:
+                    arr = arr[None, ...]
+                if arr.ndim == 4 and arr.shape[1] == 3 and arr.shape[-1] != 3:
+                    arr = np.ascontiguousarray(arr.transpose(0, 2, 3, 1))
+                if arr.dtype != np.uint8:
+                    arr = np.clip(arr, 0, 255).astype(np.uint8)
+                frames = [
+                    (idx, _resize_frame_if_needed(arr[i]))
+                    for i, idx in enumerate(indices)
+                    if i < len(arr)
+                ]
+                return frames, self.fps
+            except Exception:
+                self._nelux = None
+                try:
+                    self._open_pyav()
+                except Exception:
+                    return read_video_frames(self.video_path, timestamps)
+
         if self._container is None or self._stream is None:
             return read_video_frames(self.video_path, timestamps)
 
@@ -222,12 +391,13 @@ class SequentialVideoReader:
                 f_ts = float(frame.pts * self._time_base) if frame.pts is not None else ts
                 self._last_ts = f_ts
                 if f_ts >= ts - half_frame or chosen is None:
-                    chosen = frame.to_ndarray(format="rgb24")
+                    nw, nh = _fit_decode_size(frame.width, frame.height)
+                    chosen = frame.reformat(width=nw, height=nh, format="rgb24").to_ndarray()
                     frame_idx = int(round(f_ts * self.fps))
                 if f_ts >= ts - half_frame:
                     break
             if chosen is not None:
-                frames.append((frame_idx if frame_idx >= 0 else idx, _resize_frame_if_needed(chosen)))
+                frames.append((frame_idx if frame_idx >= 0 else idx, chosen))
         return frames, self.fps
 
 
@@ -349,6 +519,18 @@ def scan_episodes(
 
     reader = frame_reader or read_video_frames
 
+    active_providers: list[str] = []
+    head_det = getattr(detector, "head_detector", None)
+    sess = getattr(head_det, "session", None)
+    if sess is not None and hasattr(sess, "get_providers"):
+        try:
+            active_providers = list(sess.get_providers())
+        except Exception:
+            active_providers = []
+    budget = detect_compute_budget(active_providers)
+    if hasattr(embedder, "batch_size") and getattr(embedder, "batch_size", 8) == 8:
+        embedder.batch_size = budget.embed_batch_size
+
     emit_stage("detect", f"Scanning {total_scenes} scenes ({mode} mode)...")
 
     tracker_params = TrackerParams.anime() if mode == "full" else TrackerParams.fast()
@@ -379,63 +561,111 @@ def scan_episodes(
             seq_reader = stack.enter_context(SequentialVideoReader(source_path)) if use_seq_reader else None
             if seq_reader is not None and mode == "full":
                 ep_fps = seq_reader.fps
-            for sc in ep.get("scenes") or []:
-                clip_id = str(sc["clipId"])
-                start_sec = float(sc["startSec"])
-                end_sec = float(sc["endSec"])
-                clip_path = sc.get("clipPath")
-                thumb_path = sc.get("thumbPath")
 
-                scene_key = store.upsert_scene(
-                    episode_id=ep_id,
-                    clip_id=clip_id,
-                    start_sec=start_sec,
-                    end_sec=end_sec,
-                    clip_path=clip_path,
-                    thumb_path=thumb_path,
+            ep_scenes = list(ep.get("scenes") or [])
+            max_chunk = max(1, budget.decode_chunk_scenes)
+            scene_chunks: list[list[dict[str, Any]]] = []
+            cursor = 0
+            for ramp in (2, 4, 8):
+                if cursor >= len(ep_scenes):
+                    break
+                step = min(ramp, max_chunk)
+                scene_chunks.append(ep_scenes[cursor : cursor + step])
+                cursor += step
+            while cursor < len(ep_scenes):
+                scene_chunks.append(ep_scenes[cursor : cursor + max_chunk])
+                cursor += max_chunk
+
+            def _decode_frames_only(
+                chunk_scenes: Sequence[dict[str, Any]],
+            ) -> list[tuple[dict[str, Any], bool, list[tuple[int, np.ndarray]], float]]:
+                out: list[tuple[dict[str, Any], bool, list[tuple[int, np.ndarray]], float]] = []
+                for sc in chunk_scenes:
+                    start_sec = float(sc["startSec"])
+                    end_sec = float(sc["endSec"])
+                    clip_path = sc.get("clipPath")
+                    if seq_reader is not None:
+                        use_clip = False
+                        timestamps = sample_scene_timestamps(start_sec, end_sec, mode=mode, fps=ep_fps)
+                        decoded, fps = seq_reader.read(timestamps)
+                    else:
+                        use_clip = bool(clip_path and os.path.isfile(str(clip_path)))
+                        video_file = str(clip_path) if use_clip else source_path
+                        sample_start = 0.0 if use_clip else start_sec
+                        sample_end = max(0.0, end_sec - start_sec) if use_clip else end_sec
+                        timestamps = sample_scene_timestamps(sample_start, sample_end, mode=mode, fps=ep_fps)
+                        decoded, fps = reader(video_file, timestamps)
+                    out.append((sc, use_clip, decoded, fps))
+                return out
+
+            with ThreadPoolExecutor(max_workers=1) as decode_pool:
+                next_future: Optional[Future[list[tuple[dict[str, Any], bool, list[tuple[int, np.ndarray]], float]]]] = (
+                    decode_pool.submit(_decode_frames_only, scene_chunks[0]) if scene_chunks else None
                 )
+                for chunk_idx, chunk_scenes in enumerate(scene_chunks):
+                    assert next_future is not None
+                    raw_decoded_chunk = next_future.result()
+                    if chunk_idx + 1 < len(scene_chunks):
+                        next_future = decode_pool.submit(_decode_frames_only, scene_chunks[chunk_idx + 1])
+                    else:
+                        next_future = None
 
-                if seq_reader is not None:
-                    use_clip = False
-                    timestamps = sample_scene_timestamps(start_sec, end_sec, mode=mode, fps=ep_fps)
-                    decoded, fps = seq_reader.read(timestamps)
-                else:
-                    # Prefer cut clip if it exists on disk; otherwise seek inside sourcePath.
-                    use_clip = bool(clip_path and os.path.isfile(str(clip_path)))
-                    video_file = str(clip_path) if use_clip else source_path
-                    sample_start = 0.0 if use_clip else start_sec
-                    sample_end = max(0.0, end_sec - start_sec) if use_clip else end_sec
-                    timestamps = sample_scene_timestamps(sample_start, sample_end, mode=mode, fps=ep_fps)
-                    decoded, fps = reader(video_file, timestamps)
-                base_frame = int(round(start_sec * fps))
+                    chunk_entries: list[tuple[dict[str, Any], int, bool, list[tuple[int, np.ndarray]], float]] = []
+                    for sc, use_clip, decoded, fps in raw_decoded_chunk:
+                        scene_key = store.upsert_scene(
+                            episode_id=ep_id,
+                            clip_id=str(sc["clipId"]),
+                            start_sec=float(sc["startSec"]),
+                            end_sec=float(sc["endSec"]),
+                            clip_path=sc.get("clipPath"),
+                            thumb_path=sc.get("thumbPath"),
+                        )
+                        chunk_entries.append((sc, scene_key, use_clip, decoded, fps))
 
-                samples_for_tracker: list[tuple[int, list[Observation]]] = []
-                best_scene_obs: Optional[Observation] = None
-                for sample_idx, (local_frame, rgb) in enumerate(decoded):
-                    h, w = rgb.shape[:2]
-                    dets = detector.detect(rgb)
-                    if not dets:
-                        continue
-                    face_dets = detector.detect_faces(rgb) if hasattr(detector, "detect_faces") else []
-                    crops = [crop_head(rgb, d.bbox, scale=CROP_SCALE, out_size=CROP_SIZE) for d in dets]
-                    embs = embedder.embed_crops(crops)
-                    abs_frame = (base_frame + local_frame) if use_clip else local_frame
-                    if mode == "fast":
-                        # Keep monotonic sample frame indices aligned with episode timeline.
-                        abs_frame = base_frame + sample_idx
+                    flat_rgbs: list[np.ndarray] = []
+                    frame_refs: list[tuple[int, int]] = []
+                    for entry_idx, (_, _, _, decoded, _) in enumerate(chunk_entries):
+                        for sample_idx, (_, rgb) in enumerate(decoded):
+                            flat_rgbs.append(rgb)
+                            frame_refs.append((entry_idx, sample_idx))
 
+                    if hasattr(detector, "detect_batch"):
+                        flat_dets = detector.detect_batch(flat_rgbs, batch_size=budget.yolo_batch_size)
+                    else:
+                        flat_dets = [detector.detect(rgb) for rgb in flat_rgbs]
+
+                    all_crops: list[np.ndarray] = []
+                    crop_meta: list[tuple[int, int, Any, int, int]] = []
+                    for (entry_idx, sample_idx), rgb, dets in zip(frame_refs, flat_rgbs, flat_dets):
+                        if not dets:
+                            continue
+                        fh, fw = rgb.shape[:2]
+                        for d in dets:
+                            all_crops.append(crop_head(rgb, d.bbox, scale=CROP_SCALE, out_size=CROP_SIZE))
+                            crop_meta.append((entry_idx, sample_idx, d, fw, fh))
+
+                    all_embs = embedder.embed_crops(all_crops) if all_crops else []
+                    obs_by_scene_sample: dict[tuple[int, int], list[Observation]] = {}
                     emb_norm_floor = float(getattr(embedder, "norm_floor", NORM_FLOOR))
                     emb_norm_full = float(getattr(embedder, "norm_full", NORM_FULL))
 
-                    obs_list: list[Observation] = []
-                    for d, (vec, raw_norm) in zip(dets, embs):
+                    for (entry_idx, sample_idx, d, fw, fh), (vec, raw_norm) in zip(crop_meta, all_embs):
                         if raw_norm <= 0.0:
                             continue
+                        _, _, _, decoded, fps = chunk_entries[entry_idx]
+                        sc = chunk_entries[entry_idx][0]
+                        use_clip = chunk_entries[entry_idx][2]
+                        local_frame, rgb = decoded[sample_idx]
+                        start_sec = float(sc["startSec"])
+                        base_frame = int(round(start_sec * fps))
+                        abs_frame = (base_frame + local_frame) if use_clip else local_frame
+                        if mode == "fast":
+                            abs_frame = base_frame + sample_idx
                         norm_bbox = (
-                            d.bbox[0] / float(w),
-                            d.bbox[1] / float(h),
-                            d.bbox[2] / float(w),
-                            d.bbox[3] / float(h),
+                            d.bbox[0] / float(fw),
+                            d.bbox[1] / float(fh),
+                            d.bbox[2] / float(fw),
+                            d.bbox[3] / float(fh),
                         )
                         rel_h = max(0.0, norm_bbox[3] - norm_bbox[1])
                         q = compute_clarity(
@@ -444,7 +674,6 @@ def scan_episodes(
                             norm_floor=emb_norm_floor,
                             norm_full=emb_norm_full,
                         )
-                        has_face = any(face_overlaps_head(f.bbox, d.bbox, 0.3) for f in face_dets)
                         thumb_crop = crop_portrait(rgb, d.bbox, context=THUMB_CONTEXT, out_size=THUMB_SIZE)
                         obs = Observation(
                             frame=abs_frame,
@@ -454,91 +683,106 @@ def scan_episodes(
                             quality=q,
                             embedding=vec,
                             thumb_rgb=thumb_crop,
-                            has_face=has_face,
+                            has_face=False,
                         )
-                        obs_list.append(obs)
-                        faces_found += 1
-                        if (
-                            obs.quality >= LIVE_PREVIEW_MIN_QUALITY
-                            and obs.thumb_rgb is not None
-                            and (best_scene_obs is None or obs.quality > best_scene_obs.quality)
-                        ):
-                            best_scene_obs = obs
-                    if obs_list:
-                        samples_for_tracker.append((abs_frame, obs_list))
+                        obs_by_scene_sample.setdefault((entry_idx, sample_idx), []).append(obs)
 
-                samples_for_tracker.sort(key=lambda item: item[0])
-                shot_start = base_frame
-                shot_end = max(base_frame + 1, int(round(end_sec * fps)))
-                scene_tracks: list[Track] = track_scene(
-                    shot_start, shot_end, samples_for_tracker, params=tracker_params
-                )
+                    for entry_idx, (sc, scene_key, use_clip, decoded, fps) in enumerate(chunk_entries):
+                        start_sec = float(sc["startSec"])
+                        end_sec = float(sc["endSec"])
+                        base_frame = int(round(start_sec * fps))
+                        samples_for_tracker: list[tuple[int, list[Observation]]] = []
+                        best_scene_obs: Optional[Observation] = None
 
-                for tr in scene_tracks:
-                    tid = store.insert_track(
-                        scene_key=scene_key,
-                        episode_id=ep_id,
-                        start_frame=tr.start_frame,
-                        end_frame=tr.end_frame,
-                        seen_frames=tr.seen_frames,
-                        dets=len(tr.dets),
-                        quality=tr.quality,
-                        face_scale=tr.face_scale,
-                        embedding=tr.embedding,
-                    )
-                    track_inputs.append(
-                        TrackInput(
-                            track_id=tid,
-                            episode_id=ep_id,
-                            scene_key=scene_key,
-                            start_frame=tr.start_frame,
-                            end_frame=tr.end_frame,
-                            seen_frames=tr.seen_frames,
-                            embedding=tr.embedding,
-                            quality=tr.quality,
-                            dets=len(tr.dets),
-                            has_face=bool(tr.best_obs.has_face),
-                        )
-                    )
-                    track_thumbs[tid] = tr.best_obs.thumb_rgb
-                    tracks_found += 1
+                        for sample_idx, (local_frame, _) in enumerate(decoded):
+                            obs_list = obs_by_scene_sample.get((entry_idx, sample_idx))
+                            if not obs_list:
+                                continue
+                            abs_frame = (base_frame + local_frame) if use_clip else local_frame
+                            if mode == "fast":
+                                abs_frame = base_frame + sample_idx
+                            for obs in obs_list:
+                                faces_found += 1
+                                if (
+                                    obs.quality >= LIVE_PREVIEW_MIN_QUALITY
+                                    and obs.thumb_rgb is not None
+                                    and (best_scene_obs is None or obs.quality > best_scene_obs.quality)
+                                ):
+                                    best_scene_obs = obs
+                            samples_for_tracker.append((abs_frame, obs_list))
 
-                processed_scenes += 1
-
-                if preview_cb is not None and best_scene_obs is not None and best_scene_obs.thumb_rgb is not None:
-                    now = time.monotonic()
-                    if (
-                        preview_seq < LIVE_PREVIEW_IMMEDIATE_COUNT
-                        or (now - last_preview_time) >= LIVE_PREVIEW_INTERVAL_SEC
-                    ):
-                        live_path = thumbs_path / f"_live_{preview_seq:04d}.webp"
-                        save_character_thumbnail(
-                            best_scene_obs.thumb_rgb,
-                            live_path,
-                            size=LIVE_THUMB_SIZE,
-                            quality=80,
-                        )
-                        preview_seq += 1
-                        last_preview_time = now
-                        preview_cb(
-                            {
-                                "thumbPath": str(live_path),
-                                "episodeName": ep_name,
-                                "sceneIndex": processed_scenes,
-                                "totalScenes": total_scenes,
-                                "facesFound": faces_found,
-                                "tracksFound": tracks_found,
-                                "quality": round(float(best_scene_obs.quality), 3),
-                            }
+                        samples_for_tracker.sort(key=lambda item: item[0])
+                        shot_start = base_frame
+                        shot_end = max(base_frame + 1, int(round(end_sec * fps)))
+                        scene_tracks: list[Track] = track_scene(
+                            shot_start, shot_end, samples_for_tracker, params=tracker_params
                         )
 
-                pct = int(round((processed_scenes / max(1, total_scenes)) * 85))
-                emit_progress(
-                    processed_scenes,
-                    total_scenes,
-                    pct,
-                    f"{ep_name} · Scene {processed_scenes}/{total_scenes} ({faces_found} heads · {tracks_found} tracks)",
-                )
+                        for tr in scene_tracks:
+                            tid = store.insert_track(
+                                scene_key=scene_key,
+                                episode_id=ep_id,
+                                start_frame=tr.start_frame,
+                                end_frame=tr.end_frame,
+                                seen_frames=tr.seen_frames,
+                                dets=len(tr.dets),
+                                quality=tr.quality,
+                                face_scale=tr.face_scale,
+                                embedding=tr.embedding,
+                            )
+                            track_inputs.append(
+                                TrackInput(
+                                    track_id=tid,
+                                    episode_id=ep_id,
+                                    scene_key=scene_key,
+                                    start_frame=tr.start_frame,
+                                    end_frame=tr.end_frame,
+                                    seen_frames=tr.seen_frames,
+                                    embedding=tr.embedding,
+                                    quality=tr.quality,
+                                    dets=len(tr.dets),
+                                    has_face=False,
+                                )
+                            )
+                            track_thumbs[tid] = tr.best_obs.thumb_rgb
+                            tracks_found += 1
+
+                        processed_scenes += 1
+
+                        if preview_cb is not None and best_scene_obs is not None and best_scene_obs.thumb_rgb is not None:
+                            now = time.monotonic()
+                            if (
+                                preview_seq < LIVE_PREVIEW_IMMEDIATE_COUNT
+                                or (now - last_preview_time) >= LIVE_PREVIEW_INTERVAL_SEC
+                            ):
+                                live_path = thumbs_path / f"_live_{preview_seq:04d}.webp"
+                                save_character_thumbnail(
+                                    best_scene_obs.thumb_rgb,
+                                    live_path,
+                                    size=LIVE_THUMB_SIZE,
+                                    quality=80,
+                                )
+                                preview_seq += 1
+                                last_preview_time = now
+                                preview_cb(
+                                    {
+                                        "thumbPath": str(live_path),
+                                        "episodeName": ep_name,
+                                        "sceneIndex": processed_scenes,
+                                        "totalScenes": total_scenes,
+                                        "facesFound": faces_found,
+                                        "tracksFound": tracks_found,
+                                        "quality": round(float(best_scene_obs.quality), 3),
+                                    }
+                                )
+
+                        pct = int(round((processed_scenes / max(1, total_scenes)) * 85))
+                        emit_progress(
+                            processed_scenes,
+                            total_scenes,
+                            pct,
+                            f"{ep_name} · Scene {processed_scenes}/{total_scenes}",
+                        )
 
         store.conn.commit()
 
@@ -558,13 +802,23 @@ def scan_episodes(
             if c_norm > 1e-6:
                 centroid = centroid / c_norm
 
-            def _portrait_rank(mi: int) -> float:
+            def _base_rank(mi: int) -> float:
                 ti = track_inputs[mi]
                 sim = float(np.dot(ti.embedding, centroid)) if c_norm > 1e-6 else 0.0
-                face_bonus = 0.35 if ti.has_face else 0.0
-                return 0.55 * ti.quality + 0.45 * max(0.0, sim) + face_bonus
+                return 0.55 * ti.quality + 0.45 * max(0.0, sim)
 
-            best_member_i = max(cl.member_indices, key=_portrait_rank)
+            top_candidates = sorted(cl.member_indices, key=_base_rank, reverse=True)[:8]
+            has_face_detector = hasattr(detector, "detect_faces")
+
+            def _portrait_rank(mi: int) -> float:
+                score = _base_rank(mi)
+                if has_face_detector:
+                    thumb = track_thumbs.get(track_inputs[mi].track_id)
+                    if thumb is not None and detector.detect_faces(thumb):
+                        score += 0.35
+                return score
+
+            best_member_i = max(top_candidates, key=_portrait_rank)
             best_tid = track_inputs[best_member_i].track_id
             thumb_rgb = track_thumbs.get(best_tid)
             saved_thumb: Optional[str] = None

@@ -226,12 +226,30 @@ def letterbox_rgb(rgb: np.ndarray, input_w: int, input_h: int) -> tuple[np.ndarr
     """Letterbox an (H, W, 3) uint8 RGB frame to NCHW float32 [1, 3, input_h, input_w]."""
     frame_h, frame_w = rgb.shape[:2]
     lb = _Letterbox.compute(frame_w, frame_h, input_w, input_h)
-    resized = np.asarray(
-        Image.fromarray(rgb, mode="RGB").resize((lb.nw, lb.nh), Image.Resampling.BILINEAR),
-        dtype=np.uint8,
-    )
-    canvas = np.full((input_h, input_w, 3), LETTERBOX_GREY, dtype=np.uint8)
-    canvas[lb.py : lb.py + lb.nh, lb.px : lb.px + lb.nw] = resized
+    try:
+        import cv2
+
+        resized = cv2.resize(rgb, (lb.nw, lb.nh), interpolation=cv2.INTER_LINEAR)
+        top = lb.py
+        bottom = input_h - lb.nh - top
+        left = lb.px
+        right = input_w - lb.nw - left
+        canvas = cv2.copyMakeBorder(
+            resized,
+            top,
+            bottom,
+            left,
+            right,
+            cv2.BORDER_CONSTANT,
+            value=(LETTERBOX_GREY, LETTERBOX_GREY, LETTERBOX_GREY),
+        )
+    except Exception:
+        resized = np.asarray(
+            Image.fromarray(rgb, mode="RGB").resize((lb.nw, lb.nh), Image.Resampling.BILINEAR),
+            dtype=np.uint8,
+        )
+        canvas = np.full((input_h, input_w, 3), LETTERBOX_GREY, dtype=np.uint8)
+        canvas[lb.py : lb.py + lb.nh, lb.px : lb.px + lb.nw] = resized
     tensor = (canvas.astype(np.float32) / 255.0).transpose(2, 0, 1)[None, ...]
     return np.ascontiguousarray(tensor, dtype=np.float32), lb
 
@@ -303,10 +321,12 @@ class YoloDetector:
         self.session = session
         inp = self.session.get_inputs()[0]
         self.input_name: str = inp.name
+        shape = getattr(inp, "shape", None) or []
+        batch_dim = shape[0] if len(shape) >= 1 else 1
+        self.supports_dynamic_batch: bool = not (isinstance(batch_dim, int) and batch_dim == 1)
         if input_size is not None:
             self.input_w, self.input_h = input_size
         else:
-            shape = getattr(inp, "shape", None) or []
             ih = shape[2] if len(shape) >= 4 and isinstance(shape[2], int) and shape[2] > 0 else 640
             iw = shape[3] if len(shape) >= 4 and isinstance(shape[3], int) and shape[3] > 0 else 640
             self.input_w, self.input_h = int(iw), int(ih)
@@ -321,6 +341,38 @@ class YoloDetector:
         tensor, lb = letterbox_rgb(rgb, self.input_w, self.input_h)
         outputs = self.session.run(None, {self.input_name: tensor})
         return decode_yolo_output(outputs[0], frame_w, frame_h, lb, conf=conf, nms_iou=nms_iou)
+
+    def detect_batch(
+        self,
+        rgbs: Sequence[np.ndarray],
+        conf: float = 0.5,
+        nms_iou: float = 0.5,
+        batch_size: int = 8,
+    ) -> list[list[Det]]:
+        if not rgbs:
+            return []
+        if not self.supports_dynamic_batch or batch_size <= 1 or len(rgbs) == 1:
+            return [self.detect(rgb, conf=conf, nms_iou=nms_iou) for rgb in rgbs]
+
+        all_dets: list[list[Det]] = []
+        step = max(1, int(batch_size))
+        for start in range(0, len(rgbs), step):
+            chunk = rgbs[start : start + step]
+            tensors: list[np.ndarray] = []
+            metas: list[tuple[int, int, _Letterbox]] = []
+            for rgb in chunk:
+                fh, fw = rgb.shape[:2]
+                t, lb = letterbox_rgb(rgb, self.input_w, self.input_h)
+                tensors.append(t[0])
+                metas.append((fw, fh, lb))
+            batch_tensor = np.ascontiguousarray(np.stack(tensors, axis=0), dtype=np.float32)
+            outputs = self.session.run(None, {self.input_name: batch_tensor})[0]
+            out_arr = np.asarray(outputs)
+            for idx, (fw, fh, lb) in enumerate(metas):
+                all_dets.append(
+                    decode_yolo_output(out_arr[idx], fw, fh, lb, conf=conf, nms_iou=nms_iou)
+                )
+        return all_dets
 
 
 class AnimeDetector:
@@ -377,3 +429,26 @@ class AnimeDetector:
                 nms_iou=self.params.nms_iou,
             )
         return union_heads(heads, persons, frame_h, self.params)
+
+    def detect_batch(self, rgbs: Sequence[np.ndarray], batch_size: int = 8) -> list[list[Det]]:
+        if not rgbs:
+            return []
+        heads_list = self.head_detector.detect_batch(
+            rgbs,
+            conf=self.params.det_threshold,
+            nms_iou=self.params.nms_iou,
+            batch_size=batch_size,
+        )
+        if self.person_detector is not None:
+            persons_list = self.person_detector.detect_batch(
+                rgbs,
+                conf=self.params.person_threshold,
+                nms_iou=self.params.nms_iou,
+                batch_size=batch_size,
+            )
+        else:
+            persons_list = [[] for _ in rgbs]
+        return [
+            union_heads(heads, persons, int(rgb.shape[0]), self.params)
+            for rgb, heads, persons in zip(rgbs, heads_list, persons_list)
+        ]

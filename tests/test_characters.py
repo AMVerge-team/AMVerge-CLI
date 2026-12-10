@@ -571,7 +571,7 @@ class TestScannerAndCli:
         assert len(scene_progress) == 2
         assert scene_progress[0][0] == 1 and scene_progress[0][1] == 2
         assert "Episode 1" in scene_progress[0][3]
-        assert "heads" in scene_progress[0][3] and "tracks" in scene_progress[0][3]
+        assert "Scene 1/2" in scene_progress[0][3]
         assert scene_progress[1][0] == 2 and scene_progress[1][1] == 2
         assert progress[-1][2] == 100
         # Live previews emitted for both scenes (first 6 immediate), 128x128 WebP, and cleaned up after scan
