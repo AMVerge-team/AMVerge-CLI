@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.5.6
+
+- **AI Vocal & Voiceline Isolation (`amverge vocals extract`)**: Added lightweight UVR-MDX-NET-Voc_FT ONNX vocal/voiceline isolation with `MP3`/`WAV` export, `[start, end]` range slicing, and live IPC progress updates.
+- **Character Recognition Upgrades**: Added GPU decoding (Nelux/NVDEC when available) with batched inference, k-reciprocal reranking, frontal-face gating, DINOv2 embeddings, Camie Tagger v2 auto-naming, `amverge characters delete`, and `amverge[characters]` PyPI docs/examples.
+- **Models CLI & Cleanup**: Added `--vocals` and `--characters` support to `amverge models`, modularized shared model helpers, and standardized lowercase comments.
+
 ## v1.5.5
 
 - **Scene Scout queue schema & cleanup**: Synced the v4 `index_queue` schema (`ensure_queue_columns`, `idx_index_queue_status_pos`) with atomic completion cleanup.
