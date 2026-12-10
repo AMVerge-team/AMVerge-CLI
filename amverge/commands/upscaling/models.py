@@ -320,16 +320,26 @@ def _models_json(delete, download, depth, interpolation, upscale, vocals=True, c
     print(json.dumps(result), flush=True)
 
 
+def _entry_size_bytes(path, entry):
+    on_disk = os.path.getsize(path) if os.path.exists(path) else 0
+    return on_disk or entry.get("size_bytes", 0)
+
+
+def _print_model_footer(downloaded_count, total_count, label):
+    console.print(
+        f"  [dim]{downloaded_count}/{total_count} {label} downloaded[/]  "
+        f"[dim]--download <key> | --delete <key> | --verbose | --storage[/]"
+    )
+
+
 def _vocal_json_entry(key, entry):
     path = _vocal_model_path(key)
-    on_disk = os.path.getsize(path) if os.path.exists(path) else 0
-    size = on_disk or entry.get("size_bytes", 0)
     return {
         "key": key,
         "name": entry.get("name", key),
         "method": entry.get("method", "onnx"),
         "file": entry.get("file", ""),
-        "sizeBytes": size,
+        "sizeBytes": _entry_size_bytes(path, entry),
         "downloaded": _vocal_is_downloaded(key),
         "summary": entry.get("description", ""),
     }
@@ -337,14 +347,12 @@ def _vocal_json_entry(key, entry):
 
 def _character_json_entry(key, entry):
     path = _char_model_path(key)
-    on_disk = os.path.getsize(path) if os.path.exists(path) else 0
-    size = on_disk or entry.get("size_bytes", 0)
     return {
         "key": key,
         "name": entry.get("name", key),
         "method": entry.get("method", "onnx"),
         "file": entry.get("file", ""),
-        "sizeBytes": size,
+        "sizeBytes": _entry_size_bytes(path, entry),
         "downloaded": _char_is_downloaded(key),
         "label": entry.get("license", ""),
         "summary": entry.get("description", ""),
@@ -714,8 +722,7 @@ def _show_vocals_table(verbose):
     console.print(table)
     console.print()
     total = sum(1 for k in VOCALS_REGISTRY if _vocal_is_downloaded(k))
-    console.print(f"  [dim]{total}/{len(VOCALS_REGISTRY)} vocal models downloaded[/]  "
-                  f"[dim]--download <key> | --delete <key> | --verbose | --storage[/]")
+    _print_model_footer(total, len(VOCALS_REGISTRY), "vocal models")
 
 
 def _do_character_download(key):
@@ -749,5 +756,4 @@ def _show_characters_table(verbose):
     console.print(table)
     console.print()
     total = sum(1 for k in CHARACTER_REGISTRY if _char_is_downloaded(k))
-    console.print(f"  [dim]{total}/{len(CHARACTER_REGISTRY)} character models downloaded[/]  "
-                  f"[dim]--download <key> | --delete <key> | --verbose | --storage[/]")
+    _print_model_footer(total, len(CHARACTER_REGISTRY), "character models")
