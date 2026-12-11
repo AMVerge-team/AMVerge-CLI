@@ -294,11 +294,15 @@ class YoloDetector:
         if session is None:
             if not model_path:
                 raise ValueError("Either model_path or session must be provided")
+            import os
             import onnxruntime as ort
 
             eps = providers if providers is not None else select_providers()
             sess_opts = ort.SessionOptions()
             sess_opts.log_severity_level = 3
+            sess_opts.intra_op_num_threads = max(1, min(4, (os.cpu_count() or 4) // 2))
+            sess_opts.inter_op_num_threads = 1
+            sess_opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
             session = ort.InferenceSession(model_path, sess_options=sess_opts, providers=eps)
         self.session = session
         inp = self.session.get_inputs()[0]

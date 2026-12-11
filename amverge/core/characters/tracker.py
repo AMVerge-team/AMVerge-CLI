@@ -36,7 +36,7 @@ class TrackerParams:
             stride=1,
             max_gap=4,
             min_iou=0.15,
-            reach=0.30,
+            reach=1.2,
             reach_gap=2,
             max_size_ratio=1.8,
             min_cos_reach=0.42,

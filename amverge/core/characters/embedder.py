@@ -149,8 +149,12 @@ class CcipEmbedder:
                 if providers is not None
                 else [p for p in select_providers() if p != "CoreMLExecutionProvider"] or ["CPUExecutionProvider"]
             )
+            import os
             sess_opts = ort.SessionOptions()
             sess_opts.log_severity_level = 3
+            sess_opts.intra_op_num_threads = max(1, min(4, (os.cpu_count() or 4) // 2))
+            sess_opts.inter_op_num_threads = 1
+            sess_opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
             session = ort.InferenceSession(model_path, sess_options=sess_opts, providers=eps)
         self.session = session
         self.input_name: str = self.session.get_inputs()[0].name
@@ -234,6 +238,9 @@ class DinoReIdEmbedder:
             else:
                 device = "cpu"
         self.device = device
+        if device == "cpu":
+            import os
+            torch.set_num_threads(max(1, min(4, (os.cpu_count() or 4) // 2)))
         self._dtype = torch.float16 if device in ("cuda", "mps") else torch.float32
 
         # AAR-AnimeReID stores the DINOv2 backbone under the `backbone` subfolder on HuggingFace.

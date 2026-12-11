@@ -97,6 +97,7 @@ def _read_frames_pyav(video_path: str, timestamps: Sequence[float]) -> tuple[lis
             return [], fps
         stream = container.streams.video[0]
         stream.thread_type = "AUTO"
+        stream.thread_count = max(1, min(4, (os.cpu_count() or 4) // 2))
         if stream.average_rate:
             fps = float(stream.average_rate)
         time_base = float(stream.time_base) if stream.time_base else (1.0 / fps)
@@ -171,6 +172,7 @@ class SequentialVideoReader:
                 if self._container.streams.video:
                     self._stream = self._container.streams.video[0]
                     self._stream.thread_type = "AUTO"
+                    self._stream.thread_count = max(1, min(4, (os.cpu_count() or 4) // 2))
                     if self._stream.average_rate:
                         self.fps = float(self._stream.average_rate)
                     self._time_base = (
@@ -354,6 +356,7 @@ def scan_episodes(
     tracker_params = TrackerParams.anime() if mode == "full" else TrackerParams.fast()
     cluster_params = ClusterParams(
         core_dets=2 if mode == "full" else 1,
+        core_quality=0.20 if mode == "full" else 0.30,
         min_tracks=2 if total_scenes >= 4 else 1,
     )
 
@@ -532,7 +535,7 @@ def scan_episodes(
                             }
                         )
 
-                pct = int(round((processed_scenes / max(1, total_scenes)) * 85))
+                pct = 5 + int(round((processed_scenes / max(1, total_scenes)) * 80))
                 emit_progress(
                     processed_scenes,
                     total_scenes,
@@ -597,8 +600,8 @@ def scan_episodes(
         except OSError:
             pass
 
-    emit_progress(total_scenes, total_scenes, 100, f"Found {len(clusters)} characters")
     emit_stage("done", f"Detected {len(clusters)} characters across {total_scenes} scenes")
+    emit_progress(total_scenes, total_scenes, 100, f"Found {len(clusters)} characters")
 
     return {
         "dbPath": str(db_path),
