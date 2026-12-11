@@ -34,6 +34,7 @@ class Det:
 
     bbox: tuple[float, float, float, float]
     score: float
+    is_implied: bool = False
 
     @property
     def width(self) -> float:
@@ -186,7 +187,7 @@ def union_heads(
             return box_iou(b, head) >= params.union_iou or one_head(b, head, params.union_cover)
 
         if not any(covers(h.bbox) for h in result) and not any(covers(t) for t in taken):
-            result.append(Det(bbox=head, score=person.score))
+            result.append(Det(bbox=head, score=person.score, is_implied=True))
 
     return [d for d in result if tall(d)]
 

@@ -59,6 +59,7 @@ class Observation:
     embedding: np.ndarray  # unit-length float32
     thumb_rgb: Optional[np.ndarray] = field(default=None, repr=False)
     has_face: bool = False
+    is_implied: bool = False
 
     @property
     def height(self) -> float:
@@ -81,6 +82,7 @@ class Track:
     quality: float
     face_scale: float
     best_obs: Observation
+    is_implied: bool = False
 
 
 def _cosine(a: np.ndarray, b: np.ndarray) -> float:
@@ -156,10 +158,16 @@ class _OpenTrack:
         top_qs = qs[: min(len(qs), 3)]
         quality = float(sum(top_qs) / len(top_qs))
 
+        # Pool only the top-K (K=5) highest-quality observations (preferring frontal
+        # faces when available) so blurry or profile frames don't dilute the track.
+        face_obs = [o for o in self.obs if o.has_face]
+        pool_candidates = face_obs if face_obs else self.obs
+        top_obs = sorted(pool_candidates, key=lambda o: o.quality, reverse=True)[:5]
+
         # Quality^2 weighted embedding so the clearest views dominate.
         emb_sum = np.zeros_like(self.sum, dtype=np.float32)
         total_w = 0.0
-        for o in self.obs:
+        for o in top_obs:
             w = o.quality * o.quality
             total_w += w
             emb_sum = emb_sum + w * o.embedding
@@ -185,6 +193,7 @@ class _OpenTrack:
             quality=quality,
             face_scale=face_scale,
             best_obs=best,
+            is_implied=all(o.is_implied for o in self.obs),
         )
 
 

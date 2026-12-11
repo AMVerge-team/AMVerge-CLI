@@ -46,7 +46,8 @@ def sample_scene_timestamps(
 ) -> list[float]:
     """Compute timestamps (seconds) to sample inside `[start_sec, end_sec]`.
 
-    - `fast`: 20%, 50%, 80% of scene duration; plus 35% and 65% if duration > 4s (3-5 frames).
+    - `fast`: 3 frames (20%, 50%, 80%) for short scenes (<= 3s), 5 frames
+      (15%, 32%, 50%, 68%, 85%) for longer scenes (> 3s).
     - `full`: every `stride=6` frames across `[start_sec, end_sec]`.
     """
     duration = max(0.0, float(end_sec) - float(start_sec))
@@ -62,8 +63,8 @@ def sample_scene_timestamps(
             ts = [start_sec + duration * 0.5]
         return [min(end_sec, max(start_sec, t)) for t in ts]
 
-    # fast mode: 2 frames for short scenes (<=4s), 3 frames for longer scenes
-    fracs = [0.20, 0.50, 0.80] if duration > 4.0 else [0.30, 0.70]
+    # fast mode: 3 frames for short scenes (<=3s), 5 frames for longer scenes (>3s)
+    fracs = [0.15, 0.32, 0.50, 0.68, 0.85] if duration > 3.0 else [0.20, 0.50, 0.80]
     return [start_sec + duration * f for f in fracs]
 
 
@@ -321,7 +322,7 @@ def scan_episodes(
     # 1. Ensure models are downloaded and loaded.
     if detector is None or embedder is None:
         emit_stage("models", "Checking / downloading character models...")
-        needed_keys: list[str] = ["anime-head-v2m"]
+        needed_keys: list[str] = ["anime-head-v2m", "anime-face-v14s"]
         if mode == "full":
             needed_keys.append("anime-person-v1m")
         if embedder is None and embedder_name == "ccip":
@@ -334,7 +335,9 @@ def scan_episodes(
                 else None
             ),
         )
-        face_model_path = get_model_path("anime-face-v14s") if is_model_downloaded("anime-face-v14s") else None
+        face_model_path = model_paths.get("anime-face-v14s") or (
+            get_model_path("anime-face-v14s") if is_model_downloaded("anime-face-v14s") else None
+        )
         emit_stage("init", f"Loading head detector & {embedder_name.upper()} embedder...")
         if detector is None:
             detector = AnimeDetector.from_paths(
@@ -356,7 +359,6 @@ def scan_episodes(
     tracker_params = TrackerParams.anime() if mode == "full" else TrackerParams.fast()
     cluster_params = ClusterParams(
         core_dets=2 if mode == "full" else 1,
-        core_quality=0.20 if mode == "full" else 0.30,
         min_tracks=2 if total_scenes >= 4 else 1,
     )
 
@@ -429,9 +431,10 @@ def scan_episodes(
 
                     emb_norm_floor = float(getattr(embedder, "norm_floor", NORM_FLOOR))
                     emb_norm_full = float(getattr(embedder, "norm_full", NORM_FULL))
+                    emb_use_norm = bool(getattr(embedder, "use_norm_for_clarity", True))
 
                     obs_list: list[Observation] = []
-                    for d, (vec, raw_norm) in zip(dets, embs):
+                    for d, crop, (vec, raw_norm) in zip(dets, crops, embs):
                         if raw_norm <= 0.0:
                             continue
                         norm_bbox = (
@@ -441,13 +444,17 @@ def scan_episodes(
                             d.bbox[3] / float(h),
                         )
                         rel_h = max(0.0, norm_bbox[3] - norm_bbox[1])
+                        has_face = any(face_overlaps_head(f.bbox, d.bbox, 0.3) for f in face_dets)
                         q = compute_clarity(
                             raw_norm,
                             rel_h,
                             norm_floor=emb_norm_floor,
                             norm_full=emb_norm_full,
+                            crop=crop,
+                            det_score=d.score,
+                            has_face=has_face,
+                            use_norm=emb_use_norm,
                         )
-                        has_face = any(face_overlaps_head(f.bbox, d.bbox, 0.3) for f in face_dets)
                         thumb_crop = crop_portrait(rgb, d.bbox, context=THUMB_CONTEXT, out_size=THUMB_SIZE)
                         obs = Observation(
                             frame=abs_frame,
@@ -458,6 +465,7 @@ def scan_episodes(
                             embedding=vec,
                             thumb_rgb=thumb_crop,
                             has_face=has_face,
+                            is_implied=bool(getattr(d, "is_implied", False)),
                         )
                         obs_list.append(obs)
                         faces_found += 1
@@ -501,6 +509,7 @@ def scan_episodes(
                             quality=tr.quality,
                             dets=len(tr.dets),
                             has_face=bool(tr.best_obs.has_face),
+                            is_implied=bool(getattr(tr, "is_implied", False)),
                         )
                     )
                     track_thumbs[tid] = tr.best_obs.thumb_rgb
