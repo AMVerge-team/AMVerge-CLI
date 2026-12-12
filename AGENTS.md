@@ -148,7 +148,8 @@ AMVerge-CLI/
 │       │   ├── config.py        config/model paths, app paths.json + ai_storage_path.txt discovery, HF_HOME + Scene Scout root setup
 │       │   ├── binaries.py      get_binary(), get_ffmpeg(), get_ffprobe() - PyInstaller-aware PATH search
 │       │   ├── diagnostics.py   get_gpu_info(), get_versions() - clean wrappers
-│       │   ├── ipc.py           emit_progress(), emit_event(), log(), check_if_path_exists(), build_video_cache_prefix()
+│       │   ├── errors.py        format_error_origin(), format_scoped_error(), log_exception(), error_payload(), user_error_message()
+│       │   ├── ipc.py           emit_progress(), emit_event(), log(), log_warn(), log_error(), check_if_path_exists(), build_video_cache_prefix()
 │       │   └── preview.py        PreviewEmitter + ipc_callbacks() - throttled JPEG snapshots, emits PREVIEW_FRAME|tag|path|seq (ping-pongs 2 files/tag)
 │       ├── keyframes/
 │       │   ├── keyframe_align.py    get_keyframe_timestamps_pyav()

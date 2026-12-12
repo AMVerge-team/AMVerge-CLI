@@ -10,6 +10,7 @@ from typing import Optional
 import typer
 
 from ...core.infra.binaries import get_ffmpeg, get_ffprobe
+from ...core.infra.errors import error_payload, log_exception
 from ...core.infra.ipc import emit_progress, emit_event, log
 from ...core.codec.codec_utils import (
     VALID_CODECS, VALID_AUDIO, VALID_CONTAINERS, VALID_HARDWARE, CODEC_ALIASES,
@@ -208,12 +209,19 @@ def export(
                 abort=abort, ffmpeg=ff, ffprobe=fp,
             )
         except CopyContainerError as e:
+            log_exception("commands/export/export.py:export", e, include_traceback=False)
             print(json.dumps({"schema_version": "1.0", "outputs": [], "error": e.details}), flush=True)
             raise typer.Exit(1)
         except Exception as e:  # if ble001 report structured error to the app
-            log(f"EXPORT FATAL: {e}")
-            print(json.dumps({"schema_version": "1.0", "outputs": [],
-                              "error": {"message": str(e), "type": type(e).__name__}}), flush=True)
+            log_exception("commands/export/export.py:export", e, include_traceback=True)
+            print(
+                json.dumps({
+                    "schema_version": "1.0",
+                    "outputs": [],
+                    "error": error_payload("commands/export/export.py:export", e),
+                }),
+                flush=True,
+            )
             raise typer.Exit(1)
         print(json.dumps({"schema_version": "1.0", "outputs": outputs, "error": None}), flush=True)
         return

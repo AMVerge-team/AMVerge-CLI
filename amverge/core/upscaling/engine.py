@@ -5,6 +5,7 @@ import threading
 from pathlib import Path
 from typing import Callable, Optional
 
+from ..infra.errors import log_exception
 from .anime4k import upscale_video_anime4k
 from .artcnn import upscale_video_artcnn
 from .ffmpeg_helpers import CREATE_NO_WINDOW, build_ffmpeg_pipe, get_color_args, mux_audio
@@ -101,13 +102,20 @@ def _upscale_ml(input_path, output_path, model_key, entry, scale, preset, fit_w,
     ffmpeg_proc = subprocess.Popen(ffmpeg_cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE,
                                    creationflags=CREATE_NO_WINDOW)
 
+    stderr_lines: list[str] = []
+
     def _read_stderr():
         try:
-            for _ in ffmpeg_proc.stderr:
-                pass
-        except Exception:
-            pass
-    threading.Thread(target=_read_stderr, daemon=True).start()
+            for raw_line in ffmpeg_proc.stderr:
+                text = raw_line.decode("utf-8", errors="replace").strip()
+                if text:
+                    stderr_lines.append(text)
+                    if len(stderr_lines) > 30:
+                        del stderr_lines[0]
+        except Exception as exc:
+            log_exception("core/upscaling/engine.py:_read_stderr", exc, include_traceback=False, level="WARN")
+    stderr_thread = threading.Thread(target=_read_stderr, daemon=True)
+    stderr_thread.start()
 
     try:
         frame_idx = 0
@@ -150,9 +158,13 @@ def _upscale_ml(input_path, output_path, model_key, entry, scale, preset, fit_w,
             torch.cuda.empty_cache()
         try:
             ffmpeg_proc.stdin.close()
-        except Exception:
-            pass
-        ffmpeg_proc.wait()
+        except Exception as exc:
+            log_exception("core/upscaling/engine.py:stdin_close", exc, include_traceback=False, level="WARN")
+        rc = ffmpeg_proc.wait()
+        stderr_thread.join(timeout=2.0)
+        if rc != 0:
+            detail = " | ".join(stderr_lines[-6:]) or f"FFmpeg exited with code {rc}"
+            raise RuntimeError(f"Upscale encode failed in core/upscaling/engine.py: {detail}")
 
     mux_audio(str(output_path), str(input_path))
 

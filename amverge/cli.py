@@ -105,5 +105,32 @@ def _default(ctx: typer.Context) -> None:
         run_wizard()
 
 
+def main() -> None:
+    """run the cli app with a structured top-level error boundary."""
+    import sys
+    import click
+    from .core.infra.errors import log_exception, user_error_message
+
+    try:
+        app()
+    except (typer.Exit, click.exceptions.Exit, SystemExit):
+        raise
+    except KeyboardInterrupt:
+        print("\nInterrupted.", file=sys.stderr, flush=True)
+        raise SystemExit(130)
+    except Exception as exc:
+        log_exception("cli:main", exc, include_traceback=True, level="FATAL")
+        print(
+            user_error_message(
+                "AMVerge failed",
+                exc,
+                "Check the traced error origin above for details.",
+            ),
+            file=sys.stderr,
+            flush=True,
+        )
+        raise SystemExit(1)
+
+
 if __name__ == "__main__":
-    app()
+    main()

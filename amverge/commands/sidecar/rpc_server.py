@@ -8,6 +8,8 @@ import time
 
 import typer
 
+from ...core.infra.errors import log_exception
+
 
 def rpc_server() -> None:
     """Discord RPC server sidecar for the Tauri app.
@@ -59,8 +61,13 @@ def rpc_server() -> None:
                 elif cmd in ("exit", "shutdown"):
                     shutdown_event.set()
                     break
-            except Exception:
-                pass
+            except Exception as exc:
+                log_exception(
+                    "commands/sidecar/rpc_server.py:_monitor_stdin",
+                    exc,
+                    include_traceback=False,
+                    level="WARN",
+                )
 
     thread = threading.Thread(target=_monitor_stdin, daemon=True)
     thread.start()

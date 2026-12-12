@@ -50,7 +50,7 @@ dependencies = [
 ]
 
 [project.scripts]
-amverge = "amverge.cli:app"
+amverge = "amverge.cli:main"
 
 [project.optional-dependencies]
 ml            = ["torch>=2.0", "transnetv2-pytorch", "tqdm>=4.0"]

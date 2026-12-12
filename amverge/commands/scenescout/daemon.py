@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 from typing import Callable, Optional
 
+from ...core.infra.errors import log_exception
 from ...core.infra.ipc import log
 from ...core.scenescout import embedding
 from ...core.scenescout import indexing
@@ -255,12 +256,22 @@ def run_daemon(
                     prof = detect_hardware_profile(resolved_device)
                     backend_name = prof.backend
                     device_name = prof.device_name
-                except Exception:
-                    pass
+                except Exception as exc:
+                    log_exception(
+                        "commands/scenescout/daemon.py:status:hardware",
+                        exc,
+                        include_traceback=False,
+                        level="WARN",
+                    )
                 try:
                     decode_backends = probe_decode_capabilities().available_labels()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    log_exception(
+                        "commands/scenescout/daemon.py:status:decode_caps",
+                        exc,
+                        include_traceback=False,
+                        level="WARN",
+                    )
                 reply = {
                     "status": "ok",
                     "loaded": embedding.is_model_loaded(),
