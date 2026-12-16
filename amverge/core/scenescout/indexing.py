@@ -222,6 +222,9 @@ def index_video(
     out_scenes: Optional[list[tuple[int, int]]] = None,
     indexing_quality: str = DEFAULT_PRESET,
     pooling_config: Optional[PoolingConfig] = None,
+    queue_item_id: Optional[int] = None,
+    source_folder: Optional[str] = None,
+    append: bool = False,
 ) -> int:
     """index one video into a database and return scenes written."""
     from ..infra.hardware import set_background_priority
@@ -234,6 +237,25 @@ def index_video(
     video_path = Path(video).resolve()
     if not video_path.is_file():
         raise FileNotFoundError(f"No such video: {video_path}")
+
+    existing_video_id: Optional[int] = None
+    if append and scenes:
+        profile = scoutdb.get_video_indexing_profile(database, str(video_path))
+        if profile is not None:
+            existing_video_id, existing_ranges, db_preset, db_max_patches = profile
+            if db_preset:
+                indexing_quality = db_preset
+            if db_max_patches:
+                max_patches = db_max_patches
+            scenes = [
+                (s_ms, e_ms)
+                for s_ms, e_ms in scenes
+                if not any(abs(s_ms - es) <= 80 and abs(e_ms - ee) <= 80 for es, ee in existing_ranges)
+            ]
+            if not scenes:
+                if on_progress:
+                    on_progress("done", 0, 0)
+                return 0
 
     pooling_cfg = pooling_config or resolve_pooling_config(indexing_quality)
 
@@ -371,7 +393,7 @@ def index_video(
 
         report("loading_model", 0, 100)
         log(f"[diag] scene scout {video_path.name} | loading SigLIP 2 model weights...")
-        unsub_load = subscribe_load_progress(lambda done, total: report("loading_model", done, total))
+        unsub_load = subscribe_load_progress(lambda stage, done, total: report(stage, done, total))
 
     last_log_pct = -1
 
@@ -390,6 +412,23 @@ def index_video(
         if unsub_load is not None:
             unsub_load()
 
+    if existing_video_id is not None:
+        added = scoutdb.append_video_scenes(
+            database,
+            existing_video_id,
+            scenes,
+            vectors,
+            thumbnails if generate_thumbnails else None,
+            scene_map=scene_map,
+            dtype=pooling_cfg.dtype,
+        )
+        report("done", added, added)
+        log(
+            f"[diag] scene scout {video_path.name} | appended {added} scenes "
+            f"({len(vectors)} vectors, preset={pooling_cfg.preset}) successfully"
+        )
+        return added
+
     sampling_cfg = pooling_cfg.to_sampling_config(max_patches)
     video_id = scoutdb.upsert_video(
         database,
@@ -406,6 +445,7 @@ def index_video(
         fps=fps,
         width=width,
         height=height,
+        explicit_root=source_folder,
     )
 
     scoutdb.insert_video_scenes(
@@ -417,7 +457,12 @@ def index_video(
         scene_map=scene_map,
         dtype=pooling_cfg.dtype,
     )
-    scoutdb.mark_video_complete(database, video_id)
+    scoutdb.mark_video_complete(
+        database,
+        video_id,
+        queue_item_id=queue_item_id,
+        video_filepath=str(video_path),
+    )
     report("done", len(scenes), len(scenes))
     log(
         f"[diag] scene scout {video_path.name} | indexed {len(scenes)} scenes "

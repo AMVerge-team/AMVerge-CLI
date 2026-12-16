@@ -181,7 +181,7 @@ def _x265_profile(pix_fmt: str) -> str:
 
     x265 rejects ``main10`` outright for anything but 4:2:0 ("main10 profile not
     compatible with i422 input chroma subsampling"), so hard-coding it made the
-    encode fail on 10-bit 4:2:2/4:4:4 input — which is exactly what a ProRes
+    encode fail on 10-bit 4:2:2/4:4:4 input - which is exactly what a ProRes
     export produces (``yuv422p10le``).
     """
     if "444" in pix_fmt:

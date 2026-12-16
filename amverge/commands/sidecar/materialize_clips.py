@@ -65,7 +65,7 @@ def _plan_copy_items(items: list[dict], cut_mode: str) -> dict[int, list[float]]
             )
             for scene in copy:
                 plan[scene["_i"]] = keyframes
-        except Exception as error:  # noqa: BLE001 — planning failure only costs speed, re-encode stays correct
+        except Exception as error:  # noqa: BLE001 - planning failure only costs speed, re-encode stays correct
             log(f"materialize_clips: copy check failed for {src.name}, re-encoding: {error}")
     return plan
 
@@ -134,7 +134,7 @@ def _materialize_one(
             "clip_mode": mode,
             "error": None,
         }
-    except Exception as error:  # noqa: BLE001 — report per-item failure, don't abort the batch
+    except Exception as error:  # noqa: BLE001 - report per-item failure, don't abort the batch
         log(f"materialize_clips: item {batch_index} failed: {error}")
         return {"index": batch_index, "clip_path": None, "thumbnail_path": None, "clip_mode": None, "error": str(error)}
     finally:

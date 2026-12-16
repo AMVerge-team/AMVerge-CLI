@@ -8,8 +8,8 @@ AMVerge features as a CLI tool and Python library. Ports the AMVerge desktop app
 - **Commit style:** prefix tag in parentheses: `(add)` new features, `(fix)` bug fixes, `(update)` refactors/formatting/chores. Example: `(fix) wizard: handle KeyboardInterrupt during path input`.
 - **Commit author:** always commit under the user's account. Do NOT add a `Co-Authored-By: Claude` trailer or any self-attribution.
 - **Commit per task:** separate commit after each task/logical change. Do not batch unrelated changes.
-- **No code comments:** do NOT add comments when writing or modifying code. Put any needed explanation in the commit message or this file.
-- **No em dashes:** never use `—` in any prose, docs, README, or commit messages. Use a comma, colon, parentheses, or plain hyphen `-` instead.
+- **Concise lowercase comments only:** Keep comments purposeful, easy to read, one line long, and strictly all lowercase — never leave long multi-line comment walls or dead code.
+- **No em dashes:** never use `-` in any prose, docs, README, or commit messages. Use a comma, colon, parentheses, or plain hyphen `-` instead.
 - **Rich style= params:** theme names (`accent`, `muted`, etc.) only resolve inside markup strings `[accent]text[/]`. They do NOT work in `style=`, `header_style=`, or `title_style=` kwargs - use literal hex `#22c55e bold` there instead.
 
 ## Cross-Repo Contracts
@@ -148,7 +148,8 @@ AMVerge-CLI/
 │       │   ├── config.py        config/model paths, app paths.json + ai_storage_path.txt discovery, HF_HOME + Scene Scout root setup
 │       │   ├── binaries.py      get_binary(), get_ffmpeg(), get_ffprobe() - PyInstaller-aware PATH search
 │       │   ├── diagnostics.py   get_gpu_info(), get_versions() - clean wrappers
-│       │   ├── ipc.py           emit_progress(), emit_event(), log(), check_if_path_exists(), build_video_cache_prefix()
+│       │   ├── errors.py        format_error_origin(), format_scoped_error(), log_exception(), error_payload(), user_error_message()
+│       │   ├── ipc.py           emit_progress(), emit_event(), log(), log_warn(), log_error(), check_if_path_exists(), build_video_cache_prefix()
 │       │   └── preview.py        PreviewEmitter + ipc_callbacks() - throttled JPEG snapshots, emits PREVIEW_FRAME|tag|path|seq (ping-pongs 2 files/tag)
 │       ├── keyframes/
 │       │   ├── keyframe_align.py    get_keyframe_timestamps_pyav()

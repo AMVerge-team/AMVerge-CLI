@@ -7,6 +7,7 @@ from pathlib import Path
 
 import typer
 
+from ...core.infra.errors import error_payload, log_exception
 from ...core.infra.ipc import emit_progress, emit_event, log, check_if_path_exists, build_video_cache_prefix
 
 
@@ -101,9 +102,13 @@ def backend(
         )
 
     def _error_exit(error: Exception) -> None:
-        import traceback
-        log(f"FATAL ERROR: {error}")
-        log(traceback.format_exc())
+        log_exception(
+            "commands/sidecar/backend.py:backend",
+            error,
+            context={"method": detector_name, "device": device},
+            include_traceback=True,
+            level="FATAL",
+        )
         print(
             json.dumps({
                 "schema_version": "1.0",
@@ -115,7 +120,7 @@ def backend(
                 "scenes_frames": [],
                 "detector": {"method": detector_name, "device": device},
                 "warnings": [],
-                "error": {"message": str(error), "type": type(error).__name__},
+                "error": error_payload("commands/sidecar/backend.py:backend", error),
             }),
             flush=True,
         )
