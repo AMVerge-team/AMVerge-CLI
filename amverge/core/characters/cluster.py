@@ -12,11 +12,11 @@ import numpy as np
 class ClusterParams:
     """Clustering parameters matching AutoScene's `Params::anime()`."""
 
-    link: float = 0.45
-    core_quality: float = 0.20
+    link: float = 0.52
+    core_quality: float = 0.35
     core_dets: int = 1
     min_tracks: int = 2
-    min_cohesion: float = 0.45
+    min_cohesion: float = 0.50
     assign: float = 0.45
     margin: float = 0.08
     unsure: float = 0.30
@@ -25,6 +25,9 @@ class ClusterParams:
     copy_link: float = 0.70
     copy_share: float = 0.15
     merge_top: int = 4
+    min_link_guard: float = 0.30
+    min_assign_quality: float = 0.15
+    post_merge_cos: float = 0.62
 
 
 @dataclass
@@ -43,6 +46,7 @@ class TrackInput:
     pin: Optional[str] = None
     forbid: set[str] = field(default_factory=set)
     has_face: bool = False
+    is_implied: bool = False
 
 
 @dataclass
@@ -338,8 +342,6 @@ def _run_ahc_pass(
     sums = np.stack([g.emb_sum for g in groups], axis=0).astype(np.float32)  # (k, D)
     weights = np.array([g.weight for g in groups], dtype=np.float32)
     sim = (sums @ sums.T) / np.maximum(np.outer(weights, weights), 1e-9)
-    if mode == _TogetherMode.APART and k >= 6:
-        sim = k_reciprocal_rerank(sim)
     np.fill_diagonal(sim, -np.inf)
 
     norms = np.linalg.norm(sums, axis=1)
@@ -410,9 +412,23 @@ def _run_ahc_pass(
             counts.pop(pick, None)
         return stepped
 
+    def _top_quality_members(g_idx: int, limit: int = 3) -> list[int]:
+        members = groups[g_idx].members
+        if len(members) <= limit:
+            return members
+        return sorted(members, key=lambda i: tracks[i].quality, reverse=True)[:limit]
+
     def allowed(a: int, b: int) -> Optional[list[int]]:
         if apart[a, b]:
             return None
+        if params.min_link_guard > -1.0:
+            top_a = _top_quality_members(a)
+            top_b = _top_quality_members(b)
+            for ia in top_a:
+                ea = tracks[ia].embedding
+                for ib in top_b:
+                    if float(np.dot(ea, tracks[ib].embedding)) < params.min_link_guard:
+                        return None
         n_clashes = clash[a].get(b, 0)
         if n_clashes == 0:
             return []
@@ -576,9 +592,16 @@ def cluster_tracks(
     if n == 0:
         return ClusterResult(clusters=[], assignments=[])
 
+    any_has_face = any(t.has_face for t in tracks)
     is_core = [
         (t.pin is not None)
-        or (not t.forbid and t.quality >= params.core_quality and t.dets >= params.core_dets)
+        or (
+            not t.forbid
+            and not t.is_implied
+            and (not any_has_face or t.has_face)
+            and t.quality >= params.core_quality
+            and t.dets >= params.core_dets
+        )
         for t in tracks
     ]
     core_indices = [i for i in range(n) if is_core[i]]
@@ -604,6 +627,48 @@ def cluster_tracks(
             qualifying.append((list(g), pk))
         else:
             loose_indices.extend(g)
+
+    # Lightweight post-AHC merge pass for unpinned clusters with zero cannot-link clashes
+    # whose top-2 prototypes have cosine >= post_merge_cos (bridges pose/lighting splits).
+    if len(qualifying) >= 2 and params.post_merge_cos < 1.0:
+        def _top2_protos(members: Sequence[int]) -> np.ndarray:
+            embs = [tracks[i].embedding for i in members]
+            ws = [_weight(tracks[i]) for i in members]
+            return build_prototypes(embs, ws, k=2, dedup=params.table_dedup_cos)
+
+        def _has_clash(ma: Sequence[int], mb: Sequence[int]) -> bool:
+            for ia in ma:
+                ta = tracks[ia]
+                for ib in mb:
+                    if tracks_together(ta, tracks[ib]):
+                        return True
+            return False
+
+        protos_cache = [_top2_protos(m) for m, _ in qualifying]
+        while True:
+            best_pair: Optional[tuple[int, int]] = None
+            best_sim = params.post_merge_cos
+            nq = len(qualifying)
+            for a in range(nq):
+                ma, pka = qualifying[a]
+                if pka is not None or protos_cache[a].size == 0:
+                    continue
+                for b in range(a + 1, nq):
+                    mb, pkb = qualifying[b]
+                    if pkb is not None or protos_cache[b].size == 0:
+                        continue
+                    sim_ab = float(np.max(protos_cache[a] @ protos_cache[b].T))
+                    if sim_ab >= best_sim and not _has_clash(ma, mb):
+                        best_sim = sim_ab
+                        best_pair = (a, b)
+            if best_pair is None:
+                break
+            a, b = best_pair
+            merged = sorted(qualifying[a][0] + qualifying[b][0])
+            qualifying[a] = (merged, None)
+            protos_cache[a] = _top2_protos(merged)
+            qualifying.pop(b)
+            protos_cache.pop(b)
 
     assignments: list[TrackAssignment] = [TrackAssignment(None, "none", 0.0) for _ in range(n)]
     clusters: list[ClusterGroup] = []
@@ -652,7 +717,7 @@ def cluster_tracks(
             continue
         s1, c1 = free[0]
         s2 = free[1][0] if len(free) > 1 else -1.0
-        if s1 >= params.assign and (s1 - s2) >= params.margin:
+        if t.quality >= params.min_assign_quality and s1 >= params.assign and (s1 - s2) >= params.margin:
             assignments[i] = TrackAssignment(c1, "auto", s1)
             clusters[c1].member_indices.append(i)
             spans_by_char[c1].setdefault(t.episode_id, []).append((t.start_frame, t.end_frame))

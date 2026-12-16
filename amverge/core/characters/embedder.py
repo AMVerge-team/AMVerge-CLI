@@ -107,27 +107,77 @@ def unit_normalize(vec: np.ndarray) -> tuple[np.ndarray, float]:
     return (arr / raw_norm).astype(np.float32), raw_norm
 
 
+def compute_sharpness(crop: np.ndarray, full_var: float = 400.0) -> float:
+    """Compute a normalized [0.0, 1.0] sharpness score via 3x3 Laplacian variance."""
+    arr = np.asarray(crop)
+    if arr.ndim < 2 or arr.shape[0] < 3 or arr.shape[1] < 3:
+        return 0.0
+    if arr.ndim == 3 and arr.shape[2] >= 3:
+        gray = (
+            0.299 * arr[:, :, 0].astype(np.float32)
+            + 0.587 * arr[:, :, 1].astype(np.float32)
+            + 0.114 * arr[:, :, 2].astype(np.float32)
+        )
+    else:
+        gray = arr.astype(np.float32)
+    lap = (
+        gray[:-2, 1:-1]
+        + gray[2:, 1:-1]
+        + gray[1:-1, :-2]
+        + gray[1:-1, 2:]
+        - 4.0 * gray[1:-1, 1:-1]
+    )
+    var = float(np.var(lap))
+    if not math.isfinite(var) or var <= 0.0:
+        return 0.0
+    return float(min(1.0, math.sqrt(var / max(full_var, 1e-6))))
+
+
 def compute_clarity(
     raw_norm: float,
     rel_height: float,
     norm_floor: float = NORM_FLOOR,
     norm_full: float = NORM_FULL,
     full_height: float = FULL_HEIGHT,
+    *,
+    crop: Optional[np.ndarray] = None,
+    det_score: Optional[float] = None,
+    has_face: Optional[bool] = None,
+    use_norm: bool = True,
 ) -> float:
-    """Compute AutoScene's CCIP clarity/quality score in [0.0, 1.0].
+    """Compute shot clarity/quality score in [0.0, 1.0].
 
-    Formula: `clamp((norm - 200) / (400 - 200), 0, 1) * sqrt(clamp(h / 0.12, 0, 1))`
+    Base formula: `clamp((norm - 200) / (400 - 200), 0, 1) * sqrt(clamp(h / 0.12, 0, 1))`.
+    When `crop`, `det_score`, or `has_face` are provided, modulates by Laplacian-variance
+    sharpness, detector confidence, and frontal face presence. When `use_norm=False`
+    (e.g. for DINOv2 embeddings whose raw norm is not a clarity signal), skips norm clamping.
     """
     if not (math.isfinite(raw_norm) and math.isfinite(rel_height)):
         return 0.0
-    n = (raw_norm - norm_floor) / max(norm_full - norm_floor, 1e-6)
-    n = max(0.0, min(1.0, n))
+    if use_norm:
+        n = (raw_norm - norm_floor) / max(norm_full - norm_floor, 1e-6)
+        n = max(0.0, min(1.0, n))
+    else:
+        n = 1.0
     s = math.sqrt(max(0.0, min(1.0, rel_height / max(full_height, 1e-6))))
-    return float(n * s)
+    score = n * s
+
+    if crop is not None:
+        sharp = compute_sharpness(crop)
+        score *= 0.55 + 0.45 * sharp
+    if det_score is not None and math.isfinite(det_score):
+        conf = max(0.0, min(1.0, float(det_score)))
+        score *= 0.50 + 0.50 * conf
+    if has_face is not None:
+        score *= 1.0 if has_face else 0.75
+
+    return float(max(0.0, min(1.0, score)))
 
 
 class CcipEmbedder:
     """ONNX Runtime wrapper for `anime-ccip-b36` (768-d character embeddings)."""
+
+    use_norm_for_clarity: bool = True
 
     def __init__(
         self,
@@ -149,8 +199,12 @@ class CcipEmbedder:
                 if providers is not None
                 else [p for p in select_providers() if p != "CoreMLExecutionProvider"] or ["CPUExecutionProvider"]
             )
+            import os
             sess_opts = ort.SessionOptions()
             sess_opts.log_severity_level = 3
+            sess_opts.intra_op_num_threads = max(1, min(4, (os.cpu_count() or 4) // 2))
+            sess_opts.inter_op_num_threads = 1
+            sess_opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
             session = ort.InferenceSession(model_path, sess_options=sess_opts, providers=eps)
         self.session = session
         self.input_name: str = self.session.get_inputs()[0].name
@@ -197,6 +251,7 @@ class DinoReIdEmbedder:
 
     norm_floor: float = 0.0
     norm_full: float = 1.0
+    use_norm_for_clarity: bool = False
 
     def __init__(
         self,
@@ -234,6 +289,9 @@ class DinoReIdEmbedder:
             else:
                 device = "cpu"
         self.device = device
+        if device == "cpu":
+            import os
+            torch.set_num_threads(max(1, min(4, (os.cpu_count() or 4) // 2)))
         self._dtype = torch.float16 if device in ("cuda", "mps") else torch.float32
 
         # AAR-AnimeReID stores the DINOv2 backbone under the `backbone` subfolder on HuggingFace.

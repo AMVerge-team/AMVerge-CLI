@@ -486,11 +486,12 @@ class TestAniList:
 class TestScannerAndCli:
     def test_sample_scene_timestamps_fast_and_full(self):
         fast_short = sample_scene_timestamps(10.0, 13.0, mode="fast")
-        assert len(fast_short) == 2
-        assert fast_short == pytest.approx([10.9, 12.1])
+        assert len(fast_short) == 3
+        assert fast_short == pytest.approx([10.6, 11.5, 12.4])
 
         fast_long = sample_scene_timestamps(0.0, 6.0, mode="fast")
-        assert len(fast_long) == 3
+        assert len(fast_long) == 5
+        assert fast_long == pytest.approx([0.9, 1.92, 3.0, 4.08, 5.1])
 
         full = sample_scene_timestamps(0.0, 2.0, mode="full", fps=24.0)
         assert len(full) == 8  # 2.0 / (6/24) = 8

@@ -138,7 +138,8 @@ def sample_scene_timestamps(
 ) -> list[float]:
     """Compute timestamps (seconds) to sample inside `[start_sec, end_sec]`.
 
-    - `fast`: 20%, 50%, 80% of scene duration; plus 35% and 65% if duration > 4s (3-5 frames).
+    - `fast`: 3 frames (20%, 50%, 80%) for short scenes (<= 3s), 5 frames
+      (15%, 32%, 50%, 68%, 85%) for longer scenes (> 3s).
     - `full`: every `stride=6` frames across `[start_sec, end_sec]`.
     """
     duration = max(0.0, float(end_sec) - float(start_sec))
@@ -154,8 +155,8 @@ def sample_scene_timestamps(
             ts = [start_sec + duration * 0.5]
         return [min(end_sec, max(start_sec, t)) for t in ts]
 
-    # fast mode: 2 frames for short scenes (<=4s), 3 frames for longer scenes
-    fracs = [0.20, 0.50, 0.80] if duration > 4.0 else [0.30, 0.70]
+    # fast mode: 3 frames for short scenes (<=3s), 5 frames for longer scenes (>3s)
+    fracs = [0.15, 0.32, 0.50, 0.68, 0.85] if duration > 3.0 else [0.20, 0.50, 0.80]
     return [start_sec + duration * f for f in fracs]
 
 
@@ -189,6 +190,7 @@ def _read_frames_pyav(video_path: str, timestamps: Sequence[float]) -> tuple[lis
             return [], fps
         stream = container.streams.video[0]
         stream.thread_type = "AUTO"
+        stream.thread_count = max(1, min(4, (os.cpu_count() or 4) // 2))
         if stream.average_rate:
             fps = float(stream.average_rate)
         time_base = float(stream.time_base) if stream.time_base else (1.0 / fps)
@@ -264,6 +266,7 @@ class SequentialVideoReader:
         if self._container.streams.video:
             self._stream = self._container.streams.video[0]
             self._stream.thread_type = "AUTO"
+            self._stream.thread_count = max(1, min(4, (os.cpu_count() or 4) // 2))
             if self._stream.average_rate:
                 self.fps = float(self._stream.average_rate)
             self._time_base = (
@@ -489,7 +492,7 @@ def scan_episodes(
     # 1. Ensure models are downloaded and loaded.
     if detector is None or embedder is None:
         emit_stage("models", "Checking / downloading character models...")
-        needed_keys: list[str] = ["anime-head-v2m"]
+        needed_keys: list[str] = ["anime-head-v2m", "anime-face-v14s"]
         if mode == "full":
             needed_keys.append("anime-person-v1m")
         if embedder is None and embedder_name == "ccip":
@@ -502,7 +505,9 @@ def scan_episodes(
                 else None
             ),
         )
-        face_model_path = get_model_path("anime-face-v14s") if is_model_downloaded("anime-face-v14s") else None
+        face_model_path = model_paths.get("anime-face-v14s") or (
+            get_model_path("anime-face-v14s") if is_model_downloaded("anime-face-v14s") else None
+        )
         emit_stage("init", f"Loading head detector & {embedder_name.upper()} embedder...")
         if detector is None:
             detector = AnimeDetector.from_paths(
@@ -634,22 +639,49 @@ def scan_episodes(
                     else:
                         flat_dets = [detector.detect(rgb) for rgb in flat_rgbs]
 
+                    det_frame_indices = [idx for idx, dets in enumerate(flat_dets) if dets]
+                    face_dets_by_frame: dict[int, list[Any]] = {}
+                    if det_frame_indices:
+                        det_rgbs = [flat_rgbs[idx] for idx in det_frame_indices]
+                        face_det = getattr(detector, "face_detector", None)
+                        if face_det is not None and hasattr(face_det, "detect_batch"):
+                            det_params = getattr(detector, "params", DetectorParams())
+                            batch_faces = face_det.detect_batch(
+                                det_rgbs,
+                                conf=det_params.det_threshold,
+                                nms_iou=det_params.nms_iou,
+                                batch_size=budget.yolo_batch_size,
+                            )
+                            face_dets_by_frame = dict(zip(det_frame_indices, batch_faces))
+                        elif hasattr(detector, "detect_faces"):
+                            face_dets_by_frame = {
+                                idx: detector.detect_faces(flat_rgbs[idx]) for idx in det_frame_indices
+                            }
+
                     all_crops: list[np.ndarray] = []
-                    crop_meta: list[tuple[int, int, Any, int, int]] = []
-                    for (entry_idx, sample_idx), rgb, dets in zip(frame_refs, flat_rgbs, flat_dets):
+                    crop_meta: list[tuple[int, int, Any, int, int, np.ndarray, bool]] = []
+                    for frame_idx, ((entry_idx, sample_idx), rgb, dets) in enumerate(
+                        zip(frame_refs, flat_rgbs, flat_dets)
+                    ):
                         if not dets:
                             continue
                         fh, fw = rgb.shape[:2]
+                        frame_faces = face_dets_by_frame.get(frame_idx, ())
                         for d in dets:
-                            all_crops.append(crop_head(rgb, d.bbox, scale=CROP_SCALE, out_size=CROP_SIZE))
-                            crop_meta.append((entry_idx, sample_idx, d, fw, fh))
+                            crop = crop_head(rgb, d.bbox, scale=CROP_SCALE, out_size=CROP_SIZE)
+                            has_face = any(face_overlaps_head(f.bbox, d.bbox, 0.3) for f in frame_faces)
+                            all_crops.append(crop)
+                            crop_meta.append((entry_idx, sample_idx, d, fw, fh, crop, has_face))
 
                     all_embs = embedder.embed_crops(all_crops) if all_crops else []
                     obs_by_scene_sample: dict[tuple[int, int], list[Observation]] = {}
                     emb_norm_floor = float(getattr(embedder, "norm_floor", NORM_FLOOR))
                     emb_norm_full = float(getattr(embedder, "norm_full", NORM_FULL))
+                    emb_use_norm = bool(getattr(embedder, "use_norm_for_clarity", True))
 
-                    for (entry_idx, sample_idx, d, fw, fh), (vec, raw_norm) in zip(crop_meta, all_embs):
+                    for (entry_idx, sample_idx, d, fw, fh, crop, has_face), (vec, raw_norm) in zip(
+                        crop_meta, all_embs
+                    ):
                         if raw_norm <= 0.0:
                             continue
                         _, _, _, decoded, fps = chunk_entries[entry_idx]
@@ -673,6 +705,10 @@ def scan_episodes(
                             rel_h,
                             norm_floor=emb_norm_floor,
                             norm_full=emb_norm_full,
+                            crop=crop,
+                            det_score=d.score,
+                            has_face=has_face,
+                            use_norm=emb_use_norm,
                         )
                         thumb_crop = crop_portrait(rgb, d.bbox, context=THUMB_CONTEXT, out_size=THUMB_SIZE)
                         obs = Observation(
@@ -683,7 +719,8 @@ def scan_episodes(
                             quality=q,
                             embedding=vec,
                             thumb_rgb=thumb_crop,
-                            has_face=False,
+                            has_face=has_face,
+                            is_implied=bool(getattr(d, "is_implied", False)),
                         )
                         obs_by_scene_sample.setdefault((entry_idx, sample_idx), []).append(obs)
 
@@ -741,7 +778,8 @@ def scan_episodes(
                                     embedding=tr.embedding,
                                     quality=tr.quality,
                                     dets=len(tr.dets),
-                                    has_face=False,
+                                    has_face=bool(tr.best_obs.has_face),
+                                    is_implied=bool(getattr(tr, "is_implied", False)),
                                 )
                             )
                             track_thumbs[tid] = tr.best_obs.thumb_rgb
@@ -776,12 +814,12 @@ def scan_episodes(
                                     }
                                 )
 
-                        pct = int(round((processed_scenes / max(1, total_scenes)) * 85))
+                        pct = 5 + int(round((processed_scenes / max(1, total_scenes)) * 80))
                         emit_progress(
                             processed_scenes,
                             total_scenes,
                             pct,
-                            f"{ep_name} · Scene {processed_scenes}/{total_scenes}",
+                            f"{ep_name} · Scene {processed_scenes}/{total_scenes} ({faces_found} heads · {tracks_found} tracks)",
                         )
 
         store.conn.commit()
@@ -811,9 +849,12 @@ def scan_episodes(
             has_face_detector = hasattr(detector, "detect_faces")
 
             def _portrait_rank(mi: int) -> float:
+                ti = track_inputs[mi]
                 score = _base_rank(mi)
-                if has_face_detector:
-                    thumb = track_thumbs.get(track_inputs[mi].track_id)
+                if ti.has_face:
+                    score += 0.35
+                elif has_face_detector:
+                    thumb = track_thumbs.get(ti.track_id)
                     if thumb is not None and detector.detect_faces(thumb):
                         score += 0.35
                 return score
@@ -851,8 +892,8 @@ def scan_episodes(
         except OSError:
             pass
 
-    emit_progress(total_scenes, total_scenes, 100, f"Found {len(clusters)} characters")
     emit_stage("done", f"Detected {len(clusters)} characters across {total_scenes} scenes")
+    emit_progress(total_scenes, total_scenes, 100, f"Found {len(clusters)} characters")
 
     return {
         "dbPath": str(db_path),

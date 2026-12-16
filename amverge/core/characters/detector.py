@@ -34,6 +34,7 @@ class Det:
 
     bbox: tuple[float, float, float, float]
     score: float
+    is_implied: bool = False
 
     @property
     def width(self) -> float:
@@ -186,7 +187,7 @@ def union_heads(
             return box_iou(b, head) >= params.union_iou or one_head(b, head, params.union_cover)
 
         if not any(covers(h.bbox) for h in result) and not any(covers(t) for t in taken):
-            result.append(Det(bbox=head, score=person.score))
+            result.append(Det(bbox=head, score=person.score, is_implied=True))
 
     return [d for d in result if tall(d)]
 
@@ -312,11 +313,15 @@ class YoloDetector:
         if session is None:
             if not model_path:
                 raise ValueError("Either model_path or session must be provided")
+            import os
             import onnxruntime as ort
 
             eps = providers if providers is not None else select_providers()
             sess_opts = ort.SessionOptions()
             sess_opts.log_severity_level = 3
+            sess_opts.intra_op_num_threads = max(1, min(4, (os.cpu_count() or 4) // 2))
+            sess_opts.inter_op_num_threads = 1
+            sess_opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
             session = ort.InferenceSession(model_path, sess_options=sess_opts, providers=eps)
         self.session = session
         inp = self.session.get_inputs()[0]
