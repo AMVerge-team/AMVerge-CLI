@@ -163,8 +163,10 @@ def run_daemon(
 
     last_active = time.time()
     in_standby = False
-    busy = False
+    active_jobs = 0
+    active_adds = 0
     lock = threading.Lock()
+    add_lock = threading.Lock()
     stop_event = threading.Event()
 
     def _idle_checker() -> None:
@@ -174,7 +176,7 @@ def run_daemon(
             if idle_seconds <= 0:
                 continue
             with lock:
-                if busy or not embedding.is_model_loaded():
+                if active_jobs > 0 or not embedding.is_model_loaded():
                     continue
                 idle_for = time.time() - last_active
                 if not in_standby and idle_for >= idle_seconds:
@@ -195,11 +197,42 @@ def run_daemon(
 
     threading.Thread(target=_prewarm, daemon=True).start()
 
-    while True:
-        with lock:
-            busy = False
-            last_active = time.time()
+    def _run_search(req_obj: dict, rid) -> None:
+        nonlocal active_jobs, last_active
+        try:
+            reply = _search(req_obj, root, resolved_device)
+        except Exception as exc:
+            log(f"[diag] daemon search error: {type(exc).__name__}: {exc}")
+            reply = {"status": "error", "error": str(exc)}
+        finally:
+            with lock:
+                active_jobs = max(0, active_jobs - 1)
+                last_active = time.time()
+        _reply({"id": rid, **reply})
 
+    def _run_add(req_obj: dict, rid) -> None:
+        nonlocal active_jobs, active_adds, last_active
+        try:
+            with add_lock:
+                reply = _add(
+                    req_obj,
+                    root,
+                    resolved_device,
+                    lambda stage, done, total, target_id=rid: _reply(
+                        {"id": target_id, "status": "progress", "stage": stage, "done": done, "total": total}
+                    ),
+                )
+        except Exception as exc:
+            log(f"[diag] daemon add error: {type(exc).__name__}: {exc}")
+            reply = {"status": "error", "error": str(exc)}
+        finally:
+            with lock:
+                active_adds = max(0, active_adds - 1)
+                active_jobs = max(0, active_jobs - 1)
+                last_active = time.time()
+        _reply({"id": rid, **reply})
+
+    while True:
         line = sys.stdin.readline()
         if not line:
             break
@@ -216,38 +249,54 @@ def run_daemon(
         req_id = req.get("id")
         action = req.get("action", "")
 
-        with lock:
-            last_active = time.time()
-            busy = True
-            if in_standby:
-                embedding.activate_model()
-                in_standby = False
-
         if action == "shutdown":
             _reply({"id": req_id, "status": "ok", "state": "shutdown"})
             stop_event.set()
             break
+
+        if action in ("search", "add", "activate"):
+            with lock:
+                last_active = time.time()
+                if in_standby:
+                    embedding.activate_model()
+                    in_standby = False
+                if action == "search":
+                    active_jobs += 1
+                elif action == "add":
+                    active_jobs += 1
+                    active_adds += 1
+
+        if action == "search":
+            threading.Thread(target=_run_search, args=(req, req_id), daemon=True).start()
+            continue
+
+        if action == "add":
+            threading.Thread(target=_run_add, args=(req, req_id), daemon=True).start()
+            continue
 
         try:
             if action == "ping":
                 reply = {"status": "ok", "action": "pong"}
             elif action == "standby":
                 with lock:
-                    embedding.standby_model()
-                    in_standby = True
-                reply = {"status": "ok", "state": "standby"}
+                    if active_adds > 0:
+                        reply = {"status": "ok", "state": "busy"}
+                    else:
+                        embedding.standby_model()
+                        in_standby = True
+                        reply = {"status": "ok", "state": "standby"}
             elif action == "activate":
-                with lock:
-                    embedding.activate_model()
-                    in_standby = False
                 reply = {"status": "ok", "state": "active"}
             elif action == "unload":
                 with lock:
-                    embedding.unload_model()
-                    from ...core.detection.ai_scene_detection import unload_transnet_model
-                    unload_transnet_model()
-                    in_standby = False
-                reply = {"status": "ok", "state": "unloaded"}
+                    if active_jobs > 0:
+                        reply = {"status": "error", "error": "Model is busy with an active job"}
+                    else:
+                        embedding.unload_model()
+                        from ...core.detection.ai_scene_detection import unload_transnet_model
+                        unload_transnet_model()
+                        in_standby = False
+                        reply = {"status": "ok", "state": "unloaded"}
             elif action == "status":
                 backend_name = None
                 device_name = None
@@ -281,17 +330,6 @@ def run_daemon(
                     "device_name": device_name,
                     "decode_backends": decode_backends,
                 }
-            elif action == "search":
-                reply = _search(req, root, resolved_device)
-            elif action == "add":
-                reply = _add(
-                    req,
-                    root,
-                    resolved_device,
-                    lambda stage, done, total: _reply(
-                        {"id": req_id, "status": "progress", "stage": stage, "done": done, "total": total}
-                    ),
-                )
             else:
                 reply = {"status": "error", "error": f"Unknown action: {action}"}
         except Exception as exc:

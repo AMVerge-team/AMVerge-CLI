@@ -35,6 +35,8 @@ _MODEL = None
 _PROCESSOR = None
 _DEVICE: str | None = None
 _LOAD_LOCK = threading.RLock()
+# serialize model forward passes across threads while keeping lock order infer -> load
+_INFER_LOCK = threading.RLock()
 _PROGRESS_LOCK = threading.Lock()
 _PROGRESS_LISTENERS: list[Callable[[str, int, int], None]] = []
 _ACTIVE_LOAD = False
@@ -126,7 +128,7 @@ def standby_model() -> bool:
     clear_embedding_cache()
     with _QUERY_IMAGE_CACHE_LOCK:
         _QUERY_IMAGE_CACHE.clear()
-    with _LOAD_LOCK:
+    with _INFER_LOCK, _LOAD_LOCK:
         if _MODEL is None:
             return False
         from ..infra.ipc import log
@@ -147,7 +149,7 @@ def activate_model() -> bool:
     global _MODEL, _DEVICE
     from ..infra.hardware import detect_hardware_profile, supports_discrete_standby
 
-    with _LOAD_LOCK:
+    with _INFER_LOCK, _LOAD_LOCK:
         if _MODEL is None or not supports_discrete_standby(_DEVICE):
             return False
         from ..infra.ipc import log
@@ -168,7 +170,7 @@ def unload_model() -> bool:
     clear_embedding_cache()
     with _QUERY_IMAGE_CACHE_LOCK:
         _QUERY_IMAGE_CACHE.clear()
-    with _LOAD_LOCK:
+    with _INFER_LOCK, _LOAD_LOCK:
         if _MODEL is None and _PROCESSOR is None:
             return False
         import gc
@@ -564,26 +566,26 @@ def embed_text(query: str, *, device: str | None = None, max_patches: int = 256)
 
     from ..infra.cuda_lock import cuda_forward_guard
 
-    model, processor, device_str = _load(device)
+    with _INFER_LOCK:
+        model, processor, device_str = _load(device)
+        with cuda_forward_guard(device_str):
+            inputs = processor(
+                text=[query.lower()],
+                return_tensors="pt",
+                padding="max_length",
+                max_length=64,
+            ).to(device_str)
 
-    with cuda_forward_guard(device_str):
-        inputs = processor(
-            text=[query.lower()],
-            return_tensors="pt",
-            padding="max_length",
-            max_length=64,
-        ).to(device_str)
+            with torch.inference_mode():
+                features = _extract_features(model.get_text_features(**inputs))
 
-        with torch.inference_mode():
-            features = _extract_features(model.get_text_features(**inputs))
-
-        return (
-            _normalize(features)
-            .float()
-            .cpu()
-            .numpy()
-            .astype(np.float32)[0]
-        )
+            return (
+                _normalize(features)
+                .float()
+                .cpu()
+                .numpy()
+                .astype(np.float32)[0]
+            )
 
 
 def _validate_image_path(image_path: str | Path) -> Path:
@@ -650,18 +652,20 @@ def embed_image(image_path: str, *, device: str | None = None, max_patches: int 
             return cached.copy()
 
     pil_image = _load_rgb_image(p)
-    with cuda_forward_guard(device_str):
-        features = _encode_images(
-            [pil_image], model, processor, device_str, max_num_patches=max_patches
-        )
+    with _INFER_LOCK:
+        model, processor, device_str = _load(device)
+        with cuda_forward_guard(device_str):
+            features = _encode_images(
+                [pil_image], model, processor, device_str, max_num_patches=max_patches
+            )
 
-        vec = (
-            _normalize(features)
-            .float()
-            .cpu()
-            .numpy()
-            .astype(np.float32)[0]
-        )
+            vec = (
+                _normalize(features)
+                .float()
+                .cpu()
+                .numpy()
+                .astype(np.float32)[0]
+            )
 
     with _QUERY_IMAGE_CACHE_LOCK:
         _QUERY_IMAGE_CACHE[key] = vec.copy()
@@ -678,19 +682,21 @@ def _encode_frame_chunk(batch: list[np.ndarray], model, processor, device_str: s
 
     from ..infra.cuda_lock import cuda_forward_guard
 
-    with cuda_forward_guard(device_str):
-        fast_inputs = _batch_preprocess_fast(batch, processor, max_patches, device_str, model.dtype)
-        if fast_inputs is not None:
-            with torch.inference_mode():
-                features = _extract_features(model.get_image_features(**fast_inputs))
+    with _INFER_LOCK:
+        model, processor, device_str = _load(device_str)
+        with cuda_forward_guard(device_str):
+            fast_inputs = _batch_preprocess_fast(batch, processor, max_patches, device_str, model.dtype)
+            if fast_inputs is not None:
+                with torch.inference_mode():
+                    features = _extract_features(model.get_image_features(**fast_inputs))
+                return _normalize(features).float().cpu().numpy().astype(np.float32)
+
+        from PIL import Image
+
+        images = [Image.fromarray(f) for f in batch]
+        with cuda_forward_guard(device_str):
+            features = _encode_images(images, model, processor, device_str, max_num_patches=max_patches)
             return _normalize(features).float().cpu().numpy().astype(np.float32)
-
-    from PIL import Image
-
-    images = [Image.fromarray(f) for f in batch]
-    with cuda_forward_guard(device_str):
-        features = _encode_images(images, model, processor, device_str, max_num_patches=max_patches)
-        return _normalize(features).float().cpu().numpy().astype(np.float32)
 
 
 def _encode_with_oom_retry(batch: list[np.ndarray], model, processor, device_str: str, max_patches: int) -> np.ndarray:
