@@ -58,6 +58,7 @@ class ExportSettings:
     audio_language: Optional[str] = None  # language tag to hoist per input
     audio_single: bool = False  # keep only selected track for mixed-layout merges
     exact_copy: bool = False  # re-encode ranges a stream copy cannot cut cleanly
+    exact_name: bool = False  # keep exact file_stem without _0000 for single-clip exports
     keyframe_cache_dir: Optional[str] = None
 
 
@@ -530,9 +531,18 @@ def export_scenes(
             smartcut_tmp.cleanup()
 
 
-def _out_name(out_dir: str, file_stem: str, scene_index: int, container: str) -> str:
+def _out_name(
+    out_dir: str,
+    file_stem: str,
+    scene_index: int,
+    container: str,
+    *,
+    exact_name: bool = False,
+) -> str:
     if "####" in file_stem:
         stem = file_stem.replace("####", f"{scene_index:04d}")
+    elif exact_name:
+        stem = file_stem
     else:
         stem = f"{file_stem}_{scene_index:04d}"
     return str(Path(out_dir) / f"{stem}.{container}")
@@ -565,7 +575,13 @@ def _individual(
         nonlocal done
         if abort.is_set():
             raise ExportAborted()
-        out_path = _out_name(out_dir, file_stem, job.scene_index, settings.container)
+        out_path = _out_name(
+            out_dir,
+            file_stem,
+            job.scene_index,
+            settings.container,
+            exact_name=settings.exact_name and total == 1,
+        )
         total_ms = job.dur_ms or probe_duration_ms(ffprobe, job.input)
         langs = probe_audio_languages(ffprobe, job.input) if settings.audio_language else None
         job_gpu = job.gpu if job.codec else use_gpu

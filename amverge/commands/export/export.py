@@ -89,6 +89,7 @@ def export(
     hardware: str = typer.Option("auto", "--hardware", help="auto · gpu · cpu"),
     workers: int = typer.Option(1, "--workers", help="Parallel clip exports"),
     exact_copy: bool = typer.Option(False, "--exact-copy", help="With --codec copy and no --merge: re-encode scenes a copy cannot cut exactly, in the source's codec"),
+    exact_name: bool = typer.Option(False, "--exact-name", help="Keep exact --name without appending _0000 for single-clip exports"),
     audio_track: int = typer.Option(-1, "--audio-track", help="0-based audio index to hoist to first (preview language); -1 = keep order"),
     audio_language: str = typer.Option("", "--audio-language", help="language tag to hoist (eng, jpn); resolved per clip, beats --audio-track"),
     keyframe_cache_dir: Optional[Path] = typer.Option(None, "--keyframe-cache-dir", hidden=True, help="Folder caching keyframe scans across exports; the caller clears it"),
@@ -187,6 +188,7 @@ def export(
         audio_track=(audio_track if audio_track >= 0 else None),
         audio_language=(audio_language.strip().lower() or None),
         exact_copy=exact_copy,
+        exact_name=exact_name,
         keyframe_cache_dir=str(keyframe_cache_dir) if keyframe_cache_dir else None,
     )
 
