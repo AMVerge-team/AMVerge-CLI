@@ -153,6 +153,7 @@ def run_daemon(
     root: Optional[Path] = None,
     device: Optional[str] = None,
     idle_seconds: int = 300,
+    prewarm_standby: bool = False,
 ) -> None:
     from ...core.infra.hardware import detect_hardware_profile, set_background_priority
     from ...core.infra.hw_decode import probe_decode_capabilities
@@ -186,12 +187,14 @@ def run_daemon(
     threading.Thread(target=_idle_checker, daemon=True).start()
 
     def _prewarm() -> None:
-        nonlocal last_active, resolved_device
+        nonlocal last_active, resolved_device, in_standby
         try:
-            _, _, active_dev = embedding.ensure_loaded(resolved_device)
+            _, _, active_dev = embedding.ensure_loaded(resolved_device, standby=prewarm_standby)
             resolved_device = active_dev
             with lock:
                 last_active = time.time()
+                if prewarm_standby and active_jobs == 0 and active_dev not in (None, "cpu", "mps"):
+                    in_standby = True
         except Exception as exc:
             log(f"[diag] scene scout prewarm skipped: {exc}")
 

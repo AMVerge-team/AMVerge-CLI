@@ -652,10 +652,11 @@ def daemon(
     root: Optional[Path] = typer.Option(None, "--root", help="Scene Scout storage folder"),
     device: Optional[str] = typer.Option(None, "--device", help="auto, cuda, xpu, mps or cpu"),
     idle_seconds: int = typer.Option(300, "--idle-seconds", help="Idle seconds before model standby"),
+    prewarm_standby: bool = typer.Option(False, "--prewarm-standby", help="Load weights into CPU standby on startup"),
 ) -> None:
     from .daemon import run_daemon
 
-    run_daemon(root=root, device=device, idle_seconds=idle_seconds)
+    run_daemon(root=root, device=device, idle_seconds=idle_seconds, prewarm_standby=prewarm_standby)
 
 
 @scout.command("motion")

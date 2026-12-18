@@ -186,8 +186,8 @@ def unload_model() -> bool:
         return True
 
 
-def ensure_loaded(device: str | None = None):
-    return _load(device)
+def ensure_loaded(device: str | None = None, *, standby: bool = False):
+    return _load(device, standby=standby)
 
 
 def _make_snapshot_tqdm_class(on_bytes: Callable[[float, float | None], None]):
@@ -301,7 +301,7 @@ def _load_heartbeat(
         t.join(timeout=0.5)
 
 
-def _load(device: str | None = None):
+def _load(device: str | None = None, *, standby: bool = False):
     """Load and cache the model, processor and resolved device.
 
     The first call downloads the SigLIP 2 checkpoint through the Hugging Face
@@ -319,7 +319,7 @@ def _load(device: str | None = None):
         if _MODEL is not None and (device is None or device == _DEVICE or resolve_device(device) == _DEVICE):
             from ..infra.hardware import supports_discrete_standby
 
-            if supports_discrete_standby(_DEVICE) and next(_MODEL.parameters()).device.type == "cpu":
+            if not standby and supports_discrete_standby(_DEVICE) and next(_MODEL.parameters()).device.type == "cpu":
                 activate_model()
             return _MODEL, _PROCESSOR, _DEVICE
 
@@ -362,7 +362,7 @@ def _load(device: str | None = None):
             set_active_torch_device(device_str)
 
             if _MODEL is not None and device_str == _DEVICE:
-                if supports_discrete_standby(_DEVICE) and next(_MODEL.parameters()).device.type == "cpu":
+                if not standby and supports_discrete_standby(_DEVICE) and next(_MODEL.parameters()).device.type == "cpu":
                     activate_model()
                 _emit_load_progress(100)
                 return _MODEL, _PROCESSOR, _DEVICE
@@ -412,7 +412,8 @@ def _load(device: str | None = None):
                 model = AutoModel.from_pretrained(**base_kwargs, local_files_only=True)
             _emit_load_progress(90)
 
-            if device_str != "cpu":
+            stay_standby = standby and supports_discrete_standby(device_str)
+            if device_str != "cpu" and not stay_standby:
                 with _load_heartbeat(90, 96, interval_s=0.2):
                     model = model.to(device_str)
             _emit_load_progress(99)
