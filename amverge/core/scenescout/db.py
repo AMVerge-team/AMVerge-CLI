@@ -519,6 +519,7 @@ def append_video_scenes(
     *,
     scene_map=None,
     dtype: str = "float16",
+    mark_complete: bool = True,
 ) -> int:
     """append new scenes and embeddings onto an already-indexed video."""
     import numpy as np
@@ -610,10 +611,16 @@ def append_video_scenes(
                     thumb_rows,
                 )
 
-        conn.execute(
-            "UPDATE processed_videos SET scene_count = (SELECT COUNT(*) FROM scenes WHERE video_id = ?), status = 'completed' WHERE id = ?",
-            (video_id, video_id),
-        )
+        if mark_complete:
+            conn.execute(
+                "UPDATE processed_videos SET scene_count = (SELECT COUNT(*) FROM scenes WHERE video_id = ?), status = 'completed' WHERE id = ?",
+                (video_id, video_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE processed_videos SET scene_count = (SELECT COUNT(*) FROM scenes WHERE video_id = ?) WHERE id = ?",
+                (video_id, video_id),
+            )
         _touch_updated_metadata(conn)
 
     invalidate_embedding_cache(p)

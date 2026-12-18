@@ -96,7 +96,7 @@ def _load_db_videos(db_path: Path) -> list[CachedVideoEmbeddings]:
                    ve.dim, ve.dtype, ve.embeddings, ve.scene_map
             FROM video_embeddings ve
             JOIN processed_videos v ON v.id = ve.video_id
-            WHERE v.status = 'completed'
+            WHERE v.status IN ('completed', 'indexing')
             ORDER BY v.id ASC
             """
         ).fetchall()
