@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import io
 import json
+import os
 import sys
 import threading
 import time
@@ -24,6 +26,46 @@ def _reply(data: dict) -> None:
     with _REPLY_LOCK:
         sys.stdout.write(line)
         sys.stdout.flush()
+
+
+def _read_stdin_line() -> str:
+    """read one line from stdin without blocking windows pipe threads during dll loads
+
+    on windows, sitting inside a synchronous ``readfile`` on an anonymous stdin pipe
+    stalls background threads importing ``torch`` / ``scipy.linalg._fblas`` until the
+    pipe receives another write or closes. polling ``peeknamedpipe`` first keeps the
+    main loop idle-friendly while letting ``_prewarm`` and ``_run_add`` load freely.
+    """
+    if sys.platform == "win32":
+        try:
+            fd = sys.stdin.fileno()
+        except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
+            fd = -1
+        if fd >= 0 and not os.isatty(fd):
+            try:
+                import ctypes
+                import msvcrt
+
+                handle = msvcrt.get_osfhandle(fd)
+                k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                FILE_TYPE_PIPE = 0x0003
+                if k32.GetFileType(ctypes.c_void_p(handle)) == FILE_TYPE_PIPE:
+                    avail = ctypes.c_ulong(0)
+                    while True:
+                        ok = k32.PeekNamedPipe(
+                            ctypes.c_void_p(handle),
+                            None,
+                            0,
+                            None,
+                            ctypes.byref(avail),
+                            None,
+                        )
+                        if not ok or avail.value > 0:
+                            break
+                        time.sleep(0.02)
+            except Exception:
+                pass
+    return sys.stdin.readline()
 
 
 def _as_list(value) -> list:
@@ -236,7 +278,7 @@ def run_daemon(
         _reply({"id": rid, **reply})
 
     while True:
-        line = sys.stdin.readline()
+        line = _read_stdin_line()
         if not line:
             break
         line = line.strip()

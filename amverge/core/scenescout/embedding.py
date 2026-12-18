@@ -37,6 +37,8 @@ _DEVICE: str | None = None
 _LOAD_LOCK = threading.RLock()
 # serialize model forward passes across threads while keeping lock order infer -> load
 _INFER_LOCK = threading.RLock()
+_RUNTIME_IMPORTS_LOCK = threading.Lock()
+_RUNTIME_IMPORTS_READY = False
 _PROGRESS_LOCK = threading.Lock()
 _PROGRESS_LISTENERS: list[Callable[[str, int, int], None]] = []
 _ACTIVE_LOAD = False
@@ -186,6 +188,44 @@ def unload_model() -> bool:
         return True
 
 
+def ensure_runtime_imports() -> None:
+    """resolve lazy ml/scipy c-extension imports before pyav decoding runs concurrently
+
+    on windows, ``transformers`` lazily pulls in ``scipy.linalg.blas`` (loading
+    ``_fblas.pyd`` / openblas under the dll loader + python import locks). if a
+    background ``_prewarm`` or embedder thread triggers that import while pyav is
+    inside ``frame.reformat(...).to_ndarray()``, the gil, import lock, and loader
+    lock can deadlock. resolving these imports ahead of video decode (and inside
+    ``_load``) keeps ``torch``/``transformers`` lazy for non-ai cli commands while
+    preventing concurrent import/decode overlap.
+    """
+    global _RUNTIME_IMPORTS_READY
+    if _RUNTIME_IMPORTS_READY:
+        return
+    with _RUNTIME_IMPORTS_LOCK:
+        if _RUNTIME_IMPORTS_READY:
+            return
+        import warnings
+
+        warnings.filterwarnings("ignore")
+
+        os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
+        os.environ["HF_HUB_DISABLE_SYMLINKS_WARNING"] = "1"
+        os.environ["TRANSFORMERS_VERBOSITY"] = "error"
+
+        import torch  # noqa: F401
+        try:
+            import scipy.linalg.blas  # noqa: F401
+        except ImportError:
+            pass
+        from transformers import AutoModel, AutoProcessor  # noqa: F401
+        from transformers.utils import logging as hf_logging
+
+        hf_logging.set_verbosity_error()
+        hf_logging.disable_progress_bar()
+        _RUNTIME_IMPORTS_READY = True
+
+
 def ensure_loaded(device: str | None = None, *, standby: bool = False):
     return _load(device, standby=standby)
 
@@ -331,23 +371,11 @@ def _load(device: str | None = None, *, standby: bool = False):
             _emit_load_progress(2, force=True)
 
             # transformers' lazy __getattr__ is not thread-safe on first import; keep it inside _LOAD_LOCK
-            # so daemon._prewarm and _backgroundembedder cannot race on AutoModel/AutoProcessor
-            import warnings
-            warnings.filterwarnings("ignore")
-
-            os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
-            os.environ["HF_HUB_DISABLE_SYMLINKS_WARNING"] = "1"
-            os.environ["TRANSFORMERS_VERBOSITY"] = "error"
-
-            with _load_heartbeat(2, 14, interval_s=0.35):
+            # and resolve c-extension imports before any concurrent pyav decode runs
+            with _load_heartbeat(2, 27, interval_s=0.35):
+                ensure_runtime_imports()
                 import torch
-            _emit_load_progress(15)
-
-            with _load_heartbeat(15, 27, interval_s=0.35):
                 from transformers import AutoModel, AutoProcessor
-                from transformers.utils import logging as hf_logging
-                hf_logging.set_verbosity_error()
-                hf_logging.disable_progress_bar()
             _emit_load_progress(28)
 
             from ..infra.hardware import (

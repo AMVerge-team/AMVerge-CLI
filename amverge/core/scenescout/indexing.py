@@ -229,7 +229,7 @@ def index_video(
     """index one video into a database and return scenes written."""
     from ..infra.hardware import set_background_priority
     from ..infra.ipc import log
-    from .embedding import is_model_loaded
+    from .embedding import ensure_runtime_imports, is_model_loaded
 
     set_background_priority()
     eff_batch_size = _resolve_batch_size(device, batch_size)
@@ -262,6 +262,9 @@ def index_video(
     def report(stage: str, done: int, total: int) -> None:
         if on_progress:
             on_progress(stage, done, total)
+
+    # wait for or resolve lazy torch/transformers/scipy dll imports before pyav decoding runs
+    ensure_runtime_imports()
 
     file_size, content_fp = compute_content_fingerprint(video_path)
     duration_ms, fps, width, height = probe_video_metadata(video_path)
