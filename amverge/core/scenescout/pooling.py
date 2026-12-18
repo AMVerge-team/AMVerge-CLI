@@ -280,13 +280,39 @@ def score_av_frame_quality(frame: Any) -> tuple[float, bool]:
     return score_frame_quality(np.asarray(frame))
 
 
-def _l2_normalize_rows(mat: np.ndarray) -> np.ndarray:
+def l2_normalize_rows(mat: np.ndarray) -> np.ndarray:
+    """L2-normalize matrix rows in float32, replacing non-finite values and keeping zero rows zero."""
     arr = np.asarray(mat, dtype=np.float32)
     if arr.ndim == 1:
         arr = arr.reshape(1, -1) if arr.size > 0 else arr.reshape(0, 0)
     arr = np.where(np.isfinite(arr), arr, 0.0)
     norms = np.linalg.norm(arr, axis=1, keepdims=True)
     return np.where(norms > 1e-8, arr / np.maximum(norms, 1e-8), 0.0).astype(np.float32, copy=False)
+
+
+_l2_normalize_rows = l2_normalize_rows
+
+
+def normalize_blob_if_needed(
+    blob: bytes | memoryview,
+    vector_count: int,
+    dim: int,
+    dtype: str,
+) -> bytes | memoryview:
+    """L2-normalize an embedding blob if any non-zero row is non-unit or non-finite."""
+    if vector_count <= 0 or dim <= 0:
+        return blob
+    np_dtype = np.float16 if dtype == "float16" else np.float32
+    arr = np.frombuffer(blob, dtype=np_dtype).reshape(vector_count, dim)
+    f32 = arr if arr.dtype == np.float32 else arr.astype(np.float32)
+    norms_sq = np.einsum("ij,ij->i", f32, f32)
+    needs_norm = (not np.all(np.isfinite(f32))) or bool(
+        np.any((norms_sq > 1e-12) & (np.abs(norms_sq - 1.0) > 0.02))
+    )
+    if not needs_norm:
+        return blob
+    normed = l2_normalize_rows(f32)
+    return np.ascontiguousarray(normed, dtype=np_dtype).tobytes()
 
 
 def cluster_and_pool_scene(
@@ -496,9 +522,13 @@ def extract_unit_vector(
     np_dtype = np.float16 if dtype == "float16" else np.float32
     mat = np.frombuffer(blob, dtype=np_dtype).reshape(vector_count, dim)
     vec = np.asarray(mat[row_idx], dtype=np.float32)
+    vec = np.where(np.isfinite(vec), vec, 0.0)
     norm = float(np.linalg.norm(vec))
-    if norm > 1e-8 and abs(norm - 1.0) > 1e-4:
-        vec = vec / norm
+    if norm > 1e-8:
+        if abs(norm - 1.0) > 1e-4:
+            vec = vec / norm
+    else:
+        vec = np.zeros_like(vec, dtype=np.float32)
     return np.ascontiguousarray(vec, dtype=np.float32)
 
 
@@ -566,6 +596,8 @@ __all__ = [
     "extract_unit_vector",
     "frame_fingerprint_similarity",
     "frame_similarity_cutoff",
+    "l2_normalize_rows",
+    "normalize_blob_if_needed",
     "pack_scene_map",
     "plan_scene_slots",
     "quantize_embeddings_fp16",

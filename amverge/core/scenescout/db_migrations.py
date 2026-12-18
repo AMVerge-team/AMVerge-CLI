@@ -141,7 +141,17 @@ def inspect_database_schema(path: str | Path) -> dict[str, Any]:
         }.issubset(tables)
         if has_v4_core:
             ve_cols = _column_names(conn, "video_embeddings")
-            needs_heal = (
+            pv_cols = _column_names(conn, "processed_videos")
+            has_null_status = (
+                conn.execute(
+                    "SELECT 1 FROM processed_videos WHERE status IS NULL OR TRIM(status) = '' LIMIT 1"
+                ).fetchone()
+                is not None
+                if "status" in pv_cols
+                else False
+            )
+            needs_norm_check = meta.get("embeddings_normalized") != "1"
+            needs_structural_heal = (
                 uv != SCHEMA_VERSION
                 or "scene_embeddings" in tables
                 or "image_embeddings" in tables
@@ -149,11 +159,14 @@ def inspect_database_schema(path: str | Path) -> dict[str, Any]:
                 or "media_roots" not in tables
                 or "vector_count" not in ve_cols
                 or "scene_map" not in ve_cols
+                or "status" not in pv_cols
             )
+            needs_heal = needs_structural_heal or has_null_status or needs_norm_check
             return {
                 "status": "ready",
                 "schema_version": SCHEMA_VERSION,
                 "needs_self_heal": needs_heal,
+                "needs_structural_heal": needs_structural_heal,
                 "meta": meta,
                 "roots": roots,
                 "video_count": videos,
@@ -215,7 +228,15 @@ def ensure_v4_ready(path: str | Path) -> bool:
     if status == "needs_upgrade":
         raise SchemaUpgradeRequiredError(p, int(info["schema_version"]))
     if info["needs_self_heal"]:
-        return migrate_database(p)
+        try:
+            return migrate_database(p)
+        except sqlite3.OperationalError as exc:
+            if "readonly" in str(exc).lower() and not info.get("needs_structural_heal", False):
+                from ..infra.ipc import log as ipc_log
+
+                ipc_log(f"[diag] scene scout {p.name} | database is read-only; deferring self-heal cleanup to memory")
+                return True
+            raise
     return True
 
 
@@ -541,6 +562,8 @@ def _create_v4_tables(conn: sqlite3.Connection, tables: set[str]) -> None:
         if col_name not in pv_cols:
             conn.execute(f"ALTER TABLE processed_videos ADD COLUMN {col_name} {col_def}")
 
+    conn.execute("UPDATE processed_videos SET status = 'completed' WHERE status IS NULL OR TRIM(status) = ''")
+
     pv_cols = _column_names(conn, "processed_videos")
     if "model_version" in pv_cols:
         distinct_models = conn.execute(
@@ -639,6 +662,34 @@ def _migrate_scene_embeddings_to_v4(conn: sqlite3.Connection) -> None:
     conn.execute("DROP TABLE scene_embeddings")
 
 
+def _normalize_video_embeddings_in_place(conn: sqlite3.Connection) -> int:
+    """l2-normalize any non-unit or non-finite rows in video_embeddings on disk."""
+    from .pooling import normalize_blob_if_needed
+
+    rows = conn.execute(
+        """
+        SELECT video_id, COALESCE(vector_count, scene_count), dim, dtype, embeddings
+        FROM video_embeddings
+        """
+    ).fetchall()
+    updated = 0
+    for video_id, vec_count, dim, dtype, blob in rows:
+        if blob is None or not vec_count or not dim:
+            continue
+        dtype_str = str(dtype or "float16")
+        expected_len = int(vec_count) * int(dim) * (2 if dtype_str == "float16" else 4)
+        if len(blob) != expected_len:
+            continue
+        norm_blob = normalize_blob_if_needed(blob, int(vec_count), int(dim), dtype_str)
+        if norm_blob is not blob:
+            conn.execute(
+                "UPDATE video_embeddings SET embeddings = ? WHERE video_id = ?",
+                (bytes(norm_blob), int(video_id)),
+            )
+            updated += 1
+    return updated
+
+
 def migrate_database(path: str | Path) -> bool:
     from ..infra.ipc import log as ipc_log
 
@@ -689,8 +740,21 @@ def migrate_database(path: str | Path) -> bool:
             and "image_embeddings" not in tables
         )
         if already_v4:
+            status_fixed = False
+            norm_updated = 0
             conn.execute("BEGIN IMMEDIATE")
             try:
+                if "status" in _column_names(conn, "processed_videos"):
+                    cur = conn.execute(
+                        "UPDATE processed_videos SET status = 'completed' WHERE status IS NULL OR TRIM(status) = ''"
+                    )
+                    status_fixed = cur.rowcount > 0
+                meta_now = dict(conn.execute("SELECT key, value FROM db_metadata").fetchall())
+                if meta_now.get("embeddings_normalized") != "1":
+                    norm_updated = _normalize_video_embeddings_in_place(conn)
+                    conn.execute(
+                        "INSERT OR REPLACE INTO db_metadata (key, value) VALUES ('embeddings_normalized', '1')"
+                    )
                 ensure_queue_columns(conn)
                 _rebuild_scene_motion_fk(conn)
                 _seed_or_touch_metadata(conn, is_fresh=False, fallback_created_at=fallback_created)
@@ -698,6 +762,8 @@ def migrate_database(path: str | Path) -> bool:
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
+            if status_fixed or norm_updated > 0:
+                invalidate_embedding_cache(p)
             return True
 
         ipc_log(f"scene scout {p.name} | migrating schema v{current_version} -> v{SCHEMA_VERSION}...")
@@ -714,6 +780,7 @@ def migrate_database(path: str | Path) -> bool:
 
             conn.execute("DROP TABLE IF EXISTS image_embeddings")
             _rebuild_scene_motion_fk(conn)
+            _normalize_video_embeddings_in_place(conn)
 
             # backfill media_roots from queued dirs and indexed video paths
             for (q_path,) in conn.execute("SELECT path FROM index_queue WHERE is_directory = 1").fetchall():
@@ -723,6 +790,7 @@ def migrate_database(path: str | Path) -> bool:
 
             ensure_queue_columns(conn)
             _seed_or_touch_metadata(conn, is_fresh=False, fallback_created_at=fallback_created)
+            conn.execute("INSERT OR REPLACE INTO db_metadata (key, value) VALUES ('embeddings_normalized', '1')")
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.execute("COMMIT")
             ipc_log(f"scene scout {p.name} | v4 schema migration completed successfully")

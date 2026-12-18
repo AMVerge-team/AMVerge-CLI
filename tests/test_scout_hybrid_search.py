@@ -237,3 +237,45 @@ def test_daemon_search_dispatch_modes(tmp_path):
         r3 = daemon._search({"query": "sunset", "databases": [str(db_path)]}, tmp_path, "cpu")
         assert r3["status"] == "ok"
         m_txt.assert_called_once()
+
+
+def test_hybrid_keep_mask_does_not_leak_unmapped_scene(tmp_path):
+    db_path = scoutdb.create_database(str(tmp_path / "keep_mask_unmapped.scoutdb"))
+    dim = 16
+    q_text = np.zeros(dim, dtype=np.float32)
+    q_text[0] = 1.0
+    q_img = np.zeros(dim, dtype=np.float32)
+    q_img[1] = 1.0
+
+    vid = scoutdb.upsert_video(db_path, "ep.mkv", 1.0, status="completed", duration_ms=1_000_000)
+    # 3 scenes, but vector scene_map only maps scenes 0 and 2 (omitting scene 1 -> -inf)
+    vecs = np.vstack([
+        _make_vec(0.8, 0.5, 2, dim),
+        _make_vec(0.3, 0.4, 3, dim),
+    ]).astype(np.float32)
+    with scoutdb.connect(db_path) as conn:
+        conn.executemany(
+            "INSERT INTO scenes (video_id, scene_index, start_time_ms, end_time_ms) VALUES (?, ?, ?, ?)",
+            [
+                (vid, 0, 200_000, 250_000),
+                (vid, 1, 300_000, 350_000),
+                (vid, 2, 400_000, 450_000),
+            ],
+        )
+        conn.execute(
+            """
+            INSERT INTO video_embeddings
+                (video_id, scene_count, vector_count, dim, dtype, embeddings, scene_map)
+            VALUES (?, 3, 2, ?, 'float32', ?, ?)
+            """,
+            (vid, dim, vecs.tobytes(), np.array([0, 2], dtype=np.uint32).tobytes()),
+        )
+        conn.execute("UPDATE processed_videos SET scene_count = 3, status = 'completed' WHERE id = ?", (vid,))
+
+    hits = scoutsearch.search_hybrid_vectors(
+        q_text,
+        q_img,
+        SearchOptions(databases=[str(db_path)], top_k=10, include_thumbnails=False, skip_edges_ms=60_000),
+    )
+    assert [h.scene_index for h in hits] == [0, 2]
+    assert all(h.scene_index != 1 for h in hits)

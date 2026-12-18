@@ -40,6 +40,7 @@ from amverge.core.characters.embedder import (
     CROP_SIZE,
     EMBED_DIM,
     CcipEmbedder,
+    _load_dino_reid_pretrained,
     compute_clarity,
     crop_head,
     preprocess_crops,
@@ -936,3 +937,62 @@ class TestSotaTiers:
                 }
             ]
         }
+
+
+class TestDinoReIdPretrainedLoading:
+    def _make_loader(self, calls: list[tuple[str, str, dict]], succeed_when):
+        class _FakeLoader:
+            def __init__(self, kind: str):
+                self._kind = kind
+
+            def from_pretrained(self, model_id: str, **kwargs):
+                calls.append((self._kind, model_id, dict(kwargs)))
+                if succeed_when(self._kind, kwargs):
+                    return f"{self._kind}-ok"
+                raise OSError("not cached")
+
+        return _FakeLoader("processor"), _FakeLoader("model")
+
+    def test_cached_backbone_loads_offline_without_online_fallback(self):
+        calls: list[tuple[str, str, dict]] = []
+        proc_cls, model_cls = self._make_loader(
+            calls,
+            lambda _kind, kw: kw.get("local_files_only") is True and kw.get("subfolder") == "backbone",
+        )
+        proc, model = _load_dino_reid_pretrained("org/model", proc_cls, model_cls)
+        assert (proc, model) == ("processor-ok", "model-ok")
+        assert calls == [
+            ("processor", "org/model", {"local_files_only": True, "subfolder": "backbone"}),
+            ("model", "org/model", {"local_files_only": True, "subfolder": "backbone"}),
+        ]
+
+    def test_cached_root_loads_offline_without_online_fallback(self):
+        calls: list[tuple[str, str, dict]] = []
+        proc_cls, model_cls = self._make_loader(
+            calls,
+            lambda _kind, kw: kw.get("local_files_only") is True and "subfolder" not in kw,
+        )
+        proc, model = _load_dino_reid_pretrained("org/model", proc_cls, model_cls)
+        assert (proc, model) == ("processor-ok", "model-ok")
+        assert all(kw["local_files_only"] is True for _, _, kw in calls)
+        assert calls == [
+            ("processor", "org/model", {"local_files_only": True, "subfolder": "backbone"}),
+            ("processor", "org/model", {"local_files_only": True}),
+            ("model", "org/model", {"local_files_only": True}),
+        ]
+
+    def test_uncached_falls_back_to_online_backbone_then_root(self):
+        calls: list[tuple[str, str, dict]] = []
+        proc_cls, model_cls = self._make_loader(
+            calls,
+            lambda _kind, kw: kw.get("local_files_only") is False and "subfolder" not in kw,
+        )
+        proc, model = _load_dino_reid_pretrained("org/model", proc_cls, model_cls)
+        assert (proc, model) == ("processor-ok", "model-ok")
+        assert calls == [
+            ("processor", "org/model", {"local_files_only": True, "subfolder": "backbone"}),
+            ("processor", "org/model", {"local_files_only": True}),
+            ("processor", "org/model", {"local_files_only": False, "subfolder": "backbone"}),
+            ("processor", "org/model", {"local_files_only": False}),
+            ("model", "org/model", {"local_files_only": False}),
+        ]
