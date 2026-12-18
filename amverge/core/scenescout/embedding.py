@@ -431,7 +431,7 @@ def _load(device: str | None = None):
 def _normalize(features):
     import torch.nn.functional as F
 
-    return F.normalize(features, p=2, dim=1)
+    return F.normalize(features.float(), p=2, dim=1)
 
 
 def _extract_features(output):

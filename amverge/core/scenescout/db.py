@@ -211,7 +211,7 @@ def list_videos(path: str | Path) -> list[IndexedVideo]:
         if "scene_count" in pv_cols and "preprocessing_configs" in tables:
             rows = conn.execute(
                 """
-                SELECT v.id, v.filepath, v.status, v.modified_at, v.scene_count,
+                SELECT v.id, v.filepath, COALESCE(NULLIF(TRIM(v.status), ''), 'completed'), v.modified_at, v.scene_count,
                        pc.model_id, pc.detector, pc.sampling_strategy, pc.sampling_config,
                        v.file_size, v.content_fingerprint, v.duration_ms, v.fps, v.width, v.height
                 FROM processed_videos v
@@ -245,7 +245,7 @@ def list_videos(path: str | Path) -> list[IndexedVideo]:
         scene_tbl = "scenes" if "scenes" in tables else "scene_embeddings"
         rows = conn.execute(
             f"""
-            SELECT v.id, v.filepath, v.status, v.modified_at, COUNT(s.id)
+            SELECT v.id, v.filepath, COALESCE(NULLIF(TRIM(v.status), ''), 'completed'), v.modified_at, COUNT(s.id)
             FROM processed_videos v
             LEFT JOIN {scene_tbl} s ON s.video_id = v.id
             GROUP BY v.id
@@ -406,7 +406,7 @@ def insert_video_scenes(
     """write scenes, video_embeddings, and scene_thumbnails in one transaction."""
     import numpy as np
 
-    from .pooling import pack_scene_map, quantize_embeddings_fp16
+    from .pooling import l2_normalize_rows, pack_scene_map, quantize_embeddings_fp16
 
     mat = np.ascontiguousarray(vectors, dtype=np.float32)
     if mat.ndim == 1:
@@ -429,7 +429,11 @@ def insert_video_scenes(
     dim = int(mat.shape[1]) if vec_count > 0 else 0
     eff_dtype = "float32" if str(dtype).strip().lower() == "float32" else "float16"
     if vec_count > 0 and dim > 0:
-        store_mat = mat if eff_dtype == "float32" else quantize_embeddings_fp16(mat)
+        store_mat = (
+            np.ascontiguousarray(l2_normalize_rows(mat), dtype=np.float32)
+            if eff_dtype == "float32"
+            else quantize_embeddings_fp16(mat)
+        )
     else:
         store_mat = mat
 
@@ -523,7 +527,7 @@ def append_video_scenes(
     """append new scenes and embeddings onto an already-indexed video."""
     import numpy as np
 
-    from .pooling import pack_scene_map, quantize_embeddings_fp16
+    from .pooling import l2_normalize_rows, pack_scene_map, quantize_embeddings_fp16
 
     if not scene_ranges:
         return 0
@@ -555,7 +559,7 @@ def append_video_scenes(
 
         if new_vec_count > 0 and new_dim > 0:
             emb_row = conn.execute(
-                "SELECT scene_count, vector_count, dim, dtype, embeddings, scene_map FROM video_embeddings WHERE video_id = ?",
+                "SELECT scene_count, COALESCE(vector_count, scene_count), dim, dtype, embeddings, scene_map FROM video_embeddings WHERE video_id = ?",
                 (video_id,),
             ).fetchone()
             if emb_row and emb_row[4]:
@@ -581,7 +585,11 @@ def append_video_scenes(
                 total_vecs = new_vec_count
                 use_dim = new_dim
 
-            store_mat = merged_mat if eff_dtype == "float32" else quantize_embeddings_fp16(merged_mat)
+            store_mat = (
+                np.ascontiguousarray(l2_normalize_rows(merged_mat), dtype=np.float32)
+                if eff_dtype == "float32"
+                else quantize_embeddings_fp16(merged_mat)
+            )
             smap_blob = pack_scene_map(merged_map, total_scenes)
             conn.execute(
                 """
@@ -636,8 +644,21 @@ def insert_scenes(
     first_blob = ordered[0][3]
     if len(first_blob) % 4 != 0:
         raise ValueError(f"Embedding byte length ({len(first_blob)}) must be a multiple of 4 (float32).")
-    dim = len(first_blob) // 4
+    expected_len = len(first_blob)
+    for row in ordered:
+        if len(row[3]) != expected_len:
+            raise ValueError(f"Inconsistent embedding byte length ({len(row[3])} != {expected_len}).")
+    dim = expected_len // 4
     count = len(ordered)
+
+    norm_blob = b""
+    if dim > 0:
+        import numpy as np
+
+        from .pooling import l2_normalize_rows
+
+        raw_mat = np.frombuffer(b"".join(bytes(r[3]) for r in ordered), dtype=np.float32).reshape(count, dim)
+        norm_blob = np.ascontiguousarray(l2_normalize_rows(raw_mat), dtype=np.float32).tobytes()
 
     p = Path(path)
     with connect(p) as conn:
@@ -652,7 +673,7 @@ def insert_scenes(
                     (video_id, scene_count, vector_count, dim, dtype, embeddings, scene_map)
                 VALUES (?, ?, ?, ?, 'float32', ?, NULL)
                 """,
-                (video_id, count, count, dim, b"".join(bytes(r[3]) for r in ordered)),
+                (video_id, count, count, dim, norm_blob),
             )
         id_by_idx = dict(
             conn.execute("SELECT scene_index, id FROM scenes WHERE video_id = ?", (video_id,)).fetchall()
@@ -731,7 +752,7 @@ def videos_missing_motion(path: str | Path, version: int) -> list[tuple[int, str
             FROM processed_videos v
             JOIN scenes s ON s.video_id = v.id
             LEFT JOIN scene_motion m ON m.scene_id = s.id
-            WHERE v.status = 'completed'
+            WHERE COALESCE(NULLIF(TRIM(v.status), ''), 'completed') = 'completed'
             ORDER BY v.id, s.start_time_ms
             """,
             (version,),
