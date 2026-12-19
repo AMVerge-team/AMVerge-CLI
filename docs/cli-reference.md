@@ -430,6 +430,30 @@ Audio is trimmed to match kept video segments; use `--no-audio` to drop.
 
 ---
 
+### `amverge vocals extract`
+
+Isolate vocals and anime voicelines from a video or audio file using UVR-MDX-NET-Voc_FT (ONNX Runtime).
+
+```bash
+amverge vocals extract --input episode.mp4 --output vocals.mp3
+amverge vocals extract -i episode.mp4 -o line.wav --start 12.5 --end 20.0 --format wav
+amverge vocals extract -i episode.mp4 -o vocals.mp3 --model uvr_mdx_voc_ft --ipc
+```
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--input / -i` | required | Input video or audio file |
+| `--output / -o` | required | Output audio file path |
+| `--start` | - | Optional start time in seconds |
+| `--end` | - | Optional end time in seconds |
+| `--format / -f` | `mp3` | Output format: `mp3` or `wav` |
+| `--model / -m` | `uvr_mdx_voc_ft` | Vocal isolation model key |
+| `--ipc` | false | Emit newline-delimited IPC events (`STAGE`, `PROGRESS`, `RESULT`, `ERROR`) to stdout |
+
+Requires `pip install "amverge[vocals]"` and `ffmpeg` on PATH. Model weights are downloaded automatically on first run.
+
+---
+
 ### `amverge pipeline`
 
 Chain deadframe removal, AI upscaling, and frame interpolation into a single run.
@@ -457,6 +481,34 @@ Runs operations in sequence (deadframes `->` upscale `->` interpolate). After ea
 choose whether to chain the output or revert to the original input. Requires at least
 2 of the deadframes, upscale, interpolation extras installed. Presets stored as JSON
 in `%APPDATA%/com.amverge.cli/pipelines/`.
+
+---
+
+### `amverge characters`
+
+Detect, track, cluster, and name anime characters across scenes. Requires `pip install "amverge[characters]"`.
+
+```bash
+amverge characters scan --input-json scenes.json --db chars.db --thumbs-dir ./thumbs
+amverge characters scan --input-json scenes.json --db chars.db --thumbs-dir ./thumbs --mode full --embedder ccip --json
+amverge characters list --db chars.db
+amverge characters list --db chars.db --json
+amverge characters rename --db chars.db --id char_001 --name "Frieren"
+amverge characters merge --db chars.db --target char_001 --sources char_002,char_003
+amverge characters delete --db chars.db --ids char_009,char_010
+amverge characters auto-name --db chars.db --min-confidence 0.35
+amverge characters suggest-names --db chars.db --anime "Frieren" --min-cos 0.60
+```
+
+| Subcommand | Description |
+|---|---|
+| `scan` | Detect, track, and cluster characters from an episodes/scenes JSON file (`--input-json`, `--db`, `--thumbs-dir`, `--mode fast\|full`, `--embedder ccip\|dinov2`, `--ipc`, `--json`) |
+| `list` | List recognized character clusters and their ranked scenes (`--db`, `--json`) |
+| `rename` | Rename a character cluster (`--db`, `--id`, `--name`, `--json`) |
+| `merge` | Merge one or more source clusters into a target cluster (`--db`, `--target`, `--sources`, `--json`) |
+| `delete` | Delete one or more character clusters (`--db`, `--ids`, `--json`) |
+| `auto-name` | Auto-name characters using Camie Tagger v2 ONNX character tags (`--db`, `--min-confidence`, `--json`) |
+| `suggest-names` | Match character clusters against AniList cast portraits (`--db`, `--anime`, `--min-cos`, `--json`) |
 
 ---
 

@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import io
 import json
+import os
 import sys
 import threading
 import time
 from pathlib import Path
 from typing import Callable, Optional
 
+from ...core.infra.errors import log_exception
 from ...core.infra.ipc import log
 from ...core.scenescout import embedding
 from ...core.scenescout import indexing
@@ -23,6 +26,46 @@ def _reply(data: dict) -> None:
     with _REPLY_LOCK:
         sys.stdout.write(line)
         sys.stdout.flush()
+
+
+def _read_stdin_line() -> str:
+    """read one line from stdin without blocking windows pipe threads during dll loads
+
+    on windows, sitting inside a synchronous ``readfile`` on an anonymous stdin pipe
+    stalls background threads importing ``torch`` / ``scipy.linalg._fblas`` until the
+    pipe receives another write or closes. polling ``peeknamedpipe`` first keeps the
+    main loop idle-friendly while letting ``_prewarm`` and ``_run_add`` load freely.
+    """
+    if sys.platform == "win32":
+        try:
+            fd = sys.stdin.fileno()
+        except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
+            fd = -1
+        if fd >= 0 and not os.isatty(fd):
+            try:
+                import ctypes
+                import msvcrt
+
+                handle = msvcrt.get_osfhandle(fd)
+                k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                FILE_TYPE_PIPE = 0x0003
+                if k32.GetFileType(ctypes.c_void_p(handle)) == FILE_TYPE_PIPE:
+                    avail = ctypes.c_ulong(0)
+                    while True:
+                        ok = k32.PeekNamedPipe(
+                            ctypes.c_void_p(handle),
+                            None,
+                            0,
+                            None,
+                            ctypes.byref(avail),
+                            None,
+                        )
+                        if not ok or avail.value > 0:
+                            break
+                        time.sleep(0.02)
+            except Exception:
+                pass
+    return sys.stdin.readline()
 
 
 def _as_list(value) -> list:
@@ -63,10 +106,22 @@ def _search(req: dict, root: Optional[Path], device: Optional[str]) -> dict:
         similar_threshold=float(req.get("similar_threshold", 0.90)),
     )
 
-    query = req.get("query")
+    clean_query = str(req.get("query") or "").strip()
     image = req.get("image")
     flow = req.get("flow_from")
-    focus = query if query else (f"image={Path(image).name}" if image else "")
+    raw_weight = req.get("text_weight")
+    text_weight = float(raw_weight) if raw_weight is not None else 0.5
+    if not clean_query and not image and not flow:
+        return {"status": "error", "error": "Provide a text query, reference image, or flow clip"}
+
+    if image and clean_query:
+        focus = f"{clean_query} + image={Path(str(image)).name} (text_weight={text_weight:.2f})"
+    elif clean_query:
+        focus = clean_query
+    elif image:
+        focus = f"image={Path(str(image)).name}"
+    else:
+        focus = ""
     if flow:
         focus = f"{focus} flow-from={Path(str(flow['path'])).name}".strip()
     log(
@@ -80,14 +135,16 @@ def _search(req: dict, root: Optional[Path], device: Optional[str]) -> dict:
             hits, reply["flow"] = scoutsearch.search_flow(
                 str(flow["path"]),
                 options,
-                text=query or None,
+                text=clean_query or None,
                 start_ms=flow.get("start_ms"),
                 end_ms=flow.get("end_ms"),
             )
+        elif image and clean_query:
+            hits = scoutsearch.search_hybrid(clean_query, str(image), options, text_weight=text_weight)
         elif image:
             hits = scoutsearch.search_image(str(image), options)
         else:
-            hits = scoutsearch.search_text(query or "", options)
+            hits = scoutsearch.search_text(clean_query, options)
     finally:
         if unsub_progress is not None:
             unsub_progress()
@@ -123,6 +180,7 @@ def _add(req: dict, root: Optional[Path], device: Optional[str], on_progress: Ca
         indexing_quality=str(req.get("indexing_quality") or "balanced"),
         queue_item_id=queue_item_id,
         source_folder=req.get("source_folder"),
+        append=bool(req.get("append", False)),
     )
     return {
         "status": "ok",
@@ -137,6 +195,7 @@ def run_daemon(
     root: Optional[Path] = None,
     device: Optional[str] = None,
     idle_seconds: int = 300,
+    prewarm_standby: bool = False,
 ) -> None:
     from ...core.infra.hardware import detect_hardware_profile, set_background_priority
     from ...core.infra.hw_decode import probe_decode_capabilities
@@ -147,8 +206,10 @@ def run_daemon(
 
     last_active = time.time()
     in_standby = False
-    busy = False
+    active_jobs = 0
+    active_adds = 0
     lock = threading.Lock()
+    add_lock = threading.Lock()
     stop_event = threading.Event()
 
     def _idle_checker() -> None:
@@ -158,7 +219,7 @@ def run_daemon(
             if idle_seconds <= 0:
                 continue
             with lock:
-                if busy or not embedding.is_model_loaded():
+                if active_jobs > 0 or not embedding.is_model_loaded():
                     continue
                 idle_for = time.time() - last_active
                 if not in_standby and idle_for >= idle_seconds:
@@ -168,23 +229,56 @@ def run_daemon(
     threading.Thread(target=_idle_checker, daemon=True).start()
 
     def _prewarm() -> None:
-        nonlocal last_active, resolved_device
+        nonlocal last_active, resolved_device, in_standby
         try:
-            _, _, active_dev = embedding.ensure_loaded(resolved_device)
+            _, _, active_dev = embedding.ensure_loaded(resolved_device, standby=prewarm_standby)
             resolved_device = active_dev
             with lock:
                 last_active = time.time()
+                if prewarm_standby and active_jobs == 0 and active_dev not in (None, "cpu", "mps"):
+                    in_standby = True
         except Exception as exc:
             log(f"[diag] scene scout prewarm skipped: {exc}")
 
     threading.Thread(target=_prewarm, daemon=True).start()
 
-    while True:
-        with lock:
-            busy = False
-            last_active = time.time()
+    def _run_search(req_obj: dict, rid) -> None:
+        nonlocal active_jobs, last_active
+        try:
+            reply = _search(req_obj, root, resolved_device)
+        except Exception as exc:
+            log(f"[diag] daemon search error: {type(exc).__name__}: {exc}")
+            reply = {"status": "error", "error": str(exc)}
+        finally:
+            with lock:
+                active_jobs = max(0, active_jobs - 1)
+                last_active = time.time()
+        _reply({"id": rid, **reply})
 
-        line = sys.stdin.readline()
+    def _run_add(req_obj: dict, rid) -> None:
+        nonlocal active_jobs, active_adds, last_active
+        try:
+            with add_lock:
+                reply = _add(
+                    req_obj,
+                    root,
+                    resolved_device,
+                    lambda stage, done, total, target_id=rid: _reply(
+                        {"id": target_id, "status": "progress", "stage": stage, "done": done, "total": total}
+                    ),
+                )
+        except Exception as exc:
+            log(f"[diag] daemon add error: {type(exc).__name__}: {exc}")
+            reply = {"status": "error", "error": str(exc)}
+        finally:
+            with lock:
+                active_adds = max(0, active_adds - 1)
+                active_jobs = max(0, active_jobs - 1)
+                last_active = time.time()
+        _reply({"id": rid, **reply})
+
+    while True:
+        line = _read_stdin_line()
         if not line:
             break
         line = line.strip()
@@ -200,38 +294,54 @@ def run_daemon(
         req_id = req.get("id")
         action = req.get("action", "")
 
-        with lock:
-            last_active = time.time()
-            busy = True
-            if in_standby:
-                embedding.activate_model()
-                in_standby = False
-
         if action == "shutdown":
             _reply({"id": req_id, "status": "ok", "state": "shutdown"})
             stop_event.set()
             break
+
+        if action in ("search", "add", "activate"):
+            with lock:
+                last_active = time.time()
+                if in_standby:
+                    embedding.activate_model()
+                    in_standby = False
+                if action == "search":
+                    active_jobs += 1
+                elif action == "add":
+                    active_jobs += 1
+                    active_adds += 1
+
+        if action == "search":
+            threading.Thread(target=_run_search, args=(req, req_id), daemon=True).start()
+            continue
+
+        if action == "add":
+            threading.Thread(target=_run_add, args=(req, req_id), daemon=True).start()
+            continue
 
         try:
             if action == "ping":
                 reply = {"status": "ok", "action": "pong"}
             elif action == "standby":
                 with lock:
-                    embedding.standby_model()
-                    in_standby = True
-                reply = {"status": "ok", "state": "standby"}
+                    if active_adds > 0:
+                        reply = {"status": "ok", "state": "busy"}
+                    else:
+                        embedding.standby_model()
+                        in_standby = True
+                        reply = {"status": "ok", "state": "standby"}
             elif action == "activate":
-                with lock:
-                    embedding.activate_model()
-                    in_standby = False
                 reply = {"status": "ok", "state": "active"}
             elif action == "unload":
                 with lock:
-                    embedding.unload_model()
-                    from ...core.detection.ai_scene_detection import unload_transnet_model
-                    unload_transnet_model()
-                    in_standby = False
-                reply = {"status": "ok", "state": "unloaded"}
+                    if active_jobs > 0:
+                        reply = {"status": "error", "error": "Model is busy with an active job"}
+                    else:
+                        embedding.unload_model()
+                        from ...core.detection.ai_scene_detection import unload_transnet_model
+                        unload_transnet_model()
+                        in_standby = False
+                        reply = {"status": "ok", "state": "unloaded"}
             elif action == "status":
                 backend_name = None
                 device_name = None
@@ -240,12 +350,22 @@ def run_daemon(
                     prof = detect_hardware_profile(resolved_device)
                     backend_name = prof.backend
                     device_name = prof.device_name
-                except Exception:
-                    pass
+                except Exception as exc:
+                    log_exception(
+                        "commands/scenescout/daemon.py:status:hardware",
+                        exc,
+                        include_traceback=False,
+                        level="WARN",
+                    )
                 try:
                     decode_backends = probe_decode_capabilities().available_labels()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    log_exception(
+                        "commands/scenescout/daemon.py:status:decode_caps",
+                        exc,
+                        include_traceback=False,
+                        level="WARN",
+                    )
                 reply = {
                     "status": "ok",
                     "loaded": embedding.is_model_loaded(),
@@ -255,17 +375,6 @@ def run_daemon(
                     "device_name": device_name,
                     "decode_backends": decode_backends,
                 }
-            elif action == "search":
-                reply = _search(req, root, resolved_device)
-            elif action == "add":
-                reply = _add(
-                    req,
-                    root,
-                    resolved_device,
-                    lambda stage, done, total: _reply(
-                        {"id": req_id, "status": "progress", "stage": stage, "done": done, "total": total}
-                    ),
-                )
             else:
                 reply = {"status": "error", "error": f"Unknown action: {action}"}
         except Exception as exc:

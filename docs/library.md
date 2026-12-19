@@ -582,3 +582,106 @@ upscale_model("anime4k", "episode.mp4", "upscaled.mp4", scale=2, mode="medium")
 # ONNX method (needs onnxruntime)
 upscale_model("C4F32", "episode.mp4", "upscaled.mp4", scale=2, preset="high")
 ```
+
+---
+
+### Vocal Isolation (`amverge vocals extract`)
+
+Requires `pip install "amverge[vocals]"` (ONNX Runtime) and `ffmpeg`.
+
+```python
+from amverge import (
+    VOCAL_REGISTRY,
+    VocalSeparator,
+    extract_vocals,
+    ensure_vocal_model,
+    download_vocal_model,
+    is_vocal_model_downloaded,
+    delete_vocal_model,
+    get_vocal_model_path,
+    get_vocal_models_dir,
+)
+
+# Inspect available vocal models
+for key, entry in VOCAL_REGISTRY.items():
+    print(f"{key}: {entry['name']} ({entry['file']})")
+
+# Manage model weights
+print("Models dir:", get_vocal_models_dir())
+if not is_vocal_model_downloaded("uvr_mdx_voc_ft"):
+    ensure_vocal_model(
+        "uvr_mdx_voc_ft",
+        progress_cb=lambda pct, msg: print(f"[{pct}%] {msg}"),
+    )
+print("Model path:", get_vocal_model_path("uvr_mdx_voc_ft"))
+
+# End-to-end extraction (full clip or [start, end] range)
+result = extract_vocals(
+    input_path="episode.mp4",
+    output_path="voiceline.wav",
+    start=12.5,
+    end=20.0,
+    fmt="wav",
+    model_key="uvr_mdx_voc_ft",
+    stage_cb=lambda stage, msg: print(f"[{stage}] {msg}"),
+    progress_cb=lambda pct, msg: print(f"  {pct}% {msg}"),
+)
+print(result)  # {'outputPath': 'voiceline.wav', 'durationSec': 7.5}
+
+# Reuse a loaded ONNX session across multiple clips
+sep = VocalSeparator(model_key="uvr_mdx_voc_ft")
+extract_vocals("clip1.mp4", "clip1_vocals.mp3", separator=sep)
+extract_vocals("clip2.mp4", "clip2_vocals.mp3", separator=sep)
+```
+
+---
+
+### `amverge characters`
+
+Requires `pip install "amverge[characters]"`.
+
+```python
+from amverge import (
+    detect_scenes,
+    scan_episodes,
+    auto_name_characters,
+    suggest_names,
+    CharacterStore,
+    ensure_character_models,
+)
+
+# 1. Detect scenes
+result = detect_scenes("episode.mp4", thumbnails=False, similarity=False)
+input_data = {
+    "episodes": [
+        {
+            "episodeId": "ep01",
+            "episodePath": "episode.mp4",
+            "scenes": [
+                {"id": f"scene_{s.index:04d}", "start": s.start, "end": s.end}
+                for s in result.scenes
+            ],
+        }
+    ]
+}
+
+# 2. Scan and cluster characters
+scan_result = scan_episodes(
+    input_data,
+    db_path="characters.db",
+    thumbs_dir="./thumbs",
+    mode="fast",
+)
+
+# 3. Auto-name with Camie Tagger v2 or match against AniList cast
+suggestions = auto_name_characters("characters.db", min_confidence=0.35)
+# Or: suggestions = suggest_names("characters.db", anime="Frieren", min_cos=0.60)
+
+# 4. Inspect and manage clusters in CharacterStore
+with CharacterStore("characters.db") as store:
+    for s in suggestions:
+        store.rename_character(s["characterId"], s["suggestedName"])
+    clusters = store.build_character_clusters()
+    for c in clusters:
+        print(c["id"], c["name"], c["sceneCount"], f"{c['totalDurationSec']:.1f}s")
+```

@@ -79,6 +79,20 @@ amverge interpolate episode.mp4 -f 2 -m rife4.25
 amverge interpolate episode.mp4 -f 4 -m rife4.25-heavy
 ```
 
+### Vocal Isolation
+
+```bash
+pip install "amverge[vocals]"
+```
+
+Adds ONNX Runtime for AI vocal and anime voiceline extraction (UVR-MDX-NET-Voc_FT).
+Model weights are downloaded automatically on first run.
+
+```bash
+amverge vocals extract --input episode.mp4 --output vocals.mp3
+amverge vocals extract --input episode.mp4 --output line.wav --start 12.5 --end 20.0 --format wav
+```
+
 ### Deadframe Removal
 
 ```bash
@@ -90,6 +104,21 @@ Adds OpenCV for dead (static subject) frame detection and removal.
 ```bash
 amverge deadframes episode.mp4
 amverge deadframes episode.mp4 --auto --safe
+```
+
+### Character Recognition
+
+```bash
+pip install "amverge[characters]"
+```
+
+Adds onnxruntime, Pillow, NumPy, and OpenCV for anime character detection, tracking, CCIP clustering, Camie Tagger v2 auto-naming, and AniList cast matching.
+
+```bash
+amverge characters scan --input-json scenes.json --db characters.db --thumbs-dir ./thumbs
+amverge characters auto-name --db characters.db
+amverge characters suggest-names --db characters.db --anime "Frieren"
+amverge characters list --db characters.db
 ```
 
 ### Pipeline (Operation Chaining)
@@ -124,7 +153,7 @@ amverge flowframes-path "C:\Flowframes\Flowframes.exe"
 ### All at once
 
 ```bash
-pip install amverge[ml,edge,discord,upscale,interpolation]
+pip install "amverge[ml,edge,discord,upscale,interpolation,vocals,characters]"
 ```
 
 ---
@@ -169,5 +198,5 @@ amverge version   # all dependency versions
 git clone https://github.com/AMVerge-team/AMVerge-CLI
 cd AMVerge-CLI
 pip install -e .
-pip install -e ".[ml,edge,discord,upscale,interpolation]"
+pip install -e ".[ml,edge,discord,upscale,interpolation,vocals]"
 ```

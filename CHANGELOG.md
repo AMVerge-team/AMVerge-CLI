@@ -1,5 +1,18 @@
 # Changelog
 
+## v1.6.0
+
+- **Anime Character Recognition (`amverge characters`)**: Detect and group anime characters across episodes with head-and-shoulders portrait framing, centroid-ranked cover selection, k-reciprocal reranking, frontal-face gating, DINOv2 embeddings, and Camie Tagger v2 auto-naming. Scans use sequential PyAV decode with GPU decoding (Nelux/NVDEC) when available, batched inference, capped CPU threads, live per-scene progress and head previews over `--ipc`, a head-only fast mode, and `amverge characters delete` to prune irrelevant characters
+- **AI Vocal & Voiceline Isolation (`amverge vocals extract`)**: Lightweight UVR-MDX-NET-Voc_FT ONNX vocal and voiceline isolation with `MP3`/`WAV` export, `[start, end]` range slicing, and live IPC progress updates
+- **Scene Scout: Search While Indexing**: The daemon now serves searches concurrently while a queue is indexing, flushing incremental scene embeddings so new scenes are findable before the video finishes. Conflicts with merge and split operations in the Library are accounted for
+- **Scene Scout: Hybrid Image Search**: Reference-image search wired into the CLI and daemon alongside text search, with reference image caching in the core
+- **Scene Scout: Standby Prewarm**: The daemon supports a standby prewarm mode so the model is ready before the first search, and only emits the `downloading_model` progress stage when the SigLIP 2 snapshot is not already cached locally
+- **Scene Scout: Local-First Model Loading**: Checks for local files before connecting to Hugging Face, so offline installs load without a network round-trip
+- **Scene Scout: Stability Fixes**: Stopped the stdin pipe read from stalling background DLL imports, and treated blank or whitespace `status` rows as `completed` so older databases keep working
+- **Export: `--exact-name`**: Single-file exports can keep an exact output name
+- **Error Logging**: Traceable error-origin logging across the CLI with silent catches removed
+- **Models CLI**: Added `--vocals` and `--characters` support to `amverge models`, modularized shared model helpers, and polished the `amverge[characters]` PyPI package surface, exports, docs, and examples
+
 ## v1.5.5
 
 - **Scene Scout queue schema & cleanup**: Synced the v4 `index_queue` schema (`ensure_queue_columns`, `idx_index_queue_status_pos`) with atomic completion cleanup.

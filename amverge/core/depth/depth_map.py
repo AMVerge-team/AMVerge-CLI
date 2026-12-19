@@ -9,6 +9,8 @@ from typing import Callable, Optional
 
 from ..infra.binaries import get_ffmpeg, get_ffprobe
 from ..infra.config import get_amverge_config_dir
+from ..infra.errors import log_exception
+from ..infra.ipc import log_warn
 from ..infra.model_store import download_with_resume
 # re-exported: the registry is kept torch-free so listing models does not pay
 # for importing the ml stack
@@ -79,8 +81,14 @@ def _mux_audio(video_path: str, audio_source_path: str) -> bool:
         )
         if "audio" in r.stdout.lower():
             has_audio = True
-    except Exception:
-        pass
+    except Exception as exc:
+        log_exception(
+            "core/depth/depth_map.py:_mux_audio:ffprobe",
+            exc,
+            context={"source": audio_source_path},
+            include_traceback=False,
+            level="WARN",
+        )
 
     if not has_audio:
         return False
@@ -102,8 +110,15 @@ def _mux_audio(video_path: str, audio_source_path: str) -> bool:
         if r.returncode == 0 and os.path.exists(tmp) and os.path.getsize(tmp) > 0:
             os.replace(tmp, video_path)
             return True
-    except Exception:
-        pass
+        if r.returncode != 0:
+            log_warn("core/depth/depth_map.py:_mux_audio:copy", (r.stderr or "").strip() or f"exit={r.returncode}")
+    except Exception as exc:
+        log_exception(
+            "core/depth/depth_map.py:_mux_audio:copy",
+            exc,
+            include_traceback=False,
+            level="WARN",
+        )
 
     cmd_fallback = [
         ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
@@ -119,8 +134,15 @@ def _mux_audio(video_path: str, audio_source_path: str) -> bool:
         if r.returncode == 0 and os.path.exists(tmp) and os.path.getsize(tmp) > 0:
             os.replace(tmp, video_path)
             return True
-    except Exception:
-        pass
+        if r.returncode != 0:
+            log_warn("core/depth/depth_map.py:_mux_audio:aac", (r.stderr or "").strip() or f"exit={r.returncode}")
+    except Exception as exc:
+        log_exception(
+            "core/depth/depth_map.py:_mux_audio:aac",
+            exc,
+            include_traceback=False,
+            level="WARN",
+        )
 
     if os.path.exists(tmp):
         try:

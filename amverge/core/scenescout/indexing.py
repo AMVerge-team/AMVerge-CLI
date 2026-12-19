@@ -224,11 +224,12 @@ def index_video(
     pooling_config: Optional[PoolingConfig] = None,
     queue_item_id: Optional[int] = None,
     source_folder: Optional[str] = None,
+    append: bool = False,
 ) -> int:
     """index one video into a database and return scenes written."""
     from ..infra.hardware import set_background_priority
     from ..infra.ipc import log
-    from .embedding import is_model_loaded
+    from .embedding import ensure_runtime_imports, is_model_loaded
 
     set_background_priority()
     eff_batch_size = _resolve_batch_size(device, batch_size)
@@ -237,11 +238,33 @@ def index_video(
     if not video_path.is_file():
         raise FileNotFoundError(f"No such video: {video_path}")
 
+    existing_video_id: Optional[int] = None
+    if append and scenes:
+        profile = scoutdb.get_video_indexing_profile(database, str(video_path))
+        if profile is not None:
+            existing_video_id, existing_ranges, db_preset, db_max_patches = profile
+            if db_preset:
+                indexing_quality = db_preset
+            if db_max_patches:
+                max_patches = db_max_patches
+            scenes = [
+                (s_ms, e_ms)
+                for s_ms, e_ms in scenes
+                if not any(abs(s_ms - es) <= 80 and abs(e_ms - ee) <= 80 for es, ee in existing_ranges)
+            ]
+            if not scenes:
+                if on_progress:
+                    on_progress("done", 0, 0)
+                return 0
+
     pooling_cfg = pooling_config or resolve_pooling_config(indexing_quality)
 
     def report(stage: str, done: int, total: int) -> None:
         if on_progress:
             on_progress(stage, done, total)
+
+    # wait for or resolve lazy torch/transformers/scipy dll imports before pyav decoding runs
+    ensure_runtime_imports()
 
     file_size, content_fp = compute_content_fingerprint(video_path)
     duration_ms, fps, width, height = probe_video_metadata(video_path)
@@ -387,52 +410,74 @@ def index_video(
                 log(f"[diag] scene scout {video_path.name} | embedding {done}/{total} ({pct}%)")
 
     try:
-        vectors, scene_map, thumbnails = embedder.finish(len(scenes), on_embed_progress)
+        if existing_video_id is not None:
+            vectors, scene_map, thumbnails = embedder.finish(len(scenes), on_embed_progress)
+            added = scoutdb.append_video_scenes(
+                database,
+                existing_video_id,
+                scenes,
+                vectors,
+                thumbnails if generate_thumbnails else None,
+                scene_map=scene_map,
+                dtype=pooling_cfg.dtype,
+            )
+            report("done", added, added)
+            log(
+                f"[diag] scene scout {video_path.name} | appended {added} scenes "
+                f"({len(vectors)} vectors, preset={pooling_cfg.preset}) successfully"
+            )
+            return added
+
+        sampling_cfg = pooling_cfg.to_sampling_config(max_patches)
+        video_id = scoutdb.upsert_video(
+            database,
+            str(video_path),
+            video_path.stat().st_mtime,
+            status="indexing",
+            model_id=EMBEDDING_MODEL_VERSION,
+            detector=effective_detector,
+            sampling_strategy=SAMPLING_STRATEGY_ADAPTIVE_V1,
+            sampling_config=sampling_cfg,
+            file_size=file_size,
+            content_fingerprint=content_fp,
+            duration_ms=duration_ms,
+            fps=fps,
+            width=width,
+            height=height,
+            explicit_root=source_folder,
+        )
+        total_vectors = 0
+
+        def on_chunk(start_idx: int, count: int, chunk_vecs, chunk_map, chunk_thumbs) -> None:
+            nonlocal total_vectors
+            total_vectors += int(chunk_vecs.shape[0]) if getattr(chunk_vecs, "ndim", 0) == 2 else 0
+            scoutdb.append_video_scenes(
+                database,
+                video_id,
+                scenes[start_idx : start_idx + count],
+                chunk_vecs,
+                chunk_thumbs if generate_thumbnails else None,
+                scene_map=chunk_map,
+                dtype=pooling_cfg.dtype,
+                mark_complete=False,
+            )
+
+        embedder.finish(len(scenes), on_embed_progress, on_chunk=on_chunk)
+        scoutdb.mark_video_complete(
+            database,
+            video_id,
+            queue_item_id=queue_item_id,
+            video_filepath=str(video_path),
+        )
+        report("done", len(scenes), len(scenes))
+        log(
+            f"[diag] scene scout {video_path.name} | indexed {len(scenes)} scenes "
+            f"({total_vectors} vectors, preset={pooling_cfg.preset}) successfully"
+        )
+        return len(scenes)
     finally:
         if unsub_load is not None:
             unsub_load()
-
-    sampling_cfg = pooling_cfg.to_sampling_config(max_patches)
-    video_id = scoutdb.upsert_video(
-        database,
-        str(video_path),
-        video_path.stat().st_mtime,
-        status="indexing",
-        model_id=EMBEDDING_MODEL_VERSION,
-        detector=effective_detector,
-        sampling_strategy=SAMPLING_STRATEGY_ADAPTIVE_V1,
-        sampling_config=sampling_cfg,
-        file_size=file_size,
-        content_fingerprint=content_fp,
-        duration_ms=duration_ms,
-        fps=fps,
-        width=width,
-        height=height,
-        explicit_root=source_folder,
-    )
-
-    scoutdb.insert_video_scenes(
-        database,
-        video_id,
-        scenes,
-        vectors,
-        thumbnails if generate_thumbnails else None,
-        scene_map=scene_map,
-        dtype=pooling_cfg.dtype,
-    )
-    scoutdb.mark_video_complete(
-        database,
-        video_id,
-        queue_item_id=queue_item_id,
-        video_filepath=str(video_path),
-    )
-    report("done", len(scenes), len(scenes))
-    log(
-        f"[diag] scene scout {video_path.name} | indexed {len(scenes)} scenes "
-        f"({len(vectors)} vectors, preset={pooling_cfg.preset}) successfully"
-    )
-
-    return len(scenes)
 
 
 _END = object()
@@ -572,6 +617,8 @@ class _AdaptiveBackgroundEmbedder:
             else None
         )
         self._scene_outputs: dict[int, tuple] = {}
+        self._output_lock = threading.Lock()
+        self._next_flush_idx = 0
         self._done = 0
         self._error: Optional[BaseException] = None
         self._abandoned = False
@@ -628,7 +675,8 @@ class _AdaptiveBackgroundEmbedder:
                         if self._thumb_pool is not None
                         else None
                     )
-                    self._scene_outputs[s_idx] = (pooled, thumb_fut)
+                    with self._output_lock:
+                        self._scene_outputs[s_idx] = (pooled, thumb_fut)
                     self._done += 1
 
         try:
@@ -666,7 +714,47 @@ class _AdaptiveBackgroundEmbedder:
         except BaseException as exc:  # noqa: BLE001
             self._error = exc
 
-    def finish(self, total_scenes: int, on_progress: Callable[[int, int], None]):
+    @staticmethod
+    def _assemble_chunk(items: list[tuple[int, object, object]]):
+        import numpy as np
+
+        ordered_vecs = []
+        ordered_map: list[int] = []
+        ordered_thumbs: list[Optional[bytes]] = []
+        for local_idx, (_, pooled, thumb_fut) in enumerate(items):
+            ordered_vecs.append(pooled)
+            ordered_map.extend([local_idx] * int(pooled.shape[0]))
+            ordered_thumbs.append(thumb_fut.result() if thumb_fut is not None else None)
+        return (
+            np.vstack(ordered_vecs),
+            np.asarray(ordered_map, dtype=np.uint32),
+            ordered_thumbs,
+        )
+
+    def _pop_ready_chunk(self, min_scenes: int = 24, force: bool = False):
+        with self._output_lock:
+            idx = self._next_flush_idx
+            ready: list[tuple[int, object, object]] = []
+            while idx in self._scene_outputs:
+                pooled, thumb_fut = self._scene_outputs[idx]
+                ready.append((idx, pooled, thumb_fut))
+                idx += 1
+            if not ready or (not force and len(ready) < min_scenes):
+                return None
+            for s_idx, _, _ in ready:
+                self._scene_outputs.pop(s_idx)
+            start_idx = self._next_flush_idx
+            self._next_flush_idx = idx
+
+        vecs, scene_map, thumbs = self._assemble_chunk(ready)
+        return start_idx, len(ready), vecs, scene_map, thumbs
+
+    def finish(
+        self,
+        total_scenes: int,
+        on_progress: Callable[[int, int], None],
+        on_chunk: Optional[Callable[[int, int, object, object, list[Optional[bytes]]], None]] = None,
+    ):
         import numpy as np
 
         ok = False
@@ -684,28 +772,30 @@ class _AdaptiveBackgroundEmbedder:
                 if self._done != reported:
                     reported = self._done
                     on_progress(reported, total_scenes)
+                if on_chunk is not None:
+                    while (chunk := self._pop_ready_chunk(min_scenes=24, force=False)) is not None:
+                        on_chunk(*chunk)
             if self._error is not None:
                 raise self._error
             if reported != self._done:
                 on_progress(self._done, total_scenes)
 
-            if not self._scene_outputs:
+            if on_chunk is not None:
+                while (chunk := self._pop_ready_chunk(min_scenes=1, force=True)) is not None:
+                    on_chunk(*chunk)
                 ok = True
                 return np.empty((0, 0), dtype=np.float32), np.empty(0, dtype=np.uint32), []
 
-            ordered_vecs = []
-            ordered_map: list[int] = []
-            ordered_thumbs: list[Optional[bytes]] = []
-            for s_idx in sorted(self._scene_outputs):
-                pooled, thumb_fut = self._scene_outputs[s_idx]
-                ordered_vecs.append(pooled)
-                ordered_map.extend([s_idx] * int(pooled.shape[0]))
-                ordered_thumbs.append(thumb_fut.result() if thumb_fut is not None else None)
-            result = (
-                np.vstack(ordered_vecs),
-                np.asarray(ordered_map, dtype=np.uint32),
-                ordered_thumbs,
-            )
+            with self._output_lock:
+                if not self._scene_outputs:
+                    ok = True
+                    return np.empty((0, 0), dtype=np.float32), np.empty(0, dtype=np.uint32), []
+                items = [
+                    (s_idx, self._scene_outputs[s_idx][0], self._scene_outputs[s_idx][1])
+                    for s_idx in sorted(self._scene_outputs)
+                ]
+
+            result = self._assemble_chunk(items)
             ok = True
             return result
         finally:

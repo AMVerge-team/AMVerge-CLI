@@ -12,9 +12,11 @@ Two rules the rest of the package depends on:
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import contextlib
 import importlib.util
 import os
+from pathlib import Path
 import threading
 import time
 from typing import Callable
@@ -23,10 +25,20 @@ import numpy as np
 
 from .types import EMBEDDING_MODEL_VERSION
 
+SUPPORTED_IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"})
+SUPPORTED_IMAGE_LABEL = "PNG, JPG, JPEG, WebP, BMP, GIF"
+_QUERY_IMAGE_CACHE_MAX = 32
+_QUERY_IMAGE_CACHE_LOCK = threading.Lock()
+_QUERY_IMAGE_CACHE: OrderedDict[tuple[str, int, int, int, str], np.ndarray] = OrderedDict()
+
 _MODEL = None
 _PROCESSOR = None
 _DEVICE: str | None = None
 _LOAD_LOCK = threading.RLock()
+# serialize model forward passes across threads while keeping lock order infer -> load
+_INFER_LOCK = threading.RLock()
+_RUNTIME_IMPORTS_LOCK = threading.Lock()
+_RUNTIME_IMPORTS_READY = False
 _PROGRESS_LOCK = threading.Lock()
 _PROGRESS_LISTENERS: list[Callable[[str, int, int], None]] = []
 _ACTIVE_LOAD = False
@@ -116,7 +128,9 @@ def standby_model() -> bool:
     from .cache import clear_embedding_cache
 
     clear_embedding_cache()
-    with _LOAD_LOCK:
+    with _QUERY_IMAGE_CACHE_LOCK:
+        _QUERY_IMAGE_CACHE.clear()
+    with _INFER_LOCK, _LOAD_LOCK:
         if _MODEL is None:
             return False
         from ..infra.ipc import log
@@ -137,7 +151,7 @@ def activate_model() -> bool:
     global _MODEL, _DEVICE
     from ..infra.hardware import detect_hardware_profile, supports_discrete_standby
 
-    with _LOAD_LOCK:
+    with _INFER_LOCK, _LOAD_LOCK:
         if _MODEL is None or not supports_discrete_standby(_DEVICE):
             return False
         from ..infra.ipc import log
@@ -156,7 +170,9 @@ def unload_model() -> bool:
     from .cache import clear_embedding_cache
 
     clear_embedding_cache()
-    with _LOAD_LOCK:
+    with _QUERY_IMAGE_CACHE_LOCK:
+        _QUERY_IMAGE_CACHE.clear()
+    with _INFER_LOCK, _LOAD_LOCK:
         if _MODEL is None and _PROCESSOR is None:
             return False
         import gc
@@ -172,8 +188,46 @@ def unload_model() -> bool:
         return True
 
 
-def ensure_loaded(device: str | None = None):
-    return _load(device)
+def ensure_runtime_imports() -> None:
+    """resolve lazy ml/scipy c-extension imports before pyav decoding runs concurrently
+
+    on windows, ``transformers`` lazily pulls in ``scipy.linalg.blas`` (loading
+    ``_fblas.pyd`` / openblas under the dll loader + python import locks). if a
+    background ``_prewarm`` or embedder thread triggers that import while pyav is
+    inside ``frame.reformat(...).to_ndarray()``, the gil, import lock, and loader
+    lock can deadlock. resolving these imports ahead of video decode (and inside
+    ``_load``) keeps ``torch``/``transformers`` lazy for non-ai cli commands while
+    preventing concurrent import/decode overlap.
+    """
+    global _RUNTIME_IMPORTS_READY
+    if _RUNTIME_IMPORTS_READY:
+        return
+    with _RUNTIME_IMPORTS_LOCK:
+        if _RUNTIME_IMPORTS_READY:
+            return
+        import warnings
+
+        warnings.filterwarnings("ignore")
+
+        os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
+        os.environ["HF_HUB_DISABLE_SYMLINKS_WARNING"] = "1"
+        os.environ["TRANSFORMERS_VERBOSITY"] = "error"
+
+        import torch  # noqa: F401
+        try:
+            import scipy.linalg.blas  # noqa: F401
+        except ImportError:
+            pass
+        from transformers import AutoModel, AutoProcessor  # noqa: F401
+        from transformers.utils import logging as hf_logging
+
+        hf_logging.set_verbosity_error()
+        hf_logging.disable_progress_bar()
+        _RUNTIME_IMPORTS_READY = True
+
+
+def ensure_loaded(device: str | None = None, *, standby: bool = False):
+    return _load(device, standby=standby)
 
 
 def _make_snapshot_tqdm_class(on_bytes: Callable[[float, float | None], None]):
@@ -287,7 +341,7 @@ def _load_heartbeat(
         t.join(timeout=0.5)
 
 
-def _load(device: str | None = None):
+def _load(device: str | None = None, *, standby: bool = False):
     """Load and cache the model, processor and resolved device.
 
     The first call downloads the SigLIP 2 checkpoint through the Hugging Face
@@ -305,7 +359,7 @@ def _load(device: str | None = None):
         if _MODEL is not None and (device is None or device == _DEVICE or resolve_device(device) == _DEVICE):
             from ..infra.hardware import supports_discrete_standby
 
-            if supports_discrete_standby(_DEVICE) and next(_MODEL.parameters()).device.type == "cpu":
+            if not standby and supports_discrete_standby(_DEVICE) and next(_MODEL.parameters()).device.type == "cpu":
                 activate_model()
             return _MODEL, _PROCESSOR, _DEVICE
 
@@ -317,23 +371,11 @@ def _load(device: str | None = None):
             _emit_load_progress(2, force=True)
 
             # transformers' lazy __getattr__ is not thread-safe on first import; keep it inside _LOAD_LOCK
-            # so daemon._prewarm and _backgroundembedder cannot race on AutoModel/AutoProcessor
-            import warnings
-            warnings.filterwarnings("ignore")
-
-            os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
-            os.environ["HF_HUB_DISABLE_SYMLINKS_WARNING"] = "1"
-            os.environ["TRANSFORMERS_VERBOSITY"] = "error"
-
-            with _load_heartbeat(2, 14, interval_s=0.35):
+            # and resolve c-extension imports before any concurrent pyav decode runs
+            with _load_heartbeat(2, 27, interval_s=0.35):
+                ensure_runtime_imports()
                 import torch
-            _emit_load_progress(15)
-
-            with _load_heartbeat(15, 27, interval_s=0.35):
                 from transformers import AutoModel, AutoProcessor
-                from transformers.utils import logging as hf_logging
-                hf_logging.set_verbosity_error()
-                hf_logging.disable_progress_bar()
             _emit_load_progress(28)
 
             from ..infra.hardware import (
@@ -348,7 +390,7 @@ def _load(device: str | None = None):
             set_active_torch_device(device_str)
 
             if _MODEL is not None and device_str == _DEVICE:
-                if supports_discrete_standby(_DEVICE) and next(_MODEL.parameters()).device.type == "cpu":
+                if not standby and supports_discrete_standby(_DEVICE) and next(_MODEL.parameters()).device.type == "cpu":
                     activate_model()
                 _emit_load_progress(100)
                 return _MODEL, _PROCESSOR, _DEVICE
@@ -398,7 +440,8 @@ def _load(device: str | None = None):
                 model = AutoModel.from_pretrained(**base_kwargs, local_files_only=True)
             _emit_load_progress(90)
 
-            if device_str != "cpu":
+            stay_standby = standby and supports_discrete_standby(device_str)
+            if device_str != "cpu" and not stay_standby:
                 with _load_heartbeat(90, 96, interval_s=0.2):
                     model = model.to(device_str)
             _emit_load_progress(99)
@@ -419,7 +462,7 @@ def _load(device: str | None = None):
 def _normalize(features):
     import torch.nn.functional as F
 
-    return F.normalize(features, p=2, dim=1)
+    return F.normalize(features.float(), p=2, dim=1)
 
 
 def _extract_features(output):
@@ -552,26 +595,70 @@ def embed_text(query: str, *, device: str | None = None, max_patches: int = 256)
 
     from ..infra.cuda_lock import cuda_forward_guard
 
-    model, processor, device_str = _load(device)
+    with _INFER_LOCK:
+        model, processor, device_str = _load(device)
+        with cuda_forward_guard(device_str):
+            inputs = processor(
+                text=[query.lower()],
+                return_tensors="pt",
+                padding="max_length",
+                max_length=64,
+            ).to(device_str)
 
-    with cuda_forward_guard(device_str):
-        inputs = processor(
-            text=[query.lower()],
-            return_tensors="pt",
-            padding="max_length",
-            max_length=64,
-        ).to(device_str)
+            with torch.inference_mode():
+                features = _extract_features(model.get_text_features(**inputs))
 
-        with torch.inference_mode():
-            features = _extract_features(model.get_text_features(**inputs))
+            return (
+                _normalize(features)
+                .float()
+                .cpu()
+                .numpy()
+                .astype(np.float32)[0]
+            )
 
-        return (
-            _normalize(features)
-            .float()
-            .cpu()
-            .numpy()
-            .astype(np.float32)[0]
-        )
+
+def _validate_image_path(image_path: str | Path) -> Path:
+    p = Path(image_path)
+    if not p.is_file():
+        raise ValueError(f"Reference image not found: {image_path}")
+    ext = p.suffix.lower()
+    if ext not in SUPPORTED_IMAGE_EXTENSIONS:
+        shown = ext or "(no extension)"
+        raise ValueError(f"Unsupported image format '{shown}'. Supported formats: {SUPPORTED_IMAGE_LABEL}.")
+    return p
+
+
+def _load_rgb_image(image_path: str | Path):
+    """Validate, EXIF-orient, alpha-composite, and convert a reference image to RGB."""
+    from PIL import Image, ImageOps, UnidentifiedImageError
+
+    p = _validate_image_path(image_path)
+    try:
+        with Image.open(p) as raw:
+            img = ImageOps.exif_transpose(raw)
+            has_alpha = img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info)
+            if has_alpha:
+                rgba = img.convert("RGBA")
+                # Composite transparent cutouts onto a dark neutral canvas instead of exposing unpremultiplied RGB garbage
+                bg = Image.new("RGBA", rgba.size, (18, 18, 20, 255))
+                return Image.alpha_composite(bg, rgba).convert("RGB")
+            return img.convert("RGB")
+    except (UnidentifiedImageError, OSError, ValueError) as exc:
+        raise ValueError(f"Could not read reference image '{p.name}': {exc}") from exc
+
+
+def _image_cache_key(image_path: str | Path, max_patches: int, device_str: str) -> tuple[str, int, int, int, str]:
+    p = Path(image_path)
+    try:
+        resolved = str(p.resolve()).replace("\\", "/").lower()
+    except OSError:
+        resolved = str(p).replace("\\", "/").lower()
+    try:
+        st = p.stat()
+        mtime_ns, size = int(st.st_mtime_ns), int(st.st_size)
+    except OSError:
+        mtime_ns, size = 0, 0
+    return (resolved, mtime_ns, size, int(max_patches), device_str)
 
 
 def embed_image(image_path: str, *, device: str | None = None, max_patches: int = 256) -> np.ndarray:
@@ -581,27 +668,41 @@ def embed_image(image_path: str, *, device: str | None = None, max_patches: int 
     Out: identical to :func:`embed_text`, shape ``(D,)`` float32 L2-normalised,
          because `search.search()` takes either one without caring which.
     """
-    from PIL import Image
-
     from ..infra.cuda_lock import cuda_forward_guard
 
+    p = _validate_image_path(image_path)
     model, processor, device_str = _load(device)
 
-    with Image.open(image_path) as image:
-        pil_image = image.convert("RGB")
+    key = _image_cache_key(p, max_patches, device_str)
+    with _QUERY_IMAGE_CACHE_LOCK:
+        cached = _QUERY_IMAGE_CACHE.get(key)
+        if cached is not None:
+            _QUERY_IMAGE_CACHE.move_to_end(key)
+            return cached.copy()
 
-    with cuda_forward_guard(device_str):
-        features = _encode_images(
-            [pil_image], model, processor, device_str, max_num_patches=max_patches
-        )
+    pil_image = _load_rgb_image(p)
+    with _INFER_LOCK:
+        model, processor, device_str = _load(device)
+        with cuda_forward_guard(device_str):
+            features = _encode_images(
+                [pil_image], model, processor, device_str, max_num_patches=max_patches
+            )
 
-        return (
-            _normalize(features)
-            .float()
-            .cpu()
-            .numpy()
-            .astype(np.float32)[0]
-        )
+            vec = (
+                _normalize(features)
+                .float()
+                .cpu()
+                .numpy()
+                .astype(np.float32)[0]
+            )
+
+    with _QUERY_IMAGE_CACHE_LOCK:
+        _QUERY_IMAGE_CACHE[key] = vec.copy()
+        _QUERY_IMAGE_CACHE.move_to_end(key)
+        while len(_QUERY_IMAGE_CACHE) > _QUERY_IMAGE_CACHE_MAX:
+            _QUERY_IMAGE_CACHE.popitem(last=False)
+
+    return vec
 
 
 def _encode_frame_chunk(batch: list[np.ndarray], model, processor, device_str: str, max_patches: int) -> np.ndarray:
@@ -610,19 +711,21 @@ def _encode_frame_chunk(batch: list[np.ndarray], model, processor, device_str: s
 
     from ..infra.cuda_lock import cuda_forward_guard
 
-    with cuda_forward_guard(device_str):
-        fast_inputs = _batch_preprocess_fast(batch, processor, max_patches, device_str, model.dtype)
-        if fast_inputs is not None:
-            with torch.inference_mode():
-                features = _extract_features(model.get_image_features(**fast_inputs))
+    with _INFER_LOCK:
+        model, processor, device_str = _load(device_str)
+        with cuda_forward_guard(device_str):
+            fast_inputs = _batch_preprocess_fast(batch, processor, max_patches, device_str, model.dtype)
+            if fast_inputs is not None:
+                with torch.inference_mode():
+                    features = _extract_features(model.get_image_features(**fast_inputs))
+                return _normalize(features).float().cpu().numpy().astype(np.float32)
+
+        from PIL import Image
+
+        images = [Image.fromarray(f) for f in batch]
+        with cuda_forward_guard(device_str):
+            features = _encode_images(images, model, processor, device_str, max_num_patches=max_patches)
             return _normalize(features).float().cpu().numpy().astype(np.float32)
-
-    from PIL import Image
-
-    images = [Image.fromarray(f) for f in batch]
-    with cuda_forward_guard(device_str):
-        features = _encode_images(images, model, processor, device_str, max_num_patches=max_patches)
-        return _normalize(features).float().cpu().numpy().astype(np.float32)
 
 
 def _encode_with_oom_retry(batch: list[np.ndarray], model, processor, device_str: str, max_patches: int) -> np.ndarray:

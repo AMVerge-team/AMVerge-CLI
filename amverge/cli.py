@@ -33,6 +33,8 @@ from .commands.deadframes.deadframes import deadframes
 from .commands.pipeline.pipeline import pipeline
 from .commands.preview.proxy import preview_proxy
 from .commands.scenescout.scout import scout
+from .commands.vocals.vocals import vocals
+from .commands.characters.characters import characters
 
 app = typer.Typer(
     name="amverge",
@@ -83,6 +85,11 @@ app.command()(pipeline)
 # storage root and are namespaced under `amverge scout ...`
 app.add_typer(scout)
 
+# vocals: AI vocal / voiceline isolation
+app.add_typer(vocals)
+# anime character recognition for scenepacks (`amverge characters ...`)
+app.add_typer(characters)
+
 # info
 app.command()(usage)
 app.command()(about)
@@ -98,5 +105,32 @@ def _default(ctx: typer.Context) -> None:
         run_wizard()
 
 
+def main() -> None:
+    """run the cli app with a structured top-level error boundary."""
+    import sys
+    import click
+    from .core.infra.errors import log_exception, user_error_message
+
+    try:
+        app()
+    except (typer.Exit, click.exceptions.Exit, SystemExit):
+        raise
+    except KeyboardInterrupt:
+        print("\nInterrupted.", file=sys.stderr, flush=True)
+        raise SystemExit(130)
+    except Exception as exc:
+        log_exception("cli:main", exc, include_traceback=True, level="FATAL")
+        print(
+            user_error_message(
+                "AMVerge failed",
+                exc,
+                "Check the traced error origin above for details.",
+            ),
+            file=sys.stderr,
+            flush=True,
+        )
+        raise SystemExit(1)
+
+
 if __name__ == "__main__":
-    app()
+    main()

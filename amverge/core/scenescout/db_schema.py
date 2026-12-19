@@ -255,6 +255,8 @@ def _seed_or_touch_metadata(
         ("updated_at", now),
     ):
         conn.execute("INSERT OR REPLACE INTO db_metadata (key, value) VALUES (?, ?)", (k, v))
+    if is_fresh:
+        conn.execute("INSERT OR REPLACE INTO db_metadata (key, value) VALUES ('embeddings_normalized', '1')")
 
 
 def _touch_updated_metadata(conn: sqlite3.Connection) -> None:

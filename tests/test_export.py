@@ -657,3 +657,21 @@ class TestParams:
         assert args[args.index("-ss") + 1] == "1.5"
         assert args[args.index("-t") + 1] == "2"
         assert args[args.index("-r:v:0") + 1] == "30000/1001"
+
+    def test_exact_name_single_output_skips_index_suffix(self, media_files, tmp_path):
+        spec = BY_NAME["h264_24_cuts"]
+        outputs = export_scenes(
+            range_jobs(spec, media_files[spec.name], [2]),
+            str(tmp_path),
+            "episode_0002",
+            ExportSettings(codec="h264_main", hardware="cpu", exact_name=True),
+        )
+        assert [Path(p).name for p in outputs] == ["episode_0002.mp4"]
+
+        multi = export_scenes(
+            range_jobs(spec, media_files[spec.name], [1, 2]),
+            str(tmp_path / "multi"),
+            "episode",
+            ExportSettings(codec="h264_main", hardware="cpu", exact_name=True),
+        )
+        assert [Path(p).name for p in multi] == ["episode_0001.mp4", "episode_0002.mp4"]

@@ -10,6 +10,7 @@ from typing import Optional
 import typer
 
 from ...core.infra.binaries import get_ffmpeg, get_ffprobe
+from ...core.infra.errors import error_payload, log_exception
 from ...core.infra.ipc import emit_progress, emit_event, log
 from ...core.codec.codec_utils import (
     VALID_CODECS, VALID_AUDIO, VALID_CONTAINERS, VALID_HARDWARE, CODEC_ALIASES,
@@ -88,6 +89,7 @@ def export(
     hardware: str = typer.Option("auto", "--hardware", help="auto · gpu · cpu"),
     workers: int = typer.Option(1, "--workers", help="Parallel clip exports"),
     exact_copy: bool = typer.Option(False, "--exact-copy", help="With --codec copy and no --merge: re-encode scenes a copy cannot cut exactly, in the source's codec"),
+    exact_name: bool = typer.Option(False, "--exact-name", help="Keep exact --name without appending _0000 for single-clip exports"),
     audio_track: int = typer.Option(-1, "--audio-track", help="0-based audio index to hoist to first (preview language); -1 = keep order"),
     audio_language: str = typer.Option("", "--audio-language", help="language tag to hoist (eng, jpn); resolved per clip, beats --audio-track"),
     keyframe_cache_dir: Optional[Path] = typer.Option(None, "--keyframe-cache-dir", hidden=True, help="Folder caching keyframe scans across exports; the caller clears it"),
@@ -186,6 +188,7 @@ def export(
         audio_track=(audio_track if audio_track >= 0 else None),
         audio_language=(audio_language.strip().lower() or None),
         exact_copy=exact_copy,
+        exact_name=exact_name,
         keyframe_cache_dir=str(keyframe_cache_dir) if keyframe_cache_dir else None,
     )
 
@@ -208,12 +211,19 @@ def export(
                 abort=abort, ffmpeg=ff, ffprobe=fp,
             )
         except CopyContainerError as e:
+            log_exception("commands/export/export.py:export", e, include_traceback=False)
             print(json.dumps({"schema_version": "1.0", "outputs": [], "error": e.details}), flush=True)
             raise typer.Exit(1)
         except Exception as e:  # if ble001 report structured error to the app
-            log(f"EXPORT FATAL: {e}")
-            print(json.dumps({"schema_version": "1.0", "outputs": [],
-                              "error": {"message": str(e), "type": type(e).__name__}}), flush=True)
+            log_exception("commands/export/export.py:export", e, include_traceback=True)
+            print(
+                json.dumps({
+                    "schema_version": "1.0",
+                    "outputs": [],
+                    "error": error_payload("commands/export/export.py:export", e),
+                }),
+                flush=True,
+            )
             raise typer.Exit(1)
         print(json.dumps({"schema_version": "1.0", "outputs": outputs, "error": None}), flush=True)
         return

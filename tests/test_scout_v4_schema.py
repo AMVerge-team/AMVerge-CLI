@@ -606,3 +606,270 @@ def test_prerelease_v4_missing_multivec_columns_self_heals(tmp_path: Path):
     hits = search(q, SearchOptions(databases=[str(db_file)], include_thumbnails=False))
     assert len(hits) == 1
     assert hits[0].score == pytest.approx(1.0, abs=1e-4)
+
+
+def test_unnormalized_float32_and_float16_dbs_and_queries_in_search(tmp_path: Path):
+    from amverge.core.scenescout.search import search_hybrid_vectors
+
+    q = np.zeros(16, dtype=np.float32)
+    q[0] = 1.0
+    ortho = np.zeros(16, dtype=np.float32)
+    ortho[1] = 1.0
+
+    # moderate cosine (~0.2) scaled 10x in float32 (raw dot would be ~2.0)
+    v_f32_unnorm = (0.2 * q + np.sqrt(1.0 - 0.04) * ortho) * 10.0
+    # strong cosine (~0.9) unit-normalized in float16
+    v_f16_norm = 0.9 * q + np.sqrt(1.0 - 0.81) * ortho
+
+    db_f32 = scoutdb.create_database("unnorm_f32", root=tmp_path)
+    db_f16 = scoutdb.create_database("norm_f16", root=tmp_path)
+
+    with scoutdb.connect(db_f32) as conn:
+        conn.execute(
+            "INSERT INTO processed_videos (id, filepath, modified_at, status, scene_count) VALUES (1, 'D:/ShowA/ep01.mkv', 1.0, 'completed', 1)"
+        )
+        conn.execute(
+            "INSERT INTO scenes (video_id, scene_index, start_time_ms, end_time_ms) VALUES (1, 0, 0, 1000)"
+        )
+        conn.execute(
+            "INSERT INTO video_embeddings (video_id, scene_count, vector_count, dim, dtype, embeddings, scene_map) VALUES (1, 1, 1, 16, 'float32', ?, NULL)",
+            (np.ascontiguousarray(v_f32_unnorm, dtype=np.float32).tobytes(),),
+        )
+
+    vid_f16 = scoutdb.upsert_video(db_f16, "D:/ShowB/ep01.mkv", 1.0, status="completed")
+    scoutdb.insert_video_scenes(db_f16, vid_f16, [(0, 1000)], v_f16_norm.reshape(1, -1), [None], dtype="float16")
+
+    EMBEDDING_CACHE.clear()
+    opts = SearchOptions(databases=[str(db_f32), str(db_f16)], top_k=10, include_thumbnails=False)
+    results = search(q, opts)
+    assert len(results) == 2
+    assert all(r.score <= 1.001 for r in results)
+    assert results[0].video_path == "D:/ShowB/ep01.mkv"
+    assert results[0].score == pytest.approx(0.9, abs=1e-2)
+    assert results[1].video_path == "D:/ShowA/ep01.mkv"
+    assert results[1].score == pytest.approx(0.2, abs=1e-2)
+
+    # unnormalized float16 db + unnormalized query vectors
+    db_f16_raw = scoutdb.create_database("unnorm_f16", root=tmp_path)
+    with scoutdb.connect(db_f16_raw) as conn:
+        conn.execute(
+            "INSERT INTO processed_videos (id, filepath, modified_at, status, scene_count) VALUES (1, 'D:/ShowC/ep01.mkv', 1.0, 'completed', 1)"
+        )
+        conn.execute(
+            "INSERT INTO scenes (video_id, scene_index, start_time_ms, end_time_ms) VALUES (1, 0, 0, 1000)"
+        )
+        conn.execute(
+            "INSERT INTO video_embeddings (video_id, scene_count, vector_count, dim, dtype, embeddings, scene_map) VALUES (1, 1, 1, 16, 'float16', ?, NULL)",
+            (np.ascontiguousarray(v_f32_unnorm, dtype=np.float16).tobytes(),),
+        )
+
+    EMBEDDING_CACHE.clear()
+    res_f16_raw = search(
+        q * 10.0,
+        SearchOptions(databases=[str(db_f16_raw), str(db_f16)], top_k=10, include_thumbnails=False),
+    )
+    assert len(res_f16_raw) == 2
+    assert all(r.score <= 1.001 for r in res_f16_raw)
+    assert res_f16_raw[0].video_path == "D:/ShowB/ep01.mkv"
+
+    # unnormalized query vectors in search_hybrid_vectors
+    hybrid_res = search_hybrid_vectors(
+        q * 10.0,
+        q * 5.0,
+        SearchOptions(databases=[str(db_f32), str(db_f16)], top_k=10, include_thumbnails=False),
+    )
+    assert len(hybrid_res) == 2
+    assert all(0.0 <= r.score <= 1.0 for r in hybrid_res)
+    assert hybrid_res[0].video_path == "D:/ShowB/ep01.mkv"
+
+
+def test_write_paths_normalize_float32_and_legacy_v3_null_status_migration(tmp_path: Path):
+    raw_vec = _unit_vec(7, dim=16) * 8.0
+
+    # 1. insert_video_scenes(..., dtype='float32') normalizes on disk
+    db_f32 = scoutdb.create_database("fin_f32", root=tmp_path)
+    vid = scoutdb.upsert_video(db_f32, "D:/Fin/ep1.mkv", 1.0, status="completed")
+    scoutdb.insert_video_scenes(db_f32, vid, [(0, 1000)], raw_vec.reshape(1, -1), [None], dtype="float32")
+    with sqlite3.connect(str(db_f32)) as conn:
+        dtype, blob = conn.execute("SELECT dtype, embeddings FROM video_embeddings WHERE video_id = ?", (vid,)).fetchone()
+        assert dtype == "float32"
+        assert float(np.linalg.norm(np.frombuffer(blob, dtype=np.float32))) == pytest.approx(1.0, abs=1e-5)
+
+    # 2. append_video_scenes(..., dtype='float32') normalizes on disk
+    raw_vec2 = _unit_vec(9, dim=16) * 6.0
+    scoutdb.append_video_scenes(db_f32, vid, [(1000, 2000)], raw_vec2.reshape(1, -1), [None], dtype="float32")
+    with sqlite3.connect(str(db_f32)) as conn:
+        blob = conn.execute("SELECT embeddings FROM video_embeddings WHERE video_id = ?", (vid,)).fetchone()[0]
+        mat = np.frombuffer(blob, dtype=np.float32).reshape(2, 16)
+        assert float(np.linalg.norm(mat[0])) == pytest.approx(1.0, abs=1e-5)
+        assert float(np.linalg.norm(mat[1])) == pytest.approx(1.0, abs=1e-5)
+
+    # 3. insert_scenes normalizes float32 blobs on disk
+    db_ins = scoutdb.create_database("ins_f32", root=tmp_path)
+    vid_ins = scoutdb.upsert_video(db_ins, "D:/Ins/ep1.mkv", 1.0, status="completed")
+    scoutdb.insert_scenes(db_ins, vid_ins, [(0, 0, 1000, raw_vec.astype(np.float32).tobytes(), None)])
+    with sqlite3.connect(str(db_ins)) as conn:
+        blob = conn.execute("SELECT embeddings FROM video_embeddings WHERE video_id = ?", (vid_ins,)).fetchone()[0]
+        assert float(np.linalg.norm(np.frombuffer(blob, dtype=np.float32))) == pytest.approx(1.0, abs=1e-5)
+
+    # 4. legacy v3 db with processed_videos.status is null migrates to 'completed' and is searchable
+    db_null = tmp_path / "null_status_v3.scoutdb"
+    q = _unit_vec(13, dim=16)
+    with sqlite3.connect(str(db_null)) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE processed_videos (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                filepath TEXT UNIQUE NOT NULL,
+                modified_at REAL NOT NULL,
+                model_version TEXT,
+                status TEXT
+            );
+            CREATE TABLE scene_embeddings (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                video_id INTEGER NOT NULL,
+                scene_index INTEGER NOT NULL,
+                start_time_ms INTEGER NOT NULL,
+                end_time_ms INTEGER NOT NULL,
+                embedding BLOB NOT NULL,
+                thumbnail BLOB
+            );
+            PRAGMA user_version = 3;
+            """
+        )
+        conn.execute(
+            "INSERT INTO processed_videos (id, filepath, modified_at, model_version, status) VALUES (1, 'D:/NullStatus/ep1.mkv', 1.0, 'siglip', NULL)"
+        )
+        conn.execute(
+            "INSERT INTO scene_embeddings (id, video_id, scene_index, start_time_ms, end_time_ms, embedding, thumbnail) VALUES (1, 1, 0, 0, 1000, ?, NULL)",
+            (q.tobytes(),),
+        )
+        conn.commit()
+
+    scoutdb.upgrade_database(db_null, backup=False)
+    with sqlite3.connect(str(db_null)) as conn:
+        assert conn.execute("SELECT status FROM processed_videos WHERE id = 1").fetchone()[0] == "completed"
+        assert conn.execute("SELECT value FROM db_metadata WHERE key = 'embeddings_normalized'").fetchone()[0] == "1"
+
+    EMBEDDING_CACHE.clear()
+    hits = search(q, SearchOptions(databases=[str(db_null)], top_k=5, include_thumbnails=False))
+    assert len(hits) == 1
+    assert hits[0].video_path == "D:/NullStatus/ep1.mkv"
+
+
+def test_existing_v4_self_heals_null_status_and_unnormalized_embeddings_once(tmp_path: Path):
+    q = np.zeros(16, dtype=np.float32)
+    q[0] = 1.0
+    ortho = np.zeros(16, dtype=np.float32)
+    ortho[1] = 1.0
+    v_raw = (0.25 * q + np.sqrt(1.0 - 0.0625) * ortho) * 10.0
+
+    db_file = tmp_path / "early_v4.scoutdb"
+    with sqlite3.connect(str(db_file)) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE db_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE media_roots (root_path TEXT PRIMARY KEY, added_at TEXT NOT NULL);
+            CREATE TABLE preprocessing_configs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                model_id TEXT NOT NULL,
+                detector TEXT NOT NULL DEFAULT 'unknown',
+                sampling_strategy TEXT NOT NULL DEFAULT 'unknown',
+                sampling_config TEXT NOT NULL DEFAULT '{}'
+            );
+            CREATE TABLE processed_videos (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                filepath TEXT UNIQUE NOT NULL,
+                modified_at REAL NOT NULL,
+                status TEXT,
+                scene_count INTEGER NOT NULL DEFAULT 0,
+                config_id INTEGER,
+                file_size INTEGER,
+                content_fingerprint TEXT,
+                duration_ms INTEGER,
+                fps REAL,
+                width INTEGER,
+                height INTEGER
+            );
+            CREATE TABLE video_embeddings (
+                video_id INTEGER PRIMARY KEY,
+                scene_count INTEGER NOT NULL,
+                vector_count INTEGER NOT NULL,
+                dim INTEGER NOT NULL,
+                dtype TEXT NOT NULL DEFAULT 'float32',
+                embeddings BLOB NOT NULL,
+                scene_map BLOB
+            );
+            CREATE TABLE scenes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                video_id INTEGER NOT NULL,
+                scene_index INTEGER NOT NULL,
+                start_time_ms INTEGER NOT NULL,
+                end_time_ms INTEGER NOT NULL
+            );
+            CREATE TABLE scene_thumbnails (
+                scene_id INTEGER PRIMARY KEY,
+                thumbnail BLOB NOT NULL
+            );
+            PRAGMA user_version = 4;
+            """
+        )
+        conn.execute("INSERT INTO processed_videos (id, filepath, modified_at, status, scene_count) VALUES (1, 'D:/Early/ep1.mkv', 1.0, NULL, 1)")
+        conn.execute("INSERT INTO scenes (id, video_id, scene_index, start_time_ms, end_time_ms) VALUES (1, 1, 0, 0, 1000)")
+        conn.execute(
+            "INSERT INTO video_embeddings (video_id, scene_count, vector_count, dim, dtype, embeddings, scene_map) VALUES (1, 1, 1, 16, 'float32', ?, NULL)",
+            (np.ascontiguousarray(v_raw, dtype=np.float32).tobytes(),),
+        )
+        conn.commit()
+
+    inspected = scoutdb.inspect_database_schema(db_file)
+    assert inspected["status"] == "ready"
+    assert inspected["needs_self_heal"] is True
+
+    scoutdb.open_database(db_file)
+    with sqlite3.connect(str(db_file)) as conn:
+        assert conn.execute("SELECT status FROM processed_videos WHERE id = 1").fetchone()[0] == "completed"
+        assert conn.execute("SELECT value FROM db_metadata WHERE key = 'embeddings_normalized'").fetchone()[0] == "1"
+        blob = conn.execute("SELECT embeddings FROM video_embeddings WHERE video_id = 1").fetchone()[0]
+        assert float(np.linalg.norm(np.frombuffer(blob, dtype=np.float32))) == pytest.approx(1.0, abs=1e-5)
+
+    inspected_after = scoutdb.inspect_database_schema(db_file)
+    assert inspected_after["needs_self_heal"] is False
+
+    EMBEDDING_CACHE.clear()
+    hits = search(q, SearchOptions(databases=[str(db_file)], top_k=5, include_thumbnails=False))
+    assert len(hits) == 1
+    assert hits[0].score == pytest.approx(0.25, abs=1e-4)
+
+
+def test_cross_db_duplicate_video_scene_deduplicated_and_extract_unit_sanitizes_nan(tmp_path: Path):
+    from amverge.core.scenescout.pooling import extract_unit_vector
+
+    q = _unit_vec(21, dim=8)
+    v_strong = (0.9 * q + 0.1 * _unit_vec(22, dim=8))
+    v_strong = v_strong / np.linalg.norm(v_strong)
+    v_weaker = (0.6 * q + 0.8 * _unit_vec(23, dim=8))
+    v_weaker = v_weaker / np.linalg.norm(v_weaker)
+
+    db1 = scoutdb.create_database("dup1", root=tmp_path)
+    db2 = scoutdb.create_database("dup2", root=tmp_path)
+    vid1 = scoutdb.upsert_video(db1, "D:/Shared/ep01.mkv", 1.0, status="completed")
+    scoutdb.insert_video_scenes(db1, vid1, [(0, 1000)], v_weaker.reshape(1, -1))
+    vid2 = scoutdb.upsert_video(db2, "D:/Shared/ep01.mkv", 1.0, status="completed")
+    scoutdb.insert_video_scenes(db2, vid2, [(0, 1000)], v_strong.reshape(1, -1))
+
+    EMBEDDING_CACHE.clear()
+    hits_plain = search(q, SearchOptions(databases=[str(db1), str(db2)], top_k=5, include_thumbnails=False, hide_similar=False))
+    assert len(hits_plain) == 1
+    assert hits_plain[0].database == "dup2"
+
+    hits_dedup = search(q, SearchOptions(databases=[str(db1), str(db2)], top_k=5, include_thumbnails=False, hide_similar=True))
+    assert len(hits_dedup) == 1
+    assert hits_dedup[0].database == "dup2"
+
+    bad_blob = np.array([[np.nan, 3.0, 4.0, np.inf], [0.0, 0.0, 0.0, 0.0]], dtype=np.float32).tobytes()
+    u0 = extract_unit_vector(bad_blob, "float32", 2, 4, 0)
+    u1 = extract_unit_vector(bad_blob, "float32", 2, 4, 1)
+    assert np.all(np.isfinite(u0))
+    assert float(np.linalg.norm(u0)) == pytest.approx(1.0, abs=1e-5)
+    assert np.all(u1 == 0.0)

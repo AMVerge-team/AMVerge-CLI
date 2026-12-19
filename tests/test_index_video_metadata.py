@@ -30,18 +30,22 @@ class _FakeEmbedder:
 
     def __init__(self, *, device=None, max_patches=256, batch_size=16, **_kwargs):
         self.added = 0
+        self.abandoned = False
 
     def add_scene(self, *_args, **_kwargs):
         self.added += 1
 
     def abandon(self):
-        pass
+        self.abandoned = True
 
-    def finish(self, n_scenes, on_progress):
+    def finish(self, n_scenes, on_progress, on_chunk=None):
         on_progress(n_scenes, n_scenes)
         vecs = np.zeros((n_scenes, 8), dtype=np.float32)
         vecs[np.arange(n_scenes), np.arange(n_scenes) % 8] = 1.0
-        return vecs, np.arange(n_scenes, dtype=np.uint32), [b"thumb"] * n_scenes
+        thumbs = [b"thumb"] * n_scenes
+        if on_chunk is not None:
+            on_chunk(0, n_scenes, vecs, np.arange(n_scenes, dtype=np.uint32), thumbs)
+        return vecs, np.arange(n_scenes, dtype=np.uint32), thumbs
 
 
 @pytest.fixture

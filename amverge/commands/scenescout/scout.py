@@ -342,6 +342,7 @@ def add(
     queue_item_id: Optional[int] = typer.Option(None, "--queue-item-id", hidden=True),
     source_folder: Optional[str] = typer.Option(None, "--source-folder", hidden=True),
     quality: str = typer.Option("balanced", "--quality", help="Indexing quality preset: instant, fast, balanced, or thorough"),
+    append: bool = typer.Option(False, "--append", help="Append only new pre-cut scenes using the database's existing preset"),
     as_json: bool = typer.Option(False, "--json", help="Emit progress and result as JSON lines"),
 ) -> None:
     """Index a video into a database.
@@ -417,6 +418,7 @@ def add(
             indexing_quality=quality,
             queue_item_id=queue_item_id,
             source_folder=source_folder,
+            append=append,
         )
     except (NotImplementedError, SceneScoutModelUnavailable) as exc:
         if as_json:
@@ -438,7 +440,12 @@ def search(
     database: list[str] = typer.Option([], "--db", help="Database to search (repeatable)"),
     video: list[str] = typer.Option([], "--video", help="Filter search to specific video filepath(s)"),
     exclude_video: list[str] = typer.Option([], "--exclude-video", help="Exclude specific video filepath(s) from search"),
-    image: Optional[Path] = typer.Option(None, "--image", help="Search by reference image instead"),
+    image: Optional[Path] = typer.Option(
+        None, "--image", help="Reference image to search with (can be combined with a text query)"
+    ),
+    text_weight: float = typer.Option(
+        0.5, "--text-weight", min=0.0, max=1.0, help="Balance between text (1.0) and image (0.0) when both are provided"
+    ),
     root: Optional[Path] = typer.Option(None, "--root", help="Scene Scout storage folder"),
     top_k: int = typer.Option(24, "--top-k", help="Maximum results"),
     threshold: float = typer.Option(-1.0, "--threshold", help="Minimum score, -1 disables"),
@@ -456,6 +463,7 @@ def search(
     include_unclear: bool = typer.Option(False, "--include-unclear", help="Keep scenes with unreadable motion"),
     skip_edges_ms: int = typer.Option(0, "--skip-edges-ms", help="Leave out scenes this close to their video's start or end"),
     hide_similar: bool = typer.Option(False, "--hide-similar", help="Hide repeated duplicate scenes and backfill up to top-k"),
+    similar_threshold: float = typer.Option(0.90, "--similar-threshold", min=0.50, max=0.99, help="Cosine cutoff for --hide-similar"),
     as_json: bool = typer.Option(False, "--json", help="Output as JSON"),
 ) -> None:
     """Search indexed scenes by description, reference image, or a clip to continue."""
@@ -466,7 +474,8 @@ def search(
     from ...core.scenescout.types import SearchOptions
     from ...core.infra.ipc import log
 
-    if not query and not image and not flow_from:
+    clean_query = (query or "").strip()
+    if not clean_query and not image and not flow_from:
         fail("Give a search query, --image, or --flow-from")
         raise typer.Exit(1)
     unknown = [s for s in start_subject if s not in SUBJECT_TAGS]
@@ -485,7 +494,14 @@ def search(
         raise typer.Exit(1)
 
     started = time.perf_counter()
-    focus = query if query else (f"image={Path(image).name}" if image else "")
+    if image and clean_query:
+        focus = f"{clean_query} + image={Path(image).name} (text_weight={text_weight:.2f})"
+    elif clean_query:
+        focus = clean_query
+    elif image:
+        focus = f"image={Path(image).name}"
+    else:
+        focus = ""
     if flow_from:
         focus = f"{focus} flow-from={Path(flow_from).name}".strip()
     log(
@@ -506,18 +522,21 @@ def search(
         include_unclear=include_unclear,
         skip_edges_ms=max(0, skip_edges_ms),
         hide_similar=hide_similar,
+        similar_threshold=similar_threshold,
     )
 
     flow_tags = None
     try:
         if flow_from:
             hits, flow_tags = scoutsearch.search_flow(
-                str(flow_from), options, text=query, start_ms=flow_start_ms, end_ms=flow_end_ms
+                str(flow_from), options, text=clean_query or None, start_ms=flow_start_ms, end_ms=flow_end_ms
             )
+        elif image and clean_query:
+            hits = scoutsearch.search_hybrid(clean_query, str(image), options, text_weight=text_weight)
         elif image:
             hits = scoutsearch.search_image(str(image), options)
         else:
-            hits = scoutsearch.search_text(query or "", options)
+            hits = scoutsearch.search_text(clean_query, options)
     except Exception as exc:
         log(f"[diag] scene scout search error: {type(exc).__name__}: {exc}")
         if as_json:
@@ -635,10 +654,11 @@ def daemon(
     root: Optional[Path] = typer.Option(None, "--root", help="Scene Scout storage folder"),
     device: Optional[str] = typer.Option(None, "--device", help="auto, cuda, xpu, mps or cpu"),
     idle_seconds: int = typer.Option(300, "--idle-seconds", help="Idle seconds before model standby"),
+    prewarm_standby: bool = typer.Option(False, "--prewarm-standby", help="Load weights into CPU standby on startup"),
 ) -> None:
     from .daemon import run_daemon
 
-    run_daemon(root=root, device=device, idle_seconds=idle_seconds)
+    run_daemon(root=root, device=device, idle_seconds=idle_seconds, prewarm_standby=prewarm_standby)
 
 
 @scout.command("motion")

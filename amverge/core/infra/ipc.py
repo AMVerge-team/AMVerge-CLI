@@ -48,15 +48,26 @@ def emit_event(line: str) -> None:
 
 
 def log(message: str) -> None:
-    """Write a log message to stderr. Silently ignores errors.
+    """Write a log message to stderr. Ignores closed pipe errors safely.
 
     Args:
         message: Arbitrary string to log.
     """
     try:
-        print(str(message), file=sys.stderr, flush=True)
-    except Exception:
+        with _lock:
+            print(str(message), file=sys.stderr, flush=True)
+    except (BrokenPipeError, ValueError, OSError):
         pass
+
+
+def log_warn(scope: str, message: str) -> None:
+    """Write a scoped warning message to stderr."""
+    log(f"[WARN] [{scope}] {message}")
+
+
+def log_error(scope: str, message: str) -> None:
+    """Write a scoped error message to stderr."""
+    log(f"[ERROR] [{scope}] {message}")
 
 
 def check_if_path_exists(path_str: str) -> bool:
