@@ -242,6 +242,29 @@ class CcipEmbedder:
 DINO_REID_MODEL_ID = "AARecords/AAR-AnimeReID"
 
 
+def _load_dino_reid_pretrained(
+    model_id: str,
+    processor_cls: Any,
+    model_cls: Any,
+) -> tuple[Any, Any]:
+    """Load DINOv2 processor and model offline-first, checking ``backbone`` then root."""
+    attempts = (
+        {"local_files_only": True, "subfolder": "backbone"},
+        {"local_files_only": True},
+        {"local_files_only": False, "subfolder": "backbone"},
+        {"local_files_only": False},
+    )
+    for i, kwargs in enumerate(attempts):
+        try:
+            processor = processor_cls.from_pretrained(model_id, **kwargs)
+            model = model_cls.from_pretrained(model_id, **kwargs)
+            return processor, model
+        except Exception:
+            if i == len(attempts) - 1:
+                raise
+    raise AssertionError("unreachable")
+
+
 class DinoReIdEmbedder:
     """Optional DINOv2 character ReID embedder (`AARecords/AAR-AnimeReID`, Apache 2.0).
 
@@ -295,12 +318,9 @@ class DinoReIdEmbedder:
         self._dtype = torch.float16 if device in ("cuda", "mps") else torch.float32
 
         # AAR-AnimeReID stores the DINOv2 backbone under the `backbone` subfolder on HuggingFace.
-        try:
-            self.processor = AutoImageProcessor.from_pretrained(model_id, subfolder="backbone")
-            self.model = AutoModel.from_pretrained(model_id, subfolder="backbone")
-        except Exception:
-            self.processor = AutoImageProcessor.from_pretrained(model_id)
-            self.model = AutoModel.from_pretrained(model_id)
+        self.processor, self.model = _load_dino_reid_pretrained(
+            model_id, AutoImageProcessor, AutoModel
+        )
 
         self.model.to(device=self.device, dtype=self._dtype).eval()
 

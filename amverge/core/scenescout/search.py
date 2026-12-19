@@ -26,6 +26,8 @@ from .pooling import (
     extract_unit_vector,
     frame_fingerprint_similarity,
     frame_similarity_cutoff,
+    l2_normalize_rows,
+    normalize_blob_if_needed,
     reduce_maxsim,
     select_opening_indices,
     winning_row_for_scene,
@@ -96,7 +98,7 @@ def _load_db_videos(db_path: Path) -> list[CachedVideoEmbeddings]:
                    ve.dim, ve.dtype, ve.embeddings, ve.scene_map
             FROM video_embeddings ve
             JOIN processed_videos v ON v.id = ve.video_id
-            WHERE v.status IN ('completed', 'indexing')
+            WHERE COALESCE(NULLIF(TRIM(v.status), ''), 'completed') IN ('completed', 'indexing')
             ORDER BY v.id ASC
             """
         ).fetchall()
@@ -109,8 +111,16 @@ def _load_db_videos(db_path: Path) -> list[CachedVideoEmbeddings]:
         if len(blob) != int(vector_count) * int(dim) * itemsize:
             continue
         smap_bytes = bytes(scene_map) if scene_map is not None else None
-        if smap_bytes is not None and len(smap_bytes) != int(vector_count) * 4:
-            continue
+        if smap_bytes is None:
+            if int(vector_count) != int(scene_count):
+                continue
+        else:
+            if len(smap_bytes) != int(vector_count) * 4:
+                continue
+            smap_arr = np.frombuffer(smap_bytes, dtype=np.uint32)
+            if smap_arr.size > 0 and int(smap_arr.max()) >= int(scene_count):
+                continue
+        norm_blob = bytes(normalize_blob_if_needed(blob, int(vector_count), int(dim), str(dtype)))
         out.append(
             CachedVideoEmbeddings(
                 video_id=int(vid),
@@ -121,7 +131,7 @@ def _load_db_videos(db_path: Path) -> list[CachedVideoEmbeddings]:
                 vector_count=int(vector_count),
                 dim=int(dim),
                 dtype=str(dtype),
-                blob=bytes(blob),
+                blob=norm_blob,
                 scene_map=smap_bytes,
             )
         )
@@ -215,7 +225,8 @@ def _score_db_v4(
     if not videos:
         return []
 
-    q_dim = int(query.shape[0])
+    q = l2_normalize_rows(np.asarray(query, dtype=np.float32).reshape(1, -1)).reshape(-1)
+    q_dim = int(q.shape[0])
     include_set = {_norm_raw(p) for p in options.video_paths} if options.video_paths else None
     exclude_set = {_norm_raw(p) for p in options.exclude_video_paths} if options.exclude_video_paths else None
     excluded = options.exclude_range
@@ -248,19 +259,19 @@ def _score_db_v4(
             if options.match_opening_only and ep.scene_map is not None:
                 sel = select_opening_indices(ep.scene_count, ep.scene_map)
                 if sel is None:
-                    raw_scores = (mat if mat.dtype == np.float32 else mat.astype(np.float32)) @ query
+                    raw_scores = (mat if mat.dtype == np.float32 else mat.astype(np.float32)) @ q
                     scores = reduce_maxsim(raw_scores, ep.scene_count, ep.scene_map)
                 else:
                     scene_ids, first_rows = sel
                     open_mat = mat[first_rows]
-                    open_scores = (open_mat if open_mat.dtype == np.float32 else open_mat.astype(np.float32)) @ query
+                    open_scores = (open_mat if open_mat.dtype == np.float32 else open_mat.astype(np.float32)) @ q
                     scores = np.full(ep.scene_count, -np.inf, dtype=np.float32)
                     scores[scene_ids] = open_scores
                     if options.hide_similar:
                         open_row_for_scene = np.zeros(ep.scene_count, dtype=np.int64)
                         open_row_for_scene[scene_ids] = first_rows
             else:
-                raw_scores = (mat if mat.dtype == np.float32 else mat.astype(np.float32)) @ query
+                raw_scores = (mat if mat.dtype == np.float32 else mat.astype(np.float32)) @ q
                 scores = reduce_maxsim(raw_scores, ep.scene_count, ep.scene_map)
 
             if keep_mask is not None:
@@ -373,10 +384,15 @@ def _dedupe_similar_candidates(
     accepted_vecs = np.empty((top_k, q_dim), dtype=np.float32)
     n_acc = 0
     chosen: list[_SearchCandidate] = []
+    seen: set[tuple[str, int]] = set()
     ro_conns: dict[Path, Any] = {}
     stat_cache: dict[Path, tuple[int, int]] = {}
     try:
         for cand in candidates:
+            key = (cand.ep.norm_filepath, cand.scene_index)
+            if key in seen:
+                continue
+            seen.add(key)
             vec = extract_unit_vector(
                 cand.ep.blob,
                 cand.ep.dtype,
@@ -518,7 +534,16 @@ def _finalize_candidates(
             options.similar_threshold,
         )
     else:
-        chosen = candidates[: options.top_k]
+        seen: set[tuple[str, int]] = set()
+        chosen = []
+        for cand in candidates:
+            key = (cand.ep.norm_filepath, cand.scene_index)
+            if key in seen:
+                continue
+            seen.add(key)
+            chosen.append(cand)
+            if len(chosen) >= options.top_k:
+                break
 
     return _hydrate_candidates(chosen, options)
 
@@ -533,14 +558,15 @@ def search(
     if options.top_k <= 0:
         return []
 
+    q = l2_normalize_rows(np.asarray(query, dtype=np.float32).reshape(1, -1)).reshape(-1)
     candidates: list[_SearchCandidate] = []
     for database in options.databases:
         path = Path(database)
         if path.is_file():
             scoutdb.ensure_v4_ready(path)
-            candidates.extend(_score_db_v4(query, path, options, score_kind=score_kind))
+            candidates.extend(_score_db_v4(q, path, options, score_kind=score_kind))
 
-    return _finalize_candidates(candidates, int(query.shape[0]), options)
+    return _finalize_candidates(candidates, int(q.shape[0]), options)
 
 
 def _soft_zscore(scores: np.ndarray, mu: float, std: float) -> np.ndarray:
@@ -559,8 +585,8 @@ def search_hybrid_vectors(
     if options.top_k <= 0:
         return []
 
-    q_text = np.asarray(text_query, dtype=np.float32).reshape(-1)
-    q_img = np.asarray(image_query, dtype=np.float32).reshape(-1)
+    q_text = l2_normalize_rows(np.asarray(text_query, dtype=np.float32).reshape(1, -1)).reshape(-1)
+    q_img = l2_normalize_rows(np.asarray(image_query, dtype=np.float32).reshape(1, -1)).reshape(-1)
     if q_text.shape[0] != q_img.shape[0]:
         raise ValueError("Text and image query embeddings must share the same dimension.")
 
@@ -666,10 +692,9 @@ def search_hybrid_vectors(
         z_i = _soft_zscore(i_scores, mu_i, std_i)
         z_fused = w_t * z_t + w_i * z_i
         fused_scores = 1.0 / (1.0 + np.exp(-np.clip(z_fused, -30.0, 30.0)))
+        fused_scores[~(np.isfinite(t_scores) & np.isfinite(i_scores))] = -np.inf
         if keep_mask is not None:
             fused_scores[~keep_mask] = -np.inf
-        else:
-            fused_scores[~(np.isfinite(t_scores) & np.isfinite(i_scores))] = -np.inf
 
         if options.similarity_threshold >= 0:
             picks = np.flatnonzero(fused_scores >= options.similarity_threshold)
