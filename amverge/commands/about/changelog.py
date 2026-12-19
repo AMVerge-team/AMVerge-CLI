@@ -7,6 +7,19 @@ from ...ui import banner, console
 
 
 _CLI_ENTRIES = [
+    ("v1.6.0", [
+        "Anime character recognition (amverge characters): detect and group characters across episodes, with Camie Tagger v2 auto-naming",
+        "Character matching uses k-reciprocal reranking, frontal-face gating, DINOv2 embeddings, and head-and-shoulders portrait framing",
+        "Character scans: sequential PyAV decode with GPU decoding when available, batched inference, capped CPU threads, head-only fast mode, and live per-scene progress over --ipc",
+        "AI vocal and voiceline isolation (amverge vocals extract): UVR-MDX-NET-Voc_FT ONNX with MP3/WAV export, [start, end] range slicing, and live IPC progress",
+        "Scene Scout: the daemon serves searches concurrently while a queue indexes, flushing incremental scene embeddings so new scenes are findable before the video finishes",
+        "Scene Scout: hybrid reference-image search wired into the CLI and daemon with reference image caching",
+        "Scene Scout: standby prewarm mode, local-first model loading that checks for files before contacting Hugging Face, and downloading_model progress only when the snapshot is not cached",
+        "Scene Scout: fixed stdin pipe reads stalling background DLL imports, and blank or whitespace status rows now count as completed",
+        "Export: --exact-name for single-file exports",
+        "Traceable error-origin logging across the CLI with silent catches removed",
+        "amverge models: --vocals and --characters support, modularized shared model helpers, and polished amverge[characters] PyPI docs and examples",
+    ]),
     ("v1.5.5", [
         "Scene Scout: synced v4 index_queue schema (ensure_queue_columns, status/position index) and atomic completion cleanup",
         "Scene Scout: emit distinct downloading_model progress stage only when the SigLIP 2 snapshot is not cached locally",
