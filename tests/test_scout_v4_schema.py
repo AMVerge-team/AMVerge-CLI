@@ -89,6 +89,26 @@ def test_forward_compat_guard_rejects_newer_schema(tmp_path: Path):
         assert conn.execute("PRAGMA user_version").fetchone()[0] == 9
 
 
+def test_unrelated_sqlite_with_generic_scenes_table_is_rejected(tmp_path: Path):
+    db_file = tmp_path / "unrelated.db"
+    with sqlite3.connect(str(db_file)) as conn:
+        conn.execute("CREATE TABLE scenes (id INTEGER PRIMARY KEY, name TEXT)")
+        conn.execute("INSERT INTO scenes (name) VALUES ('Act 1')")
+        conn.commit()
+
+    assert scoutdb.inspect_database_schema(db_file)["status"] == "invalid"
+    assert scoutdb.is_valid_database(db_file) is False
+
+    with pytest.raises(ValueError, match="not a valid Scene Scout database"):
+        scoutdb.upgrade_database(db_file, backup=False)
+
+    # File must remain untouched
+    with sqlite3.connect(str(db_file)) as conn:
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        assert tables == {"scenes"}
+        assert conn.execute("SELECT name FROM scenes").fetchone()[0] == "Act 1"
+
+
 def test_v3_to_v4_migration_preserves_scenes_thumbnails_and_scene_motion_fk(tmp_path: Path):
     db_file = tmp_path / "legacy_v3.scoutdb"
     q = _unit_vec(10)

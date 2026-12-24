@@ -20,6 +20,7 @@ from .db_migrations import (
     create_v3_backup,
     ensure_v4_ready,
     inspect_database_schema,
+    is_legit_scene_scout_schema,
     migrate_database,
     run_incremental_vacuum,
     upgrade_database,
@@ -96,7 +97,8 @@ def is_valid_database(path: str | Path) -> bool:
     try:
         with connect_ro(p) as conn:
             tables = _table_names(conn)
-            return bool(tables.intersection({"processed_videos", "scenes", "scene_embeddings", "image_embeddings"}))
+            uv = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            return is_legit_scene_scout_schema(conn, tables, uv)
     except Exception:
         return False
 
