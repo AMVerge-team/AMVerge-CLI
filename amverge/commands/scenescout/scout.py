@@ -16,7 +16,7 @@ import json
 import sys
 import time
 from pathlib import Path
-from typing import Optional
+from typing import NoReturn, Optional
 
 import typer
 
@@ -67,6 +67,31 @@ def _emit(payload: object, as_json: bool) -> None:
     """JSON goes to stdout verbatim, so the app can parse it without stripping."""
     if as_json:
         print(json.dumps(payload, indent=None, separators=(",", ":")))
+
+
+def _fail_cli(msg: str, as_json: bool, *, extra: Optional[dict] = None) -> NoReturn:
+    if as_json:
+        payload = dict(extra or {})
+        payload["error"] = msg
+        _emit(payload, True)
+        raise typer.Exit(1)
+    fail(msg)
+    raise typer.Exit(1)
+
+
+def _resolve_db_path_cli(
+    database: str,
+    root: Optional[Path],
+    as_json: bool,
+    *,
+    extra: Optional[dict] = None,
+) -> Path:
+    from ...core.scenescout.paths import db_path
+
+    try:
+        return db_path(database, root)
+    except ValueError as exc:
+        _fail_cli(str(exc), as_json, extra=extra)
 
 
 @scout.command("databases")
@@ -123,7 +148,10 @@ def create(
     """Create an empty database."""
     from ...core.scenescout import db as scoutdb
 
-    path = scoutdb.create_database(name, root)
+    try:
+        path = scoutdb.create_database(name, root)
+    except ValueError as exc:
+        _fail_cli(str(exc), as_json, extra={"name": name})
     info = scoutdb.database_info(path)
 
     if as_json:
@@ -144,7 +172,10 @@ def delete(
     """Delete a database and everything indexed into it."""
     from ...core.scenescout import db as scoutdb
 
-    removed = scoutdb.delete_database(name, root)
+    try:
+        removed = scoutdb.delete_database(name, root)
+    except ValueError as exc:
+        _fail_cli(str(exc), as_json, extra={"deleted": False, "name": name})
 
     if as_json:
         _emit({"deleted": removed, "name": name}, True)
@@ -166,9 +197,8 @@ def info(
 ) -> None:
     """Stats for one database, including one saved outside the storage folder."""
     from ...core.scenescout import db as scoutdb
-    from ...core.scenescout.paths import db_path
 
-    path = db_path(database, root)
+    path = _resolve_db_path_cli(database, root, as_json)
     if not path.is_file():
         if as_json:
             _emit({"error": "database not found", "path": str(path)}, True)
@@ -203,9 +233,8 @@ def open_db(
     as_json: bool = typer.Option(False, "--json", help="Output as JSON"),
 ) -> None:
     from ...core.scenescout import db as scoutdb
-    from ...core.scenescout.paths import db_path
 
-    resolved = db_path(path, root)
+    resolved = _resolve_db_path_cli(path, root, as_json)
     if not resolved.is_file():
         if as_json:
             _emit({"error": f"Database file not found: {resolved}", "path": str(resolved)}, True)
@@ -234,9 +263,8 @@ def videos(
 ) -> None:
     """List the videos indexed into a database."""
     from ...core.scenescout import db as scoutdb
-    from ...core.scenescout.paths import db_path
 
-    path = db_path(database, root)
+    path = _resolve_db_path_cli(database, root, as_json, extra={"videos": []})
     if not path.is_file():
         if as_json:
             _emit({"videos": [], "error": "database not found"}, True)
@@ -276,7 +304,6 @@ def delete_video(
     as_json: bool = typer.Option(False, "--json", help="Output as JSON"),
 ) -> None:
     from ...core.scenescout import db as scoutdb
-    from ...core.scenescout.paths import db_path
 
     if id is None and not video and video_identifier is not None:
         if video_identifier.isdigit():
@@ -284,7 +311,7 @@ def delete_video(
         else:
             video = video_identifier
 
-    path = db_path(database, root)
+    path = _resolve_db_path_cli(database, root, as_json, extra={"deleted": False})
     if not path.is_file():
         if as_json:
             _emit({"deleted": False, "error": f"database not found at {path}"}, True)
@@ -358,10 +385,9 @@ def add(
     from ...core.scenescout import db as scoutdb
     from ...core.scenescout import indexing
     from ...core.scenescout.embedding import SceneScoutModelUnavailable
-    from ...core.scenescout.paths import db_path
     from ...core.infra.ipc import log
 
-    path = db_path(database, root)
+    path = _resolve_db_path_cli(database, root, as_json)
     if not path.is_file() and root is None:
         scoutdb.create_database(database, root)
 
@@ -470,7 +496,7 @@ def search(
     from ...core.scenescout import search as scoutsearch
     from ...core.scenescout.embedding import SceneScoutModelUnavailable
     from ...core.scenescout.motion import SUBJECT_TAGS
-    from ...core.scenescout.paths import db_path, list_db_paths
+    from ...core.scenescout.paths import list_db_paths
     from ...core.scenescout.types import SearchOptions
     from ...core.infra.ipc import log
 
@@ -483,9 +509,11 @@ def search(
         fail(f"Unknown --start-subject {unknown}; use one of {', '.join(SUBJECT_TAGS)}")
         raise typer.Exit(1)
 
-    targets = [str(db_path(name, root)) for name in database] if database else [
-        str(p) for p in list_db_paths(root)
-    ]
+    targets = (
+        [str(_resolve_db_path_cli(name, root, as_json, extra={"results": []})) for name in database]
+        if database
+        else [str(p) for p in list_db_paths(root)]
+    )
     if not targets:
         if as_json:
             _emit({"results": [], "error": "no databases"}, True)
@@ -669,10 +697,9 @@ def motion_cmd(
 ) -> None:
     """Measure start/end motion for indexed scenes that lack it (no model needed)."""
     from ...core.scenescout import indexing
-    from ...core.scenescout.paths import db_path
     from ...core.infra.ipc import log
 
-    path = db_path(database, root)
+    path = _resolve_db_path_cli(database, root, as_json)
     if not path.is_file():
         if as_json:
             _emit({"error": f"database not found at {path}"}, True)
@@ -739,10 +766,9 @@ def generate_thumbnails_cmd(
     as_json: bool = typer.Option(False, "--json", help="Emit progress and result as JSON lines"),
 ) -> None:
     from ...core.scenescout import indexing
-    from ...core.scenescout.paths import db_path
     from ...core.infra.ipc import log
 
-    path = db_path(database, root)
+    path = _resolve_db_path_cli(database, root, as_json)
     if not path.is_file():
         fail(f"Database does not exist: {path}")
         raise typer.Exit(1)
@@ -774,9 +800,8 @@ def relink_cmd(
 ) -> None:
     """Relink missing video files in a database using stored media roots and fingerprints."""
     from ...core.scenescout import db as scoutdb
-    from ...core.scenescout.paths import db_path
 
-    path = db_path(database, root)
+    path = _resolve_db_path_cli(database, root, as_json)
     if not path.is_file():
         if as_json:
             _emit({"error": f"database not found at {path}"}, True)
@@ -806,9 +831,8 @@ def upgrade_cmd(
 ) -> None:
     """Upgrade a pre-v4 Scene Scout database to schema v4."""
     from ...core.scenescout import db as scoutdb
-    from ...core.scenescout.paths import db_path
 
-    path = db_path(database, root)
+    path = _resolve_db_path_cli(database, root, as_json)
     if not path.is_file():
         if as_json:
             _emit({"error": f"database not found at {path}", "path": str(path)}, True)

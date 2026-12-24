@@ -64,33 +64,56 @@ def sanitize_db_name(name: str) -> str:
     storage root.
     """
     cleaned = _UNSAFE.sub("_", name.strip()).strip("._-")
-    return cleaned[:64] or "database"
+    return cleaned[:64].strip("._-") or "database"
 
 
 SUPPORTED_DB_SUFFIXES = {".scoutdb", ".db", ".scdb", ".sqlite", ".sqlite3"}
+_ALLOWED_SUFFIXES = ", ".join(sorted(SUPPORTED_DB_SUFFIXES))
+
+_WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
+
+
+def has_supported_db_suffix(path: str | Path) -> bool:
+    s = str(path).strip()
+    if not s or s.endswith(("/", "\\")):
+        return False
+    return Path(s).suffix.lower() in SUPPORTED_DB_SUFFIXES
+
+
+def _is_absolute_or_home_path(s: str) -> bool:
+    return s.startswith(("/", "\\", "~/", "~\\")) or bool(_WIN_DRIVE_RE.match(s))
+
+
+def _has_parent_ref(s: str) -> bool:
+    return ".." in re.split(r"[\\/]+", re.sub(r"^[A-Za-z]:", "", s))
 
 
 def looks_like_path(value: str | Path) -> bool:
-    s = str(value)
-    return any(s.lower().endswith(suf) for suf in SUPPORTED_DB_SUFFIXES) or "/" in s or "\\" in s
+    """True when `value` names an explicit file path rather than a database name."""
+    s = str(value).strip()
+    if not s:
+        return False
+    if _is_absolute_or_home_path(s):
+        return True
+    if _has_parent_ref(s):
+        return False
+    return s.startswith(("./", ".\\")) or has_supported_db_suffix(s)
 
 
 def db_path(name: str | Path, root: str | Path | None = None) -> Path:
-    s = str(name)
+    s = str(name).strip()
     if looks_like_path(s):
         path = Path(s).expanduser()
-        if path.is_file():
-            return path.resolve()
-        if path.suffix.lower() not in SUPPORTED_DB_SUFFIXES:
-            path = path.with_suffix(DB_SUFFIX)
-        return path.resolve()
+        if not has_supported_db_suffix(path):
+            raise ValueError(f"Unsupported database path '{name}' (expected one of: {_ALLOWED_SUFFIXES})")
+        resolved = path.resolve()
+        if not has_supported_db_suffix(resolved):
+            raise ValueError(f"Resolved path '{resolved}' is not a supported database file (expected one of: {_ALLOWED_SUFFIXES})")
+        return resolved
     return resolve_root(root) / f"{sanitize_db_name(s)}{DB_SUFFIX}"
 
 
 def resolve_db_path(database: str | Path, root: str | Path | None = None) -> Path:
-    p = Path(database)
-    if p.is_file():
-        return p.resolve()
     return db_path(database, root)
 
 

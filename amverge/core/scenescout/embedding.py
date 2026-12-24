@@ -341,6 +341,11 @@ def _load_heartbeat(
         t.join(timeout=0.5)
 
 
+def _is_model_on_cpu(model) -> bool:
+    param = next(model.parameters(), None)
+    return param is not None and param.device.type == "cpu"
+
+
 def _load(device: str | None = None, *, standby: bool = False):
     """Load and cache the model, processor and resolved device.
 
@@ -355,11 +360,12 @@ def _load(device: str | None = None, *, standby: bool = False):
 
     global _MODEL, _PROCESSOR, _DEVICE, _ACTIVE_LOAD, _LAST_PROGRESS
 
-    with _LOAD_LOCK:
+    # always acquire infer before load to match standby/activate/unload and avoid ab-ba deadlocks
+    with _INFER_LOCK, _LOAD_LOCK:
         if _MODEL is not None and (device is None or device == _DEVICE or resolve_device(device) == _DEVICE):
             from ..infra.hardware import supports_discrete_standby
 
-            if not standby and supports_discrete_standby(_DEVICE) and next(_MODEL.parameters()).device.type == "cpu":
+            if not standby and supports_discrete_standby(_DEVICE) and _is_model_on_cpu(_MODEL):
                 activate_model()
             return _MODEL, _PROCESSOR, _DEVICE
 
@@ -390,7 +396,7 @@ def _load(device: str | None = None, *, standby: bool = False):
             set_active_torch_device(device_str)
 
             if _MODEL is not None and device_str == _DEVICE:
-                if not standby and supports_discrete_standby(_DEVICE) and next(_MODEL.parameters()).device.type == "cpu":
+                if not standby and supports_discrete_standby(_DEVICE) and _is_model_on_cpu(_MODEL):
                     activate_model()
                 _emit_load_progress(100)
                 return _MODEL, _PROCESSOR, _DEVICE
@@ -603,6 +609,7 @@ def embed_text(query: str, *, device: str | None = None, max_patches: int = 256)
                 return_tensors="pt",
                 padding="max_length",
                 max_length=64,
+                truncation=True,
             ).to(device_str)
 
             with torch.inference_mode():
