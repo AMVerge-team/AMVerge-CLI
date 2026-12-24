@@ -168,7 +168,7 @@ class AmvergeVideo:
         if use_cuda is None:
             try:
                 import torch
-                use_cuda = torch.cuda.is_available()
+                use_cuda = bool(torch.cuda.is_available()) and not getattr(getattr(torch, "version", None), "hip", None)
             except ImportError:
                 use_cuda = False
 

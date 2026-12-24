@@ -13,7 +13,7 @@ from ...core.infra.binaries import get_ffmpeg, get_ffprobe
 from ...core.infra.errors import error_payload, log_exception
 from ...core.infra.ipc import emit_progress, emit_event, log
 from ...core.codec.codec_utils import (
-    VALID_CODECS, VALID_AUDIO, VALID_CONTAINERS, VALID_HARDWARE, CODEC_ALIASES,
+    VALID_CODECS, VALID_AUDIO, VALID_CONTAINERS, VALID_HARDWARE, VALID_GPU_BACKENDS, CODEC_ALIASES,
 )
 from ...core.export import export_scenes, ExportJob, ExportSettings
 from ...core.export import params as xparams
@@ -87,6 +87,7 @@ def export(
     audio: str = typer.Option("copy", "--audio", help="copy · aac · aac_320 · pcm16 · pcm24 · flac · alac · opus · mp3 · none"),
     container: str = typer.Option("mp4", "--container", help="mp4 · mov · avi (avi: copy only)"),
     hardware: str = typer.Option("auto", "--hardware", help="auto · gpu · cpu"),
+    gpu_backend: str = typer.Option("auto", "--gpu-backend", help="auto · nvidia · amd · intel · videotoolbox · vaapi"),
     workers: int = typer.Option(1, "--workers", help="Parallel clip exports"),
     exact_copy: bool = typer.Option(False, "--exact-copy", help="With --codec copy and no --merge: re-encode scenes a copy cannot cut exactly, in the source's codec"),
     exact_name: bool = typer.Option(False, "--exact-name", help="Keep exact --name without appending _0000 for single-clip exports"),
@@ -107,6 +108,9 @@ def export(
         raise typer.Exit(1)
     if hardware not in VALID_HARDWARE:
         fail(f"Unknown hardware '{hardware}'. Valid: {', '.join(sorted(VALID_HARDWARE))}")
+        raise typer.Exit(1)
+    if gpu_backend not in VALID_GPU_BACKENDS:
+        fail(f"Unknown gpu-backend '{gpu_backend}'. Valid: {', '.join(sorted(VALID_GPU_BACKENDS))}")
         raise typer.Exit(1)
 
     codec = CODEC_ALIASES.get(codec, codec)
@@ -184,7 +188,7 @@ def export(
     file_stem = name or (video.stem if video else "export")
     settings = ExportSettings(
         codec=codec, audio=audio, container=container,
-        hardware=hardware, merge=merge, workers=max(1, workers),
+        hardware=hardware, gpu_backend=gpu_backend, merge=merge, workers=max(1, workers),
         audio_track=(audio_track if audio_track >= 0 else None),
         audio_language=(audio_language.strip().lower() or None),
         exact_copy=exact_copy,

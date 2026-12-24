@@ -269,8 +269,8 @@ def detect_scenes(
                 "transnetv2_pytorch not installed. Run: pip install amverge[ml]"
             )
 
-        import torch
         from .core.detection.ai_scene_detection import detect_transnet_with_fallback
+        from .core.infra.hardware import detect_hardware_profile
         from .core.detection.nelux_runtime import nelux_available
         from .core.video.scene_utils import scenes_to_objects
         from .core.cutting.smart_cut import run_two_phase_cuts
@@ -313,7 +313,7 @@ def detect_scenes(
 
         raw_scenes = scenes_to_objects(scenes_secs=scenes_secs, scenes_frames=scenes_frames)
 
-        device = "cuda" if torch.cuda.is_available() else "cpu"
+        prof = detect_hardware_profile()
         scenes_out_dir = Path(output_dir) / "scenes"
         scenes_out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -332,7 +332,7 @@ def detect_scenes(
                 phase1_scenes=phase1_scenes,
                 phase2_scenes=phase2_scenes,
                 keyframes=keyframes,
-                use_cuda=(device == "cuda"),
+                use_cuda=prof.is_nvidia,
                 emit_ipc_events=False,
                 on_phase2_start=lambda n: _progress(
                     "segment", 60, f"Phase 2/2: Re-encoding {n}/{total_count} scenes..."

@@ -85,7 +85,7 @@ def backend(
         pref = "cpu" if method.endswith("_cpu") else None
         prof = detect_hardware_profile(pref)
         device = prof.torch_device
-        use_cuda = device == "cuda"
+        use_cuda = prof.is_nvidia
         detector_tag = "transnet"
         detector_name = "run_model_one_pass"
 

@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional
@@ -41,7 +44,42 @@ class CopyContainerError(ValueError):
         )
 
 
-def detect_gpu_encoders(ffmpeg: str) -> set[str]:
+_LISTED_ENCODERS_CACHE: dict[str, set[str]] = {}
+_ENCODER_PROBE_CACHE: dict[tuple[str, str, Optional[str]], bool] = {}
+_VAAPI_DEVICE_CACHE: dict[tuple[str, str], Optional[str]] = {}
+_PROBE_LOCK = threading.Lock()
+_RATE_CACHE: dict[str, Optional[Fraction]] = {}
+_ORIGIN_CACHE: dict[str, Fraction] = {}
+
+
+def clear_gpu_probe_cache() -> None:
+    """clear cached ffmpeg encoder listings and hardware probe results."""
+    _LISTED_ENCODERS_CACHE.clear()
+    _ENCODER_PROBE_CACHE.clear()
+    _VAAPI_DEVICE_CACHE.clear()
+
+
+def find_vaapi_devices() -> list[str]:
+    """return candidate linux drm render nodes for vaapi in probe order."""
+    override = os.environ.get("AMVERGE_VAAPI_DEVICE", "").strip()
+    if override:
+        return [override]
+    dri = Path("/dev/dri")
+    if not dri.is_dir():
+        return []
+    return [str(p) for p in sorted(dri.glob("renderD*"))]
+
+
+def find_vaapi_device() -> Optional[str]:
+    """return the first candidate linux drm render node for vaapi, or none."""
+    devices = find_vaapi_devices()
+    return devices[0] if devices else None
+
+
+def _list_ffmpeg_encoders(ffmpeg: str) -> set[str]:
+    cached = _LISTED_ENCODERS_CACHE.get(ffmpeg)
+    if cached is not None:
+        return set(cached)
     try:
         r = subprocess.run(
             [ffmpeg, "-hide_banner", "-encoders"],
@@ -54,26 +92,92 @@ def detect_gpu_encoders(ffmpeg: str) -> set[str]:
         )
     except Exception:
         return set()
-    out = r.stdout or ""
-    candidates = (
-        "h264_nvenc",
-        "hevc_nvenc",
-        "av1_nvenc",
-        "h264_amf",
-        "hevc_amf",
-        "av1_amf",
-        "h264_qsv",
-        "hevc_qsv",
-        "av1_qsv",
-    )
-    return {enc for enc in candidates if enc in out}
+    found: set[str] = set()
+    for line in (r.stdout or "").splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0].startswith("V") and parts[1] in params.ALL_GPU_ENCODERS:
+            found.add(parts[1])
+    _LISTED_ENCODERS_CACHE[ffmpeg] = found
+    return set(found)
+
+
+def _run_encoder_probe(ffmpeg: str, encoder: str, vaapi_device: Optional[str] = None) -> bool:
+    key = (ffmpeg, encoder, vaapi_device)
+    if key in _ENCODER_PROBE_CACHE:
+        return _ENCODER_PROBE_CACHE[key]
+
+    cmd = [ffmpeg, "-nostdin", "-hide_banner", "-v", "error"]
+    if vaapi_device:
+        cmd += ["-vaapi_device", vaapi_device]
+    cmd += ["-f", "lavfi", "-i", "color=black:s=256x256:r=1", "-frames:v", "1"]
+    if vaapi_device:
+        cmd += ["-vf", "format=nv12,hwupload"]
+    elif encoder.endswith("_qsv"):
+        cmd += ["-pix_fmt", "nv12"]
+    cmd += ["-c:v", encoder, "-f", "null", "-"]
+
+    try:
+        r = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        ok = r.returncode == 0
+    except Exception:
+        ok = False
+    _ENCODER_PROBE_CACHE[key] = ok
+    return ok
+
+
+def probe_vaapi_device(ffmpeg: str, encoder: str, vaapi_device: Optional[str] = None) -> Optional[str]:
+    """return the first working vaapi drm render node for encoder, cached per (ffmpeg, encoder)."""
+    if vaapi_device:
+        return vaapi_device if _run_encoder_probe(ffmpeg, encoder, vaapi_device) else None
+    cache_key = (ffmpeg, encoder)
+    if cache_key in _VAAPI_DEVICE_CACHE:
+        return _VAAPI_DEVICE_CACHE[cache_key]
+    for dev in find_vaapi_devices():
+        if _run_encoder_probe(ffmpeg, encoder, dev):
+            _VAAPI_DEVICE_CACHE[cache_key] = dev
+            return dev
+    _VAAPI_DEVICE_CACHE[cache_key] = None
+    return None
+
+
+def probe_hw_encoder(ffmpeg: str, encoder: str, vaapi_device: Optional[str] = None) -> bool:
+    """run a cached 1-frame null encode to verify hardware encoder availability."""
+    if encoder.endswith("_vaapi"):
+        return probe_vaapi_device(ffmpeg, encoder, vaapi_device) is not None
+    return _run_encoder_probe(ffmpeg, encoder, None)
+
+
+def detect_gpu_encoders(ffmpeg: str, *, backends: Optional[tuple[str, ...]] = None) -> set[str]:
+    """return hardware video encoders that are both compiled in and pass a null encode."""
+    with _PROBE_LOCK:
+        listed = _list_ffmpeg_encoders(ffmpeg)
+        if not listed:
+            return set()
+        if backends is not None:
+            allowed = {enc for b in backends for enc, _ in params.GPU_VIDEO_PARAMS.get(b, {}).values()}
+            candidates = sorted(listed & allowed)
+        else:
+            candidates = sorted(listed)
+        if not candidates:
+            return set()
+        if len(candidates) == 1:
+            return {candidates[0]} if probe_hw_encoder(ffmpeg, candidates[0]) else set()
+        with ThreadPoolExecutor(max_workers=min(4, len(candidates))) as pool:
+            results = list(pool.map(lambda enc: (enc, probe_hw_encoder(ffmpeg, enc)), candidates))
+        return {enc for enc, ok in results if ok}
 
 
 _CUDA_CACHED: Optional[bool] = None
 _ROCM_CACHED: Optional[bool] = None
 _AMD_ADAPTER_CACHED: Optional[bool] = None
-_RATE_CACHE: dict[str, Optional[Fraction]] = {}
-_ORIGIN_CACHE: dict[str, Fraction] = {}
 
 
 def _cached_video_rate(path: str) -> Optional[Fraction]:
@@ -95,7 +199,9 @@ def _rocm_available() -> bool:
     try:
         import torch
 
-        hip = bool(getattr(getattr(torch, "version", None), "hip", None))
+        hip = bool(getattr(getattr(torch, "version", None), "hip", None)) or (
+            "+rocm" in str(getattr(torch, "__version__", "")).lower()
+        )
         _ROCM_CACHED = bool(hip and torch.cuda.is_available())
     except Exception:
         _ROCM_CACHED = False
@@ -159,7 +265,9 @@ def _cuda_available() -> bool:
     try:
         import torch
 
-        is_rocm = bool(getattr(getattr(torch, "version", None), "hip", None))
+        is_rocm = bool(getattr(getattr(torch, "version", None), "hip", None)) or (
+            "+rocm" in str(getattr(torch, "__version__", "")).lower()
+        )
         _CUDA_CACHED = bool(not is_rocm and torch.cuda.is_available())
     except Exception:
         _CUDA_CACHED = False
@@ -199,9 +307,69 @@ def resolve_gpu_vendor(settings: ExportSettings, gpu_encoders: set[str]) -> Opti
     return None
 
 
+def preferred_gpu_backends(plat: Optional[str] = None) -> tuple[str, ...]:
+    """return gpu backends ordered by preference for the target platform."""
+    p = (plat or sys.platform).lower()
+    if p == "darwin":
+        return ("videotoolbox", "nvidia", "amd", "intel", "vaapi")
+    if p == "win32":
+        return ("nvidia", "amd", "intel", "videotoolbox", "vaapi")
+    return ("nvidia", "vaapi", "intel", "amd", "videotoolbox")
+
+
+def _candidate_backends(settings: ExportSettings, plat: Optional[str] = None) -> tuple[str, ...]:
+    req = (getattr(settings, "gpu_backend", "auto") or "auto").strip().lower()
+    if req != "auto":
+        norm = params._BACKEND_ALIASES.get(req, req)
+        return (norm,) if norm in params.GPU_BACKENDS else ()
+    return preferred_gpu_backends(plat)
+
+
+def resolve_gpu_backend(
+    settings: ExportSettings,
+    gpu_encoders: set[str],
+    *,
+    plat: Optional[str] = None,
+) -> Optional[str]:
+    """return the working gpu backend for settings, or none to encode on cpu."""
+    if settings.codec == "copy" or settings.hardware not in ("auto", "gpu"):
+        return None
+    codec = params.normalize_codec(settings.codec)
+    for backend in _candidate_backends(settings, plat):
+        enc = params.gpu_encoder_name(codec, backend)
+        if enc and enc in gpu_encoders:
+            return backend
+    return None
+
+
+def probe_gpu_backend(
+    ffmpeg: str,
+    settings: ExportSettings,
+    *,
+    plat: Optional[str] = None,
+) -> Optional[str]:
+    """lazily probe candidate hw encoders for settings.codec and stop at the first hit."""
+    if settings.codec == "copy" or settings.hardware not in ("auto", "gpu"):
+        return None
+    codec = params.normalize_codec(settings.codec)
+    candidates = [
+        (backend, enc)
+        for backend in _candidate_backends(settings, plat)
+        if (enc := params.gpu_encoder_name(codec, backend))
+    ]
+    if not candidates:
+        return None
+    with _PROBE_LOCK:
+        listed = _list_ffmpeg_encoders(ffmpeg)
+        for backend, enc in candidates:
+            if enc in listed and probe_hw_encoder(ffmpeg, enc):
+                return backend
+    return None
+
+
 def resolve_use_gpu(settings: ExportSettings, gpu_encoders: set[str]) -> bool:
-    """use gpu only when requested and the codec has an available hardware encoder."""
-    return resolve_gpu_vendor(settings, gpu_encoders) is not None
+    """use gpu only when requested and the codec has a working hw encoder."""
+    return resolve_gpu_backend(settings, gpu_encoders) is not None
 
 
 def _probe_stream(ffprobe: str, path: str, kind: str) -> Optional[str]:
