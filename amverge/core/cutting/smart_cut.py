@@ -477,8 +477,31 @@ def _is_10bit(path: Path) -> bool:
     return pix_fmt.endswith(("10le", "10be", "12le", "12be", "14le", "14be", "16le", "16be"))
 
 
+_PREVIEW_GPU_ARGS: dict[str, tuple[list[str], str | None]] = {
+    "nvidia": (["-c:v", "h264_nvenc", "-preset", "p1", "-rc", "vbr", "-cq", "16", "-b:v", "0"], "yuv420p"),
+    "videotoolbox": (["-c:v", "h264_videotoolbox", "-q:v", "65"], "yuv420p"),
+    "amd": (["-c:v", "h264_amf", "-quality", "speed", "-rc", "cqp", "-qp_i", "16", "-qp_p", "16"], "yuv420p"),
+    "intel": (["-c:v", "h264_qsv", "-preset", "veryfast", "-global_quality", "16"], "nv12"),
+    "vaapi": (["-c:v", "h264_vaapi", "-qp", "16"], None),
+}
+
+
+def _resolve_preview_gpu_backend(ffmpeg: str, use_cuda: bool) -> str | None:
+    """resolve a verified working h.264 hardware encoder for preview cuts, or none for cpu."""
+    if not use_cuda:
+        return None
+    from ..export.engine import ExportSettings
+    from ..export.probe import probe_gpu_backend
+
+    return probe_gpu_backend(ffmpeg, ExportSettings(codec="h264_high", hardware="gpu"))
+
+
 def _encode_segment(
-    input_file: Path, start: float, end: float, out_path: Path, use_cuda: bool
+    input_file: Path,
+    start: float,
+    end: float,
+    out_path: Path,
+    use_cuda: bool,
 ) -> None:
     """Re-encode exactly the frames in ``[start, end)``. On a constant frame
     grid the cut is a frame selection (see
@@ -486,6 +509,7 @@ def _encode_segment(
     rounding of ``start``/``end``; off-grid (VFR) it uses a direct input-side
     seek with ``-fps_mode passthrough`` and a 2 ms sub-frame safety epsilon on
     ``-t`` so native VFR frame timing is preserved without pre-seek PTS shift."""
+    ffmpeg = get_ffmpeg()
     rate = probe_video_rate(input_file)
     origin = probe_seek_origin(input_file)
     frames = frame_grid_range(start, end, rate)
@@ -504,28 +528,39 @@ def _encode_segment(
         audio_chain = "asetpts=PTS-STARTPTS"
     ten_bit = _is_10bit(input_file)
 
-    def _build_cmd(gpu: bool) -> list[str]:
-        if gpu:
-            enc = ["-c:v", "h264_nvenc", "-preset", "p1", "-rc", "vbr", "-cq", "16", "-b:v", "0"]
+    def _build_cmd(backend: str | None) -> list[str]:
+        pre_args: list[str] = []
+        vf = video_chain
+        if backend and backend in _PREVIEW_GPU_ARGS:
+            enc, pix_fmt = _PREVIEW_GPU_ARGS[backend]
+            if backend == "vaapi":
+                from ..export.probe import probe_vaapi_device
+
+                pre_args = ["-vaapi_device", probe_vaapi_device(ffmpeg, "h264_vaapi") or "/dev/dri/renderD128"]
+                vf = f"{video_chain},format=nv12,hwupload"
         elif ten_bit:
             enc = ["-c:v", "libx264", "-profile:v", "high10", "-preset", "ultrafast", "-crf", "16"]
+            pix_fmt = "yuv420p10le"
         else:
             enc = ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "16"]
-        pix_fmt = "yuv420p10le" if (ten_bit and not gpu) else "yuv420p"
-        c = [get_ffmpeg(), "-y", *in_args, "-i", str(input_file), *out_args]
-        c += ["-map", "0:v:0", "-map", "0:a?", "-pix_fmt", pix_fmt]
-        c += ["-vf", video_chain, "-af", audio_chain]
+            pix_fmt = "yuv420p"
+        c = [ffmpeg, "-y", *pre_args, *in_args, "-i", str(input_file), *out_args]
+        c += ["-map", "0:v:0", "-map", "0:a?"]
+        if pix_fmt:
+            c += ["-pix_fmt", pix_fmt]
+        c += ["-vf", vf, "-af", audio_chain]
         c += enc
         c += ["-c:a", "aac", "-b:a", "128k", str(out_path)]
         return c
 
-    if use_cuda and not ten_bit:
+    resolved_backend = None if ten_bit else _resolve_preview_gpu_backend(ffmpeg, use_cuda)
+    if resolved_backend:
         try:
-            _run_ffmpeg(_build_cmd(gpu=True))
+            _run_ffmpeg(_build_cmd(resolved_backend))
             return
         except Exception as exc:
-            log(f"GPU encode failed, falling back to CPU: {exc}")
-    _run_ffmpeg(_build_cmd(gpu=False))
+            log(f"GPU encode ({resolved_backend}) failed, falling back to CPU: {exc}")
+    _run_ffmpeg(_build_cmd(None))
 
 
 def cut_scene(

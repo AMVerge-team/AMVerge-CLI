@@ -49,6 +49,7 @@ class TestExportCommand:
         (["--audio", "opus", "--container", "avi"], "not compatible"),
         (["--audio", "wav"], "Unknown audio"),
         (["--hardware", "tpu"], "Unknown hardware"),
+        (["--gpu-backend", "tpu"], "Unknown gpu-backend"),
     ])
     def test_rejects_invalid_settings(self, media_files, tmp_path, args, message):
         spec = BY_NAME["h264_24_cuts"]
@@ -148,6 +149,30 @@ class TestExportCommand:
         assert result.exit_code == 0, result.output
         merged = next(out.iterdir())
         assert numbers(merged) == [n for i in (1, 3) for n in range(*spec.scene_frames[i])]
+
+    def test_gpu_backend_cli_flag_and_cpu_fallback(self, media_files, tmp_path):
+        spec = BY_NAME["h264_24_cuts"]
+        # h264_high10 has no hardware encoder on any backend -> falls back cleanly to cpu
+        out = tmp_path / "out"
+        result = invoke(
+            "export", media_files[spec.name], "--scenes", manifest(tmp_path, spec),
+            "-o", out, "--select", "1", "--codec", "h264_high10",
+            "--hardware", "gpu", "--gpu-backend", "videotoolbox",
+        )
+        assert result.exit_code == 0, result.output
+        clip = next(out.iterdir())
+        assert video_stream(clip)["profile"] == "High 10"
+        assert numbers(clip) == list(range(*spec.scene_frames[1]))
+
+        # --hardware cpu overrides --gpu-backend
+        out_cpu = tmp_path / "out_cpu"
+        result = invoke(
+            "export", media_files[spec.name], "--scenes", manifest(tmp_path, spec),
+            "-o", out_cpu, "--select", "1", "--codec", "h264_main",
+            "--hardware", "cpu", "--gpu-backend", "nvidia",
+        )
+        assert result.exit_code == 0, result.output
+        assert numbers(next(out_cpu.iterdir())) == list(range(*spec.scene_frames[1]))
 
 
 class TestDetectThenExport:

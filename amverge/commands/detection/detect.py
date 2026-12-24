@@ -224,8 +224,8 @@ def _detect_ipc(
             fail("transnetv2_pytorch not installed. Run: pip install amverge[ml]")
             raise typer.Exit(1)
 
-        import torch
         from ...core.detection.ai_scene_detection import detect_transnet_with_fallback
+        from ...core.infra.hardware import detect_hardware_profile
         from ...core.video.scene_utils import scenes_to_objects
         from ...core.cutting.smart_cut import (
             exact_copy_supported,
@@ -250,7 +250,7 @@ def _detect_ipc(
 
         raw_scenes = scenes_to_objects(scenes_secs=scenes_secs, scenes_frames=scenes_frames)
 
-        device = "cuda" if torch.cuda.is_available() else "cpu"
+        prof = detect_hardware_profile()
         scenes_out_dir = Path(output_dir) / "scenes"
         scenes_out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -299,7 +299,7 @@ def _detect_ipc(
             phase1_scenes=phase1_scenes,
             phase2_scenes=phase2_scenes,
             keyframes=keyframes,
-            use_cuda=(device == "cuda"),
+            use_cuda=prof.is_nvidia,
             poster_path_fn=_thumb_path,
             emit_ipc_events=True,
             on_phase2_start=lambda total: (

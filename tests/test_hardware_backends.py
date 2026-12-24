@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import sys
 from types import SimpleNamespace
 from unittest import mock
 
 import numpy as np
+import pytest
 
 
 def _fake_torch(
@@ -285,3 +287,219 @@ def test_transnet_windowed_scorer_mps_autocast_fallback():
     probs = scorer.push_batch_and_drain(frames)
     assert len(probs) == 100
     assert scorer._amp_dtype is None
+
+
+def test_rocm_never_selects_nvenc_and_probes_vaapi():
+    from amverge.core.codec.codec_utils import resolve_gpu
+    from amverge.core.export import ExportSettings
+    from amverge.core.export import probe as export_probe
+
+    export_probe.clear_gpu_probe_cache()
+    t_rocm = _fake_torch(cuda=True, hip="6.2.0", cuda_mem_gb=16.0)
+    with mock.patch.dict("sys.modules", {"torch": t_rocm}):
+        assert resolve_gpu("auto", "h264_high") is False
+
+    encoders_stdout = (
+        " V..... h264_nvenc           NVIDIA NVENC H.264 encoder\n"
+        " V..... hevc_nvenc           NVIDIA NVENC hevc encoder\n"
+        " V..... h264_vaapi           H.264/AVC (VAAPI)\n"
+        " V..... hevc_vaapi           H.265/HEVC (VAAPI)\n"
+    )
+    probe_cmds: list[list[str]] = []
+
+    def fake_run(cmd, **_kwargs):
+        if "-encoders" in cmd:
+            return SimpleNamespace(returncode=0, stdout=encoders_stdout, stderr="")
+        probe_cmds.append(list(cmd))
+        enc = cmd[cmd.index("-c:v") + 1]
+        # simulate multi-gpu linux host: nvenc fails, renderD128 fails vaapi, renderD129 succeeds
+        dev = cmd[cmd.index("-vaapi_device") + 1] if "-vaapi_device" in cmd else None
+        ok = enc.endswith("_vaapi") and dev == "/dev/dri/renderD129"
+        return SimpleNamespace(returncode=0 if ok else 1, stdout="", stderr="" if ok else "failed")
+
+    with mock.patch.object(export_probe.subprocess, "run", side_effect=fake_run), \
+         mock.patch.object(export_probe, "find_vaapi_devices", return_value=["/dev/dri/renderD128", "/dev/dri/renderD129"]):
+        working = export_probe.detect_gpu_encoders("ffmpeg-rocm")
+        assert working == {"h264_vaapi", "hevc_vaapi"}
+        # working render node is cached per (ffmpeg, encoder)
+        n_before = len(probe_cmds)
+        assert export_probe.probe_vaapi_device("ffmpeg-rocm", "h264_vaapi") == "/dev/dri/renderD129"
+        assert export_probe.detect_gpu_encoders("ffmpeg-rocm") == working
+        assert len(probe_cmds) == n_before
+
+    vaapi_cmds = [c for c in probe_cmds if "-vaapi_device" in c]
+    assert len(vaapi_cmds) == 4  # renderD128 (fail) -> renderD129 (pass) for h264_vaapi and hevc_vaapi
+    for c in vaapi_cmds:
+        assert "format=nv12,hwupload" in c
+
+    settings = ExportSettings(codec="h264_high", hardware="auto")
+    assert export_probe.resolve_gpu_backend(settings, working, plat="linux") == "vaapi"
+    # when no hw encoder passes null-encode on rocm, cleanly fall back to cpu
+    assert export_probe.resolve_gpu_backend(settings, set(), plat="linux") is None
+    assert export_probe.resolve_use_gpu(settings, set()) is False
+    export_probe.clear_gpu_probe_cache()
+
+
+def test_lazy_probe_short_circuits_on_first_hit():
+    from amverge.core.export import ExportSettings
+    from amverge.core.export import probe as export_probe
+
+    export_probe.clear_gpu_probe_cache()
+    encoders_stdout = (
+        " V..... h264_nvenc           NVENC H.264\n"
+        " V..... hevc_nvenc           NVENC HEVC\n"
+        " V..... h264_amf             AMF H.264\n"
+        " V..... h264_qsv             QSV H.264\n"
+    )
+    probed: list[str] = []
+
+    def fake_run(cmd, **_kwargs):
+        if "-encoders" in cmd:
+            return SimpleNamespace(returncode=0, stdout=encoders_stdout, stderr="")
+        enc = cmd[cmd.index("-c:v") + 1]
+        probed.append(enc)
+        return SimpleNamespace(returncode=0 if enc == "h264_nvenc" else 1, stdout="", stderr="")
+
+    with mock.patch.object(export_probe.subprocess, "run", side_effect=fake_run):
+        # cpu-only codec skips even -encoders
+        assert export_probe.probe_gpu_backend("ff-lazy", ExportSettings(codec="h264_high10", hardware="auto"), plat="win32") is None
+        assert probed == []
+        # hits h264_nvenc first and stops without probing hevc_nvenc, h264_amf, or h264_qsv
+        assert export_probe.probe_gpu_backend("ff-lazy", ExportSettings(codec="h264_high", hardware="auto"), plat="win32") == "nvidia"
+        assert probed == ["h264_nvenc"]
+        # normalizes whitespace/case on gpu_backend
+        assert export_probe.probe_gpu_backend("ff-lazy", ExportSettings(codec="h264_high", hardware="auto", gpu_backend=" NVIDIA "), plat="win32") == "nvidia"
+    export_probe.clear_gpu_probe_cache()
+
+
+def test_multi_vendor_gpu_selection_args_and_cpu_fallback():
+    from amverge.core.export import ExportSettings, params
+    from amverge.core.export.probe import resolve_gpu_backend
+
+    all_working = set(params.ALL_GPU_ENCODERS)
+
+    # explicit --gpu-backend selection for each vendor
+    expected_h264 = {
+        "nvidia": "h264_nvenc",
+        "videotoolbox": "h264_videotoolbox",
+        "amd": "h264_amf",
+        "intel": "h264_qsv",
+        "vaapi": "h264_vaapi",
+    }
+    for backend, enc in expected_h264.items():
+        s = ExportSettings(codec="h264_high", hardware="auto", gpu_backend=backend)
+        assert resolve_gpu_backend(s, all_working) == backend
+        args = params.build_reencode_args("in.mp4", "out.mp4", "h264_high", "aac", True, gpu_backend=backend)
+        assert args[args.index("-c:v") + 1] == enc
+
+    # nvenc fixes -rc vbr -b:v 0 alongside -cq
+    nv_args = params.build_reencode_args("in.mp4", "out.mp4", "h264_high", "aac", True, gpu_backend="nvidia")
+    assert "-rc" in nv_args and nv_args[nv_args.index("-rc") + 1] == "vbr"
+    assert "-b:v" in nv_args and nv_args[nv_args.index("-b:v") + 1] == "0"
+    assert "-cq" in nv_args
+
+    # vaapi adds -vaapi_device before -i and hwupload filter (p010 for 10-bit hevc, nv12 otherwise)
+    va_8 = params.build_reencode_args(
+        "in.mp4", "out.mp4", "av1_main", "aac", True, gpu_backend="vaapi", vaapi_device="/dev/dri/renderD129"
+    )
+    assert va_8.index("-vaapi_device") < va_8.index("-i")
+    assert va_8[va_8.index("-vaapi_device") + 1] == "/dev/dri/renderD129"
+    assert "format=nv12,hwupload" in va_8[va_8.index("-vf") + 1]
+    assert va_8[va_8.index("-c:v") + 1] == "av1_vaapi"
+    assert "-global_quality" in va_8
+
+    va_10 = params.build_reencode_args(
+        "in.mp4", "out.mp4", "h265_main10", "aac", True, gpu_backend="vaapi", vaapi_device="/dev/dri/renderD128"
+    )
+    assert "format=p010,hwupload" in va_10[va_10.index("-vf") + 1]
+    assert va_10[va_10.index("-c:v") + 1] == "hevc_vaapi"
+
+    # cpu fallback when codec has no hw encoder on that backend (av1 on videotoolbox, high10 on vaapi, prores on nvidia)
+    assert resolve_gpu_backend(ExportSettings(codec="av1_main", hardware="gpu", gpu_backend="videotoolbox"), all_working) is None
+    assert resolve_gpu_backend(ExportSettings(codec="h264_high10", hardware="gpu", gpu_backend="vaapi"), all_working) is None
+    assert resolve_gpu_backend(ExportSettings(codec="prores_422_hq", hardware="gpu", gpu_backend="nvidia"), all_working) is None
+    assert resolve_gpu_backend(ExportSettings(codec="prores_422_hq", hardware="auto", gpu_backend="videotoolbox"), all_working) == "videotoolbox"
+
+    # vaapi fallback to cpu for h264_high10 must not emit -vaapi_device or hwupload
+    va_fb = params.build_reencode_args("in.mp4", "out.mp4", "h264_high10", "aac", True, gpu_backend="vaapi")
+    assert "-vaapi_device" not in va_fb
+    assert "hwupload" not in va_fb[va_fb.index("-vf") + 1]
+    assert va_fb[va_fb.index("-c:v") + 1] == "libx264"
+
+    # hardware=cpu overrides gpu_backend
+    assert resolve_gpu_backend(ExportSettings(codec="h264_high", hardware="cpu", gpu_backend="nvidia"), all_working) is None
+
+    # platform auto priority
+    assert resolve_gpu_backend(ExportSettings(codec="h264_high", hardware="auto"), {"h264_videotoolbox"}, plat="darwin") == "videotoolbox"
+    assert resolve_gpu_backend(ExportSettings(codec="h264_high", hardware="auto"), {"h264_amf", "h264_qsv"}, plat="win32") == "amd"
+    assert resolve_gpu_backend(ExportSettings(codec="h264_high", hardware="auto"), {"h264_qsv"}, plat="win32") == "intel"
+
+
+def test_smart_cut_resolves_working_gpu_backend():
+    from amverge.core.cutting.smart_cut import _resolve_preview_gpu_backend
+    from amverge.core.export import probe as export_probe
+
+    # cpu path does not touch probes
+    with mock.patch.object(export_probe, "probe_gpu_backend") as m_probe:
+        assert _resolve_preview_gpu_backend("ffmpeg", use_cuda=False) is None
+        m_probe.assert_not_called()
+
+    # rocm / non-nvenc machine: never returns nvidia when h264_nvenc is not working
+    with mock.patch.object(export_probe, "probe_gpu_backend", return_value="vaapi"):
+        assert _resolve_preview_gpu_backend("ffmpeg", use_cuda=True) == "vaapi"
+    with mock.patch.object(export_probe, "probe_gpu_backend", return_value=None):
+        assert _resolve_preview_gpu_backend("ffmpeg", use_cuda=True) is None
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS VideoToolbox only")
+def test_videotoolbox_real_export_and_av1_fallback(media_files, tmp_path):
+    from amverge.core.export import ExportJob, ExportSettings, export_scenes
+    from amverge.core.export.probe import detect_gpu_encoders
+    from amverge.core.infra.binaries import get_ffmpeg
+    from tests.fixtures import BY_NAME
+    from tests.fixtures.media import read_frames, video_stream
+
+    working = detect_gpu_encoders(get_ffmpeg())
+    if "h264_videotoolbox" not in working:
+        pytest.skip("h264_videotoolbox unavailable on this host")
+
+    spec = BY_NAME["h264_24_cuts"]
+    start, end = spec.scene_secs[1]
+    job = ExportJob(
+        scene_index=1,
+        input=str(media_files[spec.name]),
+        seek_ms=int(round(start * 1000)),
+        dur_ms=int(round((end - start) * 1000)),
+    )
+    expected_nums = list(range(*spec.scene_frames[1]))
+
+    cases = [
+        ("h264_high", "mp4", "h264", "High", "yuv420p"),
+        ("h265_main", "mp4", "hevc", "Main", "yuv420p"),
+        ("h265_main10", "mp4", "hevc", "Main 10", "yuv420p10le"),
+    ]
+    if "prores_videotoolbox" in working:
+        cases.append(("prores_422_hq", "mov", "prores", "HQ", "yuv422p10le"))
+
+    for codec, container, exp_codec, exp_profile, exp_pix in cases:
+        (out,) = export_scenes(
+            [job],
+            str(tmp_path / codec),
+            "vt",
+            ExportSettings(codec=codec, container=container, audio="aac", hardware="gpu", gpu_backend="videotoolbox"),
+        )
+        v = video_stream(out)
+        assert v["codec_name"] == exp_codec
+        assert v.get("profile") == exp_profile
+        assert v["pix_fmt"] == exp_pix
+        assert [f.number for f in read_frames(out)] == expected_nums
+
+    # av1 has no videotoolbox encoder -> cleanly falls back to cpu libsvtav1
+    (av1_out,) = export_scenes(
+        [job],
+        str(tmp_path / "av1_fb"),
+        "vt",
+        ExportSettings(codec="av1_main", container="mp4", audio="aac", hardware="gpu", gpu_backend="videotoolbox"),
+    )
+    assert video_stream(av1_out)["codec_name"] == "av1"
+    assert [f.number for f in read_frames(av1_out)] == expected_nums

@@ -101,6 +101,7 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     'VALID_AUDIO': ('.core.codec.codec_utils', 'VALID_AUDIO'),
     'VALID_CODECS': ('.core.codec.codec_utils', 'VALID_CODECS'),
     'VALID_CONTAINERS': ('.core.codec.codec_utils', 'VALID_CONTAINERS'),
+    'VALID_GPU_BACKENDS': ('.core.codec.codec_utils', 'VALID_GPU_BACKENDS'),
     'VALID_HARDWARE': ('.core.codec.codec_utils', 'VALID_HARDWARE'),
     'check_if_hevc': ('.core.codec.codec_utils', 'check_if_hevc'),
     'is_hevc': ('.core.codec.codec_utils', 'is_hevc'),
@@ -344,7 +345,7 @@ __all__ = [
     "check_pair_similar", "find_similar_pairs",
     # codec
     "check_if_hevc", "is_hevc",
-    "VALID_CODECS", "VALID_AUDIO", "VALID_CONTAINERS", "VALID_HARDWARE",
+    "VALID_CODECS", "VALID_AUDIO", "VALID_CONTAINERS", "VALID_GPU_BACKENDS", "VALID_HARDWARE",
     "CODEC_ALIASES", "CODEC_PROFILES", "PRORES_CODECS", "AUDIO_FFMPEG",
     "resolve_gpu",
     # image
