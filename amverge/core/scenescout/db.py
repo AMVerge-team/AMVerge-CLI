@@ -51,7 +51,7 @@ from .db_schema import (
     has_motion_table,
     resolve_caller_identity,
 )
-from .paths import db_path, list_db_paths, resolve_db_path
+from .paths import db_path, has_supported_db_suffix, list_db_paths, resolve_db_path
 from .types import (
     EMBEDDING_MODEL_VERSION,
     SCHEMA_VERSION,
@@ -164,15 +164,30 @@ def list_databases(root: str | Path | None = None) -> list[DatabaseInfo]:
     return [database_info(p) for p in list_db_paths(root)]
 
 
-def delete_database(name: str, root: str | Path | None = None) -> bool:
+_SQLITE_HEADER = b"SQLite format 3\x00"
+
+
+def _verify_database_file(path: Path) -> None:
+    if not has_supported_db_suffix(path):
+        raise ValueError(f"Refusing to delete non-database file: {path}")
+    if path.stat().st_size > 0:
+        with path.open("rb") as fh:
+            header = fh.read(len(_SQLITE_HEADER))
+        if header != _SQLITE_HEADER:
+            raise ValueError(f"Refusing to delete file without SQLite header: {path}")
+
+
+def delete_database(name: str | Path, root: str | Path | None = None) -> bool:
     """remove a database and any sqlite wal/shm sidecars beside it."""
     path = db_path(name, root)
-    invalidate_embedding_cache(path)
     if not path.is_file():
+        invalidate_embedding_cache(path)
         return False
+    _verify_database_file(path)
+    invalidate_embedding_cache(path)
     path.unlink()
     for sidecar in (path.with_suffix(path.suffix + "-wal"), path.with_suffix(path.suffix + "-shm")):
-        if sidecar.exists():
+        if sidecar.is_file():
             sidecar.unlink()
     return True
 
