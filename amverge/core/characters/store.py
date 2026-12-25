@@ -68,6 +68,11 @@ CREATE TABLE IF NOT EXISTS track_assignments (
     FOREIGN KEY(character_id) REFERENCES characters(id)
 );
 
+CREATE TABLE IF NOT EXISTS metadata (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS scene_characters (
     scene_key TEXT NOT NULL,
     character_id TEXT NOT NULL,
@@ -129,13 +134,20 @@ def compute_edit_score(
 class CharacterStore:
     """SQLite persistence layer for anime character recognition."""
 
-    def __init__(self, db_path: str | Path) -> None:
+    def __init__(self, db_path: str | Path, *, journal_mode: str = "WAL") -> None:
         self.db_path = str(db_path)
-        parent = os.path.dirname(os.path.abspath(self.db_path))
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        self.conn = sqlite3.connect(self.db_path)
+        if self.db_path != ":memory:":
+            parent = os.path.dirname(os.path.abspath(self.db_path))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+        self.conn = sqlite3.connect(self.db_path, timeout=5.0)
         self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA busy_timeout = 5000")
+        if self.db_path != ":memory:" and journal_mode:
+            try:
+                self.conn.execute(f"PRAGMA journal_mode = {journal_mode}")
+            except sqlite3.OperationalError:
+                pass
         self.conn.execute("PRAGMA foreign_keys = ON")
         self.conn.executescript(SCHEMA_SQL)
         self.conn.commit()
@@ -148,6 +160,60 @@ class CharacterStore:
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.close()
+
+    def set_metadata(self, key: str, value: str) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO metadata (key, value)
+            VALUES (?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            """,
+            (str(key), str(value)),
+        )
+
+    def get_metadata(self, key: str, default: Optional[str] = None) -> Optional[str]:
+        try:
+            row = self.conn.execute(
+                "SELECT value FROM metadata WHERE key = ?",
+                (str(key),),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return default
+        if row is None:
+            return default
+        return str(row["value"])
+
+    def snapshot_renamed_identities(self) -> list[dict[str, Any]]:
+        """Return renamed characters with their centroids and top track embeddings."""
+        renamed = [c for c in self.get_characters_with_centroids() if c["isRenamed"]]
+        if not renamed:
+            return []
+        top_embs = self.get_character_top_embeddings(top_k=5)
+        for ch in renamed:
+            ch["prototypes"] = top_embs.get(ch["id"], [])
+        return renamed
+
+    def snapshot_pin_anchors(self) -> list[dict[str, Any]]:
+        """Return pinned track anchors keyed by scene for carrying pins across rescans."""
+        rows = self.conn.execute(
+            """
+            SELECT p.character_id, t.scene_key, t.embedding
+            FROM character_pins p
+            JOIN tracks t ON t.track_id = p.track_id
+            """
+        ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            vec = decode_vec(r["embedding"])
+            if vec is not None and vec.size > 0:
+                out.append(
+                    {
+                        "characterId": str(r["character_id"]),
+                        "sceneKey": str(r["scene_key"]),
+                        "embedding": vec,
+                    }
+                )
+        return out
 
     def clear_scan_data(self) -> None:
         """Reset episodes/scenes/tracks/assignments/characters for a fresh scan."""
@@ -574,4 +640,5 @@ class CharacterStore:
         cur.execute(f"DELETE FROM scene_characters WHERE character_id IN ({placeholders})", ids)
         cur.execute(f"DELETE FROM characters WHERE id IN ({placeholders})", ids)
         self.conn.commit()
+        self.rebuild_scene_characters()
         return self.build_character_clusters()

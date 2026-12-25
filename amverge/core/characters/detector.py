@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass
 from typing import Any, Optional, Sequence
 
@@ -9,6 +10,7 @@ from PIL import Image
 
 PREFERRED_PROVIDERS: tuple[str, ...] = (
     "CUDAExecutionProvider",
+    "ROCMExecutionProvider",
     "DmlExecutionProvider",
     "CoreMLExecutionProvider",
     "CPUExecutionProvider",
@@ -17,15 +19,54 @@ PREFERRED_PROVIDERS: tuple[str, ...] = (
 LETTERBOX_GREY = 114
 
 
-def select_providers() -> list[str]:
-    """Return available ONNX Runtime execution providers in priority order."""
+def select_providers(preferred_device: Optional[str] = None) -> list[str]:
+    """Return available ONNX Runtime execution providers honoring AMVERGE_AI_DEVICE."""
     import onnxruntime as ort
 
     available = set(ort.get_available_providers())
+    raw = preferred_device if preferred_device is not None else os.environ.get("AMVERGE_AI_DEVICE", "")
+    base = raw.strip().lower().split(":", 1)[0]
+
+    if base == "cpu":
+        return ["CPUExecutionProvider"]
+
+    explicit_map = {
+        "cuda": ("CUDAExecutionProvider",),
+        "rocm": ("ROCMExecutionProvider",),
+        "dml": ("DmlExecutionProvider",),
+        "mps": ("CoreMLExecutionProvider",),
+    }
+    if base in explicit_map:
+        selected = [p for p in explicit_map[base] if p in available]
+        if "CPUExecutionProvider" not in selected:
+            selected.append("CPUExecutionProvider")
+        return selected
+
     selected = [p for p in PREFERRED_PROVIDERS if p in available]
-    if not selected:
-        selected = ["CPUExecutionProvider"]
+    if "CPUExecutionProvider" not in selected:
+        selected.append("CPUExecutionProvider")
     return selected
+
+
+def create_ort_session(
+    model_path: str,
+    providers: Sequence[str],
+    sess_opts: Any,
+) -> Any:
+    """Create an ONNX Runtime session, falling back to CPU if a GPU provider fails."""
+    import onnxruntime as ort
+
+    provider_list = list(providers) if providers else ["CPUExecutionProvider"]
+    try:
+        return ort.InferenceSession(model_path, sess_options=sess_opts, providers=provider_list)
+    except Exception:
+        if provider_list == ["CPUExecutionProvider"]:
+            raise
+        return ort.InferenceSession(
+            model_path,
+            sess_options=sess_opts,
+            providers=["CPUExecutionProvider"],
+        )
 
 
 @dataclass(frozen=True)
@@ -322,7 +363,7 @@ class YoloDetector:
             sess_opts.intra_op_num_threads = max(1, min(4, (os.cpu_count() or 4) // 2))
             sess_opts.inter_op_num_threads = 1
             sess_opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-            session = ort.InferenceSession(model_path, sess_options=sess_opts, providers=eps)
+            session = create_ort_session(model_path, eps, sess_opts)
         self.session = session
         inp = self.session.get_inputs()[0]
         self.input_name: str = inp.name
