@@ -226,9 +226,48 @@ def test_scenescout_hw_device_skips_cuda_on_windows_and_linux_rocm(monkeypatch):
         with mock.patch.object(sys, "platform", "win32"):
             assert scout_decode._hw_device() == "d3d11va"
 
+        # AMVERGE_AI_DEVICE=cpu on a ROCm machine must still skip NVDEC cuda
+        monkeypatch.setenv("AMVERGE_AI_DEVICE", "cpu")
+        scout_decode._hw_device.cache_clear()
+        with mock.patch.object(sys, "platform", "win32"):
+            assert scout_decode._hw_device() == "d3d11va"
+            fake_stream = SimpleNamespace(
+                codec_context=SimpleNamespace(name="hevc", pix_fmt="yuv420p", bits_per_raw_sample=8, width=1920, height=1080),
+                width=1920,
+                height=1080,
+                metadata={},
+            )
+            assert scout_decode.ResizedCuvidDecoder.try_create(fake_stream, 336, 189) is None
+
         scout_decode._hw_device.cache_clear()
         with mock.patch.object(sys, "platform", "linux"):
             assert scout_decode._hw_device() == "vaapi"
+
+        monkeypatch.delenv("AMVERGE_AI_DEVICE", raising=False)
+
+    # Intel XPU with AMVERGE_AI_DEVICE=cpu must also skip NVDEC cuda and pick d3d11va
+    t_xpu = SimpleNamespace(
+        __version__="2.11.0+xpu",
+        version=SimpleNamespace(cuda=None, hip=None),
+        cuda=SimpleNamespace(is_available=lambda: False),
+        xpu=SimpleNamespace(
+            is_available=lambda: True,
+            device_count=lambda: 1,
+            get_device_name=lambda _i=0: "Intel Arc A770",
+            get_device_properties=lambda _i=0: SimpleNamespace(total_memory=16 * 1024**3),
+        ),
+        backends=SimpleNamespace(mps=SimpleNamespace(is_available=lambda: False)),
+        cpu=SimpleNamespace(_is_amx_tile_supported=lambda: False),
+    )
+    monkeypatch.setenv("AMVERGE_AI_DEVICE", "cpu")
+    with mock.patch.dict(
+        "sys.modules",
+        {"av": fake_av, "av.codec": fake_av_codec, "av.codec.hwaccel": fake_hwaccel, "torch": t_xpu},
+    ):
+        scout_decode._hw_device.cache_clear()
+        with mock.patch.object(sys, "platform", "win32"):
+            assert scout_decode._hw_device() == "d3d11va"
+    monkeypatch.delenv("AMVERGE_AI_DEVICE", raising=False)
 
     with mock.patch.dict(
         "sys.modules",

@@ -37,13 +37,16 @@ def _hw_device() -> Optional[str]:
 
     skip_cuda = False
     try:
-        from ..infra.hardware import detect_hardware_profile
+        from ..infra.hardware import detect_hardware_profile, is_rocm_torch
 
-        profile = detect_hardware_profile()
-        # PyAV lists compiled-in hwaccels, not physical adapters; skip NVDEC on ROCm / Intel XPU
-        # so Windows AMD/Intel uses d3d11va and Linux AMD/Intel uses vaapi instead of failing on cuda.
-        if profile.is_rocm or profile.backend == "xpu":
+        # PyAV lists compiled-in hwaccels, not physical adapters; probe host hardware with "auto"
+        # (ignoring AMVERGE_AI_DEVICE=cpu) so ROCm/XPU skips NVDEC cuda and uses d3d11va / vaapi.
+        if is_rocm_torch():
             skip_cuda = True
+        else:
+            profile = detect_hardware_profile("auto")
+            if profile.is_rocm or profile.backend == "xpu":
+                skip_cuda = True
     except Exception:
         pass
 
@@ -130,9 +133,9 @@ class ResizedCuvidDecoder:
         if _hw_device() != "cuda" or sys.platform not in ("win32", "linux"):
             return None
         try:
-            from ..infra.hardware import detect_hardware_profile
+            from ..infra.hardware import detect_hardware_profile, is_rocm_torch
 
-            if detect_hardware_profile().is_rocm:
+            if is_rocm_torch() or detect_hardware_profile("auto").is_rocm:
                 return None
         except Exception:
             pass

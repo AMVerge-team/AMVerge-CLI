@@ -11,6 +11,7 @@ from typing import Callable, Optional
 import numpy as np
 
 from ..infra.binaries import get_ffmpeg
+from ..infra.hardware import empty_device_cache
 from .registry import QUALITY_PRESETS, get_model
 from .weight_loader import is_weight_downloaded, load_weights_if_available
 
@@ -266,8 +267,7 @@ def interpolate_video(
             frame_idx += 1
             if frame_idx % 10 == 0:
                 gc.collect()
-                if device.type == "cuda":
-                    torch.cuda.empty_cache()
+                empty_device_cache(str(device))
 
             if progress_cb or preview_cb:
                 pct = min(100, int((frame_idx / max(1, total_frames - 1)) * 100))
@@ -278,8 +278,7 @@ def interpolate_video(
 
         del model
         gc.collect()
-        if device.type == "cuda":
-            torch.cuda.empty_cache()
+        empty_device_cache(str(device))
 
     finally:
         cap.release()
