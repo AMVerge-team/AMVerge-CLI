@@ -430,3 +430,106 @@ def test_diagnostics_and_upscale_interpolation_device_on_windows_rocm(monkeypatc
             dev = interp_engine._get_device()
             assert dev.spec == "cuda:1"
 
+
+def test_depth_anything_v2_image2tensor_uses_model_device():
+    import importlib
+    import types
+    import numpy as np
+
+    moved_to: list[object] = []
+
+    class _FakeTensor:
+        def __init__(self, arr):
+            self.arr = arr
+
+        def unsqueeze(self, _dim):
+            return self
+
+        def to(self, device):
+            moved_to.append(device)
+            return self
+
+    class _FakeModule:
+        pass
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.cuda = SimpleNamespace(is_available=lambda: True)
+    fake_torch.backends = SimpleNamespace(mps=SimpleNamespace(is_available=lambda: False))
+    fake_torch.device = lambda spec: SimpleNamespace(spec=str(spec))
+    fake_torch.no_grad = lambda: (lambda fn: fn)
+    fake_torch.from_numpy = lambda arr: _FakeTensor(arr)
+
+    fake_nn = types.ModuleType("torch.nn")
+    fake_nn.Module = _FakeModule
+    fake_nn.ReLU = lambda *_a, **_kw: None
+    fake_nn.Sequential = lambda *_a, **_kw: None
+    fake_nn.Conv2d = lambda *_a, **_kw: None
+    fake_nn.BatchNorm2d = lambda *_a, **_kw: None
+    fake_nn.ConvTranspose2d = lambda *_a, **_kw: None
+    fake_nn.Identity = lambda *_a, **_kw: None
+    fake_nn.Linear = lambda *_a, **_kw: None
+    fake_nn.LayerNorm = lambda *_a, **_kw: None
+    fake_nn.Dropout = lambda *_a, **_kw: None
+    fake_nn.GELU = lambda *_a, **_kw: None
+    fake_nn.Parameter = lambda *_a, **_kw: None
+    fake_nn_f = types.ModuleType("torch.nn.functional")
+    fake_nn_init = types.ModuleType("torch.nn.init")
+    fake_nn.functional = fake_nn_f
+    fake_nn.init = fake_nn_init
+    fake_torch.nn = fake_nn
+
+    fake_tv = types.ModuleType("torchvision")
+    fake_tv_transforms = types.ModuleType("torchvision.transforms")
+    fake_tv_transforms.Compose = lambda fns: (lambda sample: sample)
+    fake_tv.transforms = fake_tv_transforms
+
+    fake_dinov2 = types.ModuleType("amverge.vendor.depth_anything_v2.dinov2")
+    fake_dinov2.DINOv2 = object
+    fake_blocks = types.ModuleType("amverge.vendor.depth_anything_v2.util.blocks")
+    fake_blocks.FeatureFusionBlock = object
+    fake_blocks._make_scratch = lambda *_a, **_kw: None
+    fake_transform = types.ModuleType("amverge.vendor.depth_anything_v2.util.transform")
+    fake_transform.Resize = lambda **_kw: (lambda s: s)
+    fake_transform.NormalizeImage = lambda **_kw: (lambda s: s)
+    fake_transform.PrepareForNet = lambda **_kw: (lambda s: s)
+
+    fake_cv2 = types.ModuleType("cv2")
+    fake_cv2.INTER_CUBIC = 2
+    fake_cv2.COLOR_BGR2RGB = 4
+    fake_cv2.cvtColor = lambda img, _code: img
+
+    patched_mods = {
+        "cv2": fake_cv2,
+        "torch": fake_torch,
+        "torch.nn": fake_nn,
+        "torch.nn.functional": fake_nn_f,
+        "torch.nn.init": fake_nn_init,
+        "torchvision": fake_tv,
+        "torchvision.transforms": fake_tv_transforms,
+        "amverge.vendor.depth_anything_v2.dinov2": fake_dinov2,
+        "amverge.vendor.depth_anything_v2.util.blocks": fake_blocks,
+        "amverge.vendor.depth_anything_v2.util.transform": fake_transform,
+    }
+    sys.modules.pop("amverge.vendor.depth_anything_v2.dpt", None)
+    try:
+        with mock.patch.dict("sys.modules", patched_mods):
+            dpt = importlib.import_module("amverge.vendor.depth_anything_v2.dpt")
+            raw = np.zeros((16, 16, 3), dtype=np.uint8)
+            for expected_dev in ("cpu", "cuda:1", "xpu:0"):
+                moved_to.clear()
+                model = object.__new__(dpt.DepthAnythingV2)
+                model.parameters = lambda d=expected_dev: iter([SimpleNamespace(device=d)])
+                _, shape = model.image2tensor(raw, input_size=14)
+                assert shape == (16, 16)
+                assert moved_to == [expected_dev]
+
+            # Empty parameter list falls back safely without StopIteration
+            moved_to.clear()
+            empty_model = object.__new__(dpt.DepthAnythingV2)
+            empty_model.parameters = lambda: iter(())
+            empty_model.image2tensor(raw, input_size=14)
+            assert len(moved_to) == 1 and moved_to[0].spec == "cuda"
+    finally:
+        sys.modules.pop("amverge.vendor.depth_anything_v2.dpt", None)
+
+
