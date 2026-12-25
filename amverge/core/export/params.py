@@ -19,17 +19,65 @@ def normalize_codec(codec: str) -> str:
     return _CODEC_ALIASES.get(codec, codec)
 
 
-# per-codec video encode parameters. ``cpu`` is always present; ``gpu`` is set
-# only where an nvenc path exists (else none → falls back to cpu). each value is
-# ``(encoder, [extra ffmpeg args])``
+GPU_BACKENDS: tuple[str, ...] = ("nvidia", "videotoolbox", "amd", "intel", "vaapi")
+
+# per-backend hardware video encode parameters: backend -> codec -> (encoder, extra ffmpeg args)
+GPU_VIDEO_PARAMS: dict[str, dict[str, tuple[str, list[str]]]] = {
+    "nvidia": {
+        "h264_main": ("h264_nvenc", ["-profile:v", "main", "-pix_fmt", "yuv420p", "-rc", "vbr", "-cq", "19", "-b:v", "0"]),
+        "h264_high": ("h264_nvenc", ["-profile:v", "high", "-pix_fmt", "yuv420p", "-rc", "vbr", "-cq", "19", "-b:v", "0"]),
+        "h265_main": ("hevc_nvenc", ["-profile:v", "main", "-pix_fmt", "yuv420p", "-rc", "vbr", "-cq", "19", "-b:v", "0"]),
+        "h265_main10": ("hevc_nvenc", ["-profile:v", "main10", "-pix_fmt", "p010le", "-rc", "vbr", "-cq", "20", "-b:v", "0"]),
+        "av1_main": ("av1_nvenc", ["-pix_fmt", "yuv420p", "-rc", "vbr", "-cq", "28", "-b:v", "0"]),
+    },
+    "videotoolbox": {
+        "h264_main": ("h264_videotoolbox", ["-profile:v", "main", "-pix_fmt", "yuv420p", "-q:v", "65"]),
+        "h264_high": ("h264_videotoolbox", ["-profile:v", "high", "-pix_fmt", "yuv420p", "-q:v", "65"]),
+        "h265_main": ("hevc_videotoolbox", ["-profile:v", "main", "-pix_fmt", "yuv420p", "-q:v", "65"]),
+        "h265_main10": ("hevc_videotoolbox", ["-profile:v", "main10", "-pix_fmt", "p010le", "-q:v", "65"]),
+        "prores_422_lt": ("prores_videotoolbox", ["-profile:v", "1"]),
+        "prores_422": ("prores_videotoolbox", ["-profile:v", "2"]),
+        "prores_422_hq": ("prores_videotoolbox", ["-profile:v", "3"]),
+        "prores_4444": ("prores_videotoolbox", ["-profile:v", "4"]),
+        "prores_4444_xq": ("prores_videotoolbox", ["-profile:v", "5"]),
+    },
+    "amd": {
+        "h264_main": ("h264_amf", ["-profile:v", "main", "-pix_fmt", "yuv420p", "-rc", "cqp", "-qp_i", "19", "-qp_p", "19"]),
+        "h264_high": ("h264_amf", ["-profile:v", "high", "-pix_fmt", "yuv420p", "-rc", "cqp", "-qp_i", "19", "-qp_p", "19"]),
+        "h265_main": ("hevc_amf", ["-profile:v", "main", "-pix_fmt", "yuv420p", "-rc", "cqp", "-qp_i", "19", "-qp_p", "19"]),
+        "h265_main10": ("hevc_amf", ["-profile:v", "main10", "-pix_fmt", "p010le", "-rc", "cqp", "-qp_i", "20", "-qp_p", "20"]),
+        "av1_main": ("av1_amf", ["-pix_fmt", "yuv420p", "-rc", "cqp", "-qp_i", "28", "-qp_p", "28"]),
+    },
+    "intel": {
+        "h264_main": ("h264_qsv", ["-profile:v", "main", "-pix_fmt", "nv12", "-global_quality", "19"]),
+        "h264_high": ("h264_qsv", ["-profile:v", "high", "-pix_fmt", "nv12", "-global_quality", "19"]),
+        "h265_main": ("hevc_qsv", ["-profile:v", "main", "-pix_fmt", "nv12", "-global_quality", "19"]),
+        "h265_main10": ("hevc_qsv", ["-profile:v", "main10", "-pix_fmt", "p010le", "-global_quality", "20"]),
+        "av1_main": ("av1_qsv", ["-pix_fmt", "nv12", "-global_quality", "28"]),
+    },
+    "vaapi": {
+        "h264_main": ("h264_vaapi", ["-profile:v", "main", "-qp", "19"]),
+        "h264_high": ("h264_vaapi", ["-profile:v", "high", "-qp", "19"]),
+        "h265_main": ("hevc_vaapi", ["-profile:v", "main", "-qp", "19"]),
+        "h265_main10": ("hevc_vaapi", ["-profile:v", "main10", "-qp", "20"]),
+        "av1_main": ("av1_vaapi", ["-rc_mode", "CQP", "-global_quality", "28"]),
+    },
+}
+
+ALL_GPU_ENCODERS: frozenset[str] = frozenset(
+    enc for table in GPU_VIDEO_PARAMS.values() for enc, _ in table.values()
+)
+
+# per-codec video encode parameters. ``cpu`` is always present; ``gpu`` keeps
+# the nvidia nvenc entry for backward compatibility (else none -> cpu fallback).
 VIDEO_PARAMS: dict[str, dict[str, tuple[str, list[str]] | None]] = {
     "h264_main": {
         "cpu": ("libx264", ["-profile:v", "main", "-pix_fmt", "yuv420p", "-preset", "medium", "-crf", "18"]),
-        "gpu": ("h264_nvenc", ["-profile:v", "main", "-pix_fmt", "yuv420p", "-cq", "19"]),
+        "gpu": GPU_VIDEO_PARAMS["nvidia"]["h264_main"],
     },
     "h264_high": {
         "cpu": ("libx264", ["-profile:v", "high", "-pix_fmt", "yuv420p", "-preset", "medium", "-crf", "18"]),
-        "gpu": ("h264_nvenc", ["-profile:v", "high", "-pix_fmt", "yuv420p", "-cq", "19"]),
+        "gpu": GPU_VIDEO_PARAMS["nvidia"]["h264_high"],
     },
     "h264_high10": {
         "cpu": ("libx264", ["-profile:v", "high10", "-pix_fmt", "yuv420p10le", "-preset", "slow", "-crf", "19"]),
@@ -41,11 +89,11 @@ VIDEO_PARAMS: dict[str, dict[str, tuple[str, list[str]] | None]] = {
     },
     "h265_main": {
         "cpu": ("libx265", ["-profile:v", "main", "-pix_fmt", "yuv420p", "-preset", "medium", "-crf", "20"]),
-        "gpu": ("hevc_nvenc", ["-profile:v", "main", "-pix_fmt", "yuv420p", "-cq", "19"]),
+        "gpu": GPU_VIDEO_PARAMS["nvidia"]["h265_main"],
     },
     "h265_main10": {
         "cpu": ("libx265", ["-profile:v", "main10", "-pix_fmt", "yuv420p10le", "-preset", "slow", "-crf", "21"]),
-        "gpu": ("hevc_nvenc", ["-profile:v", "main10", "-pix_fmt", "p010le", "-cq", "20"]),
+        "gpu": GPU_VIDEO_PARAMS["nvidia"]["h265_main10"],
     },
     "h265_main12": {
         "cpu": ("libx265", ["-profile:v", "main12", "-pix_fmt", "yuv420p12le", "-preset", "slow", "-crf", "22"]),
@@ -57,7 +105,7 @@ VIDEO_PARAMS: dict[str, dict[str, tuple[str, list[str]] | None]] = {
     },
     "av1_main": {
         "cpu": ("libsvtav1", ["-preset", "6", "-crf", "32"]),
-        "gpu": ("av1_nvenc", ["-pix_fmt", "yuv420p", "-cq", "28"]),
+        "gpu": GPU_VIDEO_PARAMS["nvidia"]["av1_main"],
     },
     "prores_422_lt": {"cpu": ("prores_ks", ["-profile:v", "1", "-pix_fmt", "yuv422p10le"]), "gpu": None},
     "prores_422": {"cpu": ("prores_ks", ["-profile:v", "2", "-pix_fmt", "yuv422p10le"]), "gpu": None},
@@ -81,14 +129,23 @@ AUDIO_ARGS: dict[str, list[str]] = {
 }
 
 
-def gpu_available_for(codec: str) -> bool:
-    return VIDEO_PARAMS.get(normalize_codec(codec), _DEFAULT_VIDEO)["gpu"] is not None
+def gpu_encoder_for(codec: str, backend: str) -> str | None:
+    entry = GPU_VIDEO_PARAMS.get(backend, {}).get(normalize_codec(codec))
+    return entry[0] if entry else None
 
 
-def video_encode_args(codec: str, use_gpu: bool) -> list[str]:
-    params = VIDEO_PARAMS.get(normalize_codec(codec), _DEFAULT_VIDEO)
-    entry = params["gpu"] if (use_gpu and params["gpu"] is not None) else params["cpu"]
-    encoder, extra = entry  # type: ignore[misc]
+def gpu_available_for(codec: str, backend: str = "nvidia") -> bool:
+    return gpu_encoder_for(codec, backend) is not None
+
+
+def video_encode_args(codec: str, use_gpu: bool, gpu_backend: str | None = None) -> list[str]:
+    norm = normalize_codec(codec)
+    if use_gpu:
+        entry = GPU_VIDEO_PARAMS.get(gpu_backend or "nvidia", {}).get(norm)
+        if entry is not None:
+            encoder, extra = entry
+            return ["-c:v", encoder, *extra]
+    encoder, extra = VIDEO_PARAMS.get(norm, _DEFAULT_VIDEO)["cpu"]  # type: ignore[misc]
     return ["-c:v", encoder, *extra]
 
 
@@ -437,6 +494,8 @@ def build_reencode_args(
     grid_rate: str | None = None,
     seek_origin: Fraction = Fraction(0),
     video_filter: str | None = None,
+    gpu_backend: str | None = None,
+    vaapi_device: str | None = None,
 ) -> list[str]:
     """Re-encode the whole input (pre-cut clip) or a [seek, seek+dur] range.
 
@@ -447,7 +506,11 @@ def build_reencode_args(
     :func:`~amverge.core.video.probe_utils.probe_seek_origin`.
     ``video_filter`` is appended to the video chain (see :func:`fit_filter`)."""
     ext = Path(out).suffix.lstrip(".").lower()
+    norm_codec = normalize_codec(codec)
+    using_vaapi = use_gpu and gpu_backend == "vaapi" and gpu_encoder_for(norm_codec, "vaapi") is not None
     args = ["-y"]
+    if using_vaapi:
+        args += ["-vaapi_device", vaapi_device or "/dev/dri/renderD128"]
     cut = None
     grid = grid_rate or frame_rate
     if frames and grid:
@@ -461,7 +524,13 @@ def build_reencode_args(
         args += cut.output_args
     elif dur_ms and dur_ms > 0:
         args += ["-t", _time_str(dur_ms)]
-    args += ["-vf", f"setpts=PTS-STARTPTS,{video_filter}" if video_filter else "setpts=PTS-STARTPTS"]
+    vf_parts = ["setpts=PTS-STARTPTS"]
+    if video_filter:
+        vf_parts.append(video_filter)
+    if using_vaapi:
+        vaapi_fmt = "p010" if norm_codec == "h265_main10" else "nv12"
+        vf_parts.append(f"format={vaapi_fmt},hwupload")
+    args += ["-vf", ",".join(vf_parts)]
     if audio not in ("none", "copy"):
         # aresample pins the first sample to 0 and fills or trims to keep audio
         # against video. without it a segment whose audio starts a fraction late
@@ -470,7 +539,7 @@ def build_reencode_args(
         args += ["-af", cut.audio_filters(chain) if cut else chain]
     if frame_rate:
         args += ["-r:v:0", frame_rate]
-    args += video_encode_args(codec, use_gpu)
+    args += video_encode_args(codec, use_gpu, gpu_backend=gpu_backend)
     args += audio_args(audio)
     if audio == "copy":
         # a copied stream otherwise keeps every packet back to the keyframe the seek landed on
