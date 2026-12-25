@@ -640,9 +640,11 @@ def decode_video_frames_nelux(input_video: str | Path) -> np.ndarray:
     if codec not in NVDEC_CODECS:
         raise RuntimeError(f"NVDEC does not decode {codec or 'this video'} reliably")
 
+    from ..infra.hardware import is_rocm_torch
+
     VideoReader = _get_nelux_video_reader()
-    # labelled separately because nelux silently drops to cpu without cuda
-    decode_accelerator = "nvdec" if torch.cuda.is_available() else "cpu"
+    # labelled separately because nelux silently drops to cpu without NVIDIA cuda
+    decode_accelerator = "nvdec" if (torch.cuda.is_available() and not is_rocm_torch(torch)) else "cpu"
     label = "Nelux NVDEC" if decode_accelerator == "nvdec" else "Nelux CPU"
 
     log(f"Running {label} video decode...")
