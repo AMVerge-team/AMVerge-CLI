@@ -105,6 +105,8 @@ def resolve_gpu(hardware: str, codec: str) -> bool:
         import torch
         if getattr(getattr(torch, "version", None), "hip", None):
             return False
+        if "+rocm" in str(getattr(torch, "__version__", "")).lower():
+            return False
         return bool(torch.cuda.is_available())
     except ImportError:
         return False

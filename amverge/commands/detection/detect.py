@@ -299,7 +299,7 @@ def _detect_ipc(
             phase1_scenes=phase1_scenes,
             phase2_scenes=phase2_scenes,
             keyframes=keyframes,
-            use_cuda=prof.is_nvidia,
+            use_cuda=(prof.backend != "cpu"),
             poster_path_fn=_thumb_path,
             emit_ipc_events=True,
             on_phase2_start=lambda total: (

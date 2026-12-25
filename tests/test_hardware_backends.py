@@ -451,6 +451,93 @@ def test_smart_cut_resolves_working_gpu_backend():
         assert _resolve_preview_gpu_backend("ffmpeg", use_cuda=True) is None
 
 
+def test_resolve_gpu_rejects_rocm_version_tag_without_hip_attr():
+    from amverge.core.codec.codec_utils import resolve_gpu
+
+    t_rocm_tag = _fake_torch(cuda=True, hip=None, cuda_mem_gb=16.0)
+    t_rocm_tag.__version__ = "2.15.0+rocm10.2.0"
+    with mock.patch.dict("sys.modules", {"torch": t_rocm_tag}):
+        assert resolve_gpu("auto", "h264_high") is False
+
+
+def test_non_nvidia_preview_cuts_enable_multi_vendor_hw_probe(tmp_path):
+    from pathlib import Path
+    from amverge import pipeline
+    from amverge.commands.detection import detect as detect_cmd
+    from amverge.core.cutting import smart_cut
+    from amverge.core.detection import ai_scene_detection
+    from amverge.core.infra import hardware
+    from amverge.core.wrappers.amverge_video import AmvergeVideo
+
+    # 1. AmvergeVideo.cut_scene(..., use_cuda=None) enables multi-vendor GPU probing on non-CPU profiles
+    video_path = tmp_path / "ep.mp4"
+    video_path.write_bytes(b"")
+    vid = object.__new__(AmvergeVideo)
+    vid._path = video_path
+    vid.__dict__["keyframes"] = [0.0]
+
+    for backend, expected in (("mps", True), ("rocm", True), ("xpu", True), ("cuda", True), ("cpu", False)):
+        seen: list[bool] = []
+
+        def fake_cut(_src, _s, _e, _i, out_dir, _kf, _mode, use_cuda):
+            seen.append(use_cuda)
+            out = Path(out_dir) / "out.mp4"
+            out.write_bytes(b"")
+            return str(out), "reencode", 0.0
+
+        fake_prof = SimpleNamespace(backend=backend, is_nvidia=(backend == "cuda"))
+        with mock.patch.object(hardware, "detect_hardware_profile", return_value=fake_prof), \
+             mock.patch.object(smart_cut, "cut_scene", side_effect=fake_cut):
+            vid.cut_scene(0.0, 1.0, tmp_path / f"{backend}.mp4", mode="reencode", use_cuda=None)
+        assert seen == [expected], f"AmvergeVideo backend={backend}"
+
+    # 2. pipeline.detect_scenes passes use_cuda=(prof.backend != "cpu") for non-NVIDIA GPUs
+    for backend, expected in (("mps", True), ("rocm", True), ("xpu", True), ("cpu", False)):
+        captured: list[bool] = []
+
+        def fake_two_phase(**kwargs):
+            captured.append(kwargs["use_cuda"])
+            return {0: {"clip_path": str(tmp_path / "s0.mp4"), "clip_mode": "reencode"}}
+
+        fake_prof = SimpleNamespace(backend=backend, is_nvidia=False, torch_device=backend)
+        with mock.patch.object(ai_scene_detection, "TRANSNET_AVAILABLE", True), \
+             mock.patch.object(ai_scene_detection, "detect_transnet_with_fallback", return_value=([(0.0, 1.0)], [(0, 24)])), \
+             mock.patch.object(hardware, "detect_hardware_profile", return_value=fake_prof), \
+             mock.patch.object(smart_cut, "run_two_phase_cuts", side_effect=fake_two_phase):
+            pipeline.detect_scenes(str(video_path), str(tmp_path / f"pipe_{backend}"), method="transnetv2", similarity=False)
+        assert captured == [expected], f"pipeline backend={backend}"
+
+    # 3. detect._detect_ipc passes use_cuda=(prof.backend != "cpu") for non-NVIDIA GPUs
+    from amverge.core.infra import ipc as ipc_mod
+
+    for backend, expected in (("mps", True), ("rocm", True), ("xpu", True), ("cpu", False)):
+        captured_ipc: list[bool] = []
+
+        def fake_two_phase_ipc(**kwargs):
+            captured_ipc.append(kwargs["use_cuda"])
+            return {0: {"clip_path": str(tmp_path / "s0.mp4"), "clip_mode": "reencode"}}
+
+        fake_prof = SimpleNamespace(backend=backend, is_nvidia=False, torch_device=backend)
+        with mock.patch.object(ai_scene_detection, "TRANSNET_AVAILABLE", True), \
+             mock.patch.object(ai_scene_detection, "detect_transnet_with_fallback", return_value=([(0.0, 1.0)], [(0, 24)])), \
+             mock.patch.object(hardware, "detect_hardware_profile", return_value=fake_prof), \
+             mock.patch.object(smart_cut, "exact_copy_supported", return_value=False), \
+             mock.patch.object(smart_cut, "run_two_phase_cuts", side_effect=fake_two_phase_ipc), \
+             mock.patch.object(ipc_mod, "emit_progress"), \
+             mock.patch.object(ipc_mod, "emit_event"):
+            detect_cmd._detect_ipc(
+                video_path,
+                tmp_path / f"ipc_{backend}",
+                "transnetv2",
+                0.0,
+                1,
+                0.0,
+                30.0,
+                5.0,
+            )
+        assert captured_ipc == [expected], f"detect._detect_ipc backend={backend}"
+
+
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS VideoToolbox only")
 def test_videotoolbox_real_export_and_av1_fallback(media_files, tmp_path):
     from amverge.core.export import ExportJob, ExportSettings, export_scenes
