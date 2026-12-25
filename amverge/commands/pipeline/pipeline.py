@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from functools import cache
 from pathlib import Path
+import sys
 
 import typer
 
@@ -362,7 +363,12 @@ def pipeline(
         return
 
     if delete:
-        if delete_preset(delete):
+        try:
+            removed = delete_preset(delete)
+        except ValueError as exc:
+            fail(str(exc))
+            raise typer.Exit(1)
+        if removed:
             ok(f"Deleted preset: {delete}")
         else:
             fail(f"Preset not found: {delete}")
@@ -370,7 +376,11 @@ def pipeline(
 
     config = {"operations": []}
     if load:
-        loaded = load_preset(load)
+        try:
+            loaded = load_preset(load)
+        except ValueError as exc:
+            fail(str(exc))
+            raise typer.Exit(1)
         if loaded is None:
             fail(f"Preset not found: {load}")
             raise typer.Exit(1)
@@ -426,10 +436,13 @@ def pipeline(
         if "interpolate" in config["operations"]:
             config["interpolate"] = _prompt_interpolate(config.get("interpolate"))
 
-    from ...core.infra.ffmpeg_bootstrap import is_portable_ffmpeg_installed, ensure_ffmpeg
-    if not is_portable_ffmpeg_installed():
+    from ...core.infra.ffmpeg_bootstrap import is_ffmpeg_available, ensure_ffmpeg
+    if not is_ffmpeg_available():
+        if sys.platform != "win32":
+            fail("FFmpeg not found on PATH. Install it (e.g. 'brew install ffmpeg' or via your package manager).")
+            raise typer.Exit(1)
         console.print("  [warn]FFmpeg not found.[/warn]")
-        if confirm("Download portable FFmpeg?", default=True):
+        if yes or confirm("Download portable FFmpeg?", default=True):
             with make_progress() as progress:
                 tid = progress.add_task("Downloading FFmpeg...", total=100)
                 ensure_ffmpeg(progress_cb=lambda p, m: progress.update(tid, completed=p, description=m))
@@ -469,11 +482,19 @@ def pipeline(
         if confirm("Save these settings as a preset?", default=False):
             save_name = text_input("Preset name", "my_pipeline")
             if save_name:
-                save_preset(save_name, config)
+                try:
+                    save_preset(save_name, config)
+                except ValueError as exc:
+                    fail(str(exc))
+                    raise typer.Exit(1)
                 ok(f"Saved preset: {save_name}")
 
     if save and not load:
-        save_preset(save, config)
+        try:
+            save_preset(save, config)
+        except ValueError as exc:
+            fail(str(exc))
+            raise typer.Exit(1)
         ok(f"Saved preset: {save}")
 
     if not confirm("Run pipeline?", default=True):
