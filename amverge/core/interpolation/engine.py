@@ -11,6 +11,7 @@ from typing import Callable, Optional
 import numpy as np
 
 from ..infra.binaries import get_ffmpeg
+from ..infra.hardware import empty_device_cache
 from .registry import QUALITY_PRESETS, get_model
 from .weight_loader import is_weight_downloaded, load_weights_if_available
 
@@ -26,7 +27,14 @@ except ImportError:
 
 
 def _get_device():
-    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    try:
+        from ..infra.hardware import detect_hardware_profile, set_active_torch_device
+
+        prof = detect_hardware_profile()
+        set_active_torch_device(prof.torch_device)
+        return torch.device(prof.torch_device)
+    except Exception:
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
 def _frame_to_tensor(frame, device):
@@ -233,7 +241,7 @@ def interpolate_video(
                     model.flownet.f0 = saved_f0
                     model.flownet.f1 = saved_f1
 
-                    with torch.autocast(device_type=str(device), enabled=(device.type == "cuda")):
+                    with torch.autocast(device_type=device.type, enabled=(device.type == "cuda")):
                         mid = model(p0_padded, t0_padded, alpha)
 
                     mid_unpadded = _unpad_tensor_body(mid, h, w)
@@ -259,8 +267,7 @@ def interpolate_video(
             frame_idx += 1
             if frame_idx % 10 == 0:
                 gc.collect()
-                if device.type == "cuda":
-                    torch.cuda.empty_cache()
+                empty_device_cache(str(device))
 
             if progress_cb or preview_cb:
                 pct = min(100, int((frame_idx / max(1, total_frames - 1)) * 100))
@@ -271,8 +278,7 @@ def interpolate_video(
 
         del model
         gc.collect()
-        if device.type == "cuda":
-            torch.cuda.empty_cache()
+        empty_device_cache(str(device))
 
     finally:
         cap.release()
@@ -315,7 +321,7 @@ def _interpolate_pair_pervfi(ffmpeg_proc, model, device, prev_tensor, curr_frame
 
     for f in range(1, factor):
         alpha = f / factor
-        with torch.autocast(device_type=str(device), enabled=(device.type == "cuda")):
+        with torch.autocast(device_type=device.type, enabled=(device.type == "cuda")):
             mid = model.inference_rand_noise(p0_padded, t0_padded, heat=0.3, time=alpha)
 
         mid_unpadded = mid[:, :, :h, :w]

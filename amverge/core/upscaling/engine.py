@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from ..infra.errors import log_exception
+from ..infra.hardware import empty_device_cache
 from .anime4k import upscale_video_anime4k
 from .artcnn import upscale_video_artcnn
 from .ffmpeg_helpers import CREATE_NO_WINDOW, build_ffmpeg_pipe, get_color_args, mux_audio
@@ -40,14 +41,21 @@ def _get_dispatch_info(model_key):
 
 
 def _get_device():
-    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    try:
+        from ..infra.hardware import detect_hardware_profile, set_active_torch_device
+
+        prof = detect_hardware_profile()
+        set_active_torch_device(prof.torch_device)
+        return torch.device(prof.torch_device)
+    except Exception:
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
 def _tensor_to_frame(tensor, device="cuda"):
     frame = tensor.squeeze(0).permute(1, 2, 0).detach()
     frame = torch.clamp(frame, 0, 1)
     frame = (frame * 255).contiguous().to(torch.uint8)
-    if device == "cuda" or str(frame.device).startswith("cuda"):
+    if frame.device.type != "cpu":
         frame = frame.cpu()
     return cv2.cvtColor(frame.numpy(), cv2.COLOR_RGB2BGR)
 
@@ -146,16 +154,15 @@ def _upscale_ml(input_path, output_path, model_key, entry, scale, preset, fit_w,
             frame_idx += 1
             if frame_idx % 5 == 0:
                 gc.collect()
-            if device.type == "cuda" and frame_idx % 10 == 0:
-                torch.cuda.empty_cache()
+            if frame_idx % 10 == 0:
+                empty_device_cache(str(device))
             if progress_cb:
                 pct = min(100, int((frame_idx / total_frames) * 100))
                 progress_cb(pct, f"Upscaling... {frame_idx}/{total_frames}")
     finally:
         cap.release()
         del model
-        if device.type == "cuda":
-            torch.cuda.empty_cache()
+        empty_device_cache(str(device))
         try:
             ffmpeg_proc.stdin.close()
         except Exception as exc:

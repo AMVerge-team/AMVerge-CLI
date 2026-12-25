@@ -178,11 +178,19 @@ def generate_depth_map(
         download_model(encoder, progress_cb=progress_cb)
 
     config = MODEL_CONFIGS[encoder]
-    device = (
-        "cuda" if torch.cuda.is_available()
-        else "mps" if torch.backends.mps.is_available()
-        else "cpu"
-    )
+    try:
+        from ..infra.hardware import detect_hardware_profile, empty_device_cache, set_active_torch_device
+
+        prof = detect_hardware_profile()
+        device = prof.torch_device
+        set_active_torch_device(device)
+    except Exception:
+        empty_device_cache = None
+        device = (
+            "cuda" if torch.cuda.is_available()
+            else "mps" if torch.backends.mps.is_available()
+            else "cpu"
+        )
 
     model_kwargs = {
         k: v for k, v in config.items()
@@ -279,7 +287,9 @@ def generate_depth_map(
             frame_idx += 1
             if frame_idx % 50 == 0:
                 gc.collect()
-                if device == "cuda":
+                if empty_device_cache is not None:
+                    empty_device_cache(device)
+                elif device.startswith("cuda"):
                     torch.cuda.empty_cache()
 
             if progress_cb or preview_cb:
@@ -298,7 +308,9 @@ def generate_depth_map(
         cap.release()
         del model
         gc.collect()
-        if device == "cuda":
+        if empty_device_cache is not None:
+            empty_device_cache(device)
+        elif device.startswith("cuda"):
             torch.cuda.empty_cache()
         try:
             ffmpeg_proc.stdin.close()

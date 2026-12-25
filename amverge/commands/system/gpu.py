@@ -34,23 +34,65 @@ def gpu(
 
     try:
         import torch
+        from ...core.infra.hardware import detect_hardware_profile, is_rocm_torch
+
         torch_version = torch.__version__
+        prof = detect_hardware_profile()
+        is_rocm = is_rocm_torch(torch)
         cuda_available = torch.cuda.is_available()
+        xpu_available = bool(getattr(torch, "xpu", None) and torch.xpu.is_available())
+        mps_available = bool(
+            getattr(torch.backends, "mps", None) and torch.backends.mps.is_available()
+        )
+        backend_labels = {
+            "rocm": "ROCm (AMD)",
+            "cuda": "CUDA (NVIDIA)",
+            "xpu": "XPU (Intel)",
+            "mps": "MPS (Apple Silicon)",
+            "cpu": "CPU",
+        }
 
-        t.add_row("torch version",   torch_version)
-        t.add_row("CUDA available",  "[accent]yes[/]" if cuda_available else "[warn]no[/]")
+        t.add_row("torch version", torch_version)
+        t.add_row("Backend", backend_labels.get(prof.backend, prof.backend))
 
-        if cuda_available:
-            t.add_row("CUDA version",    torch.version.cuda or "-")
+        if is_rocm:
+            t.add_row("ROCm available", "[accent]yes[/]" if cuda_available else "[warn]no[/]")
+            if cuda_available:
+                t.add_row("HIP version", getattr(torch.version, "hip", None) or "-")
+                device_count = torch.cuda.device_count()
+                t.add_row("GPU count", str(device_count))
+                for i in range(device_count):
+                    name = torch.cuda.get_device_name(i)
+                    props = torch.cuda.get_device_properties(i)
+                    vram_gb = props.total_memory / (1024 ** 3)
+                    t.add_row(f"GPU {i}", f"{name}  ({vram_gb:.1f} GB VRAM)")
+            else:
+                t.add_row("GPU", "[muted]none - will use CPU[/]")
+        elif cuda_available:
+            t.add_row("CUDA available", "[accent]yes[/]")
+            t.add_row("CUDA version", torch.version.cuda or "-")
             device_count = torch.cuda.device_count()
-            t.add_row("GPU count",       str(device_count))
+            t.add_row("GPU count", str(device_count))
             for i in range(device_count):
                 name = torch.cuda.get_device_name(i)
                 props = torch.cuda.get_device_properties(i)
                 vram_gb = props.total_memory / (1024 ** 3)
-                t.add_row(f"GPU {i}",    f"{name}  ({vram_gb:.1f} GB VRAM)")
+                t.add_row(f"GPU {i}", f"{name}  ({vram_gb:.1f} GB VRAM)")
+        elif xpu_available:
+            t.add_row("XPU available", "[accent]yes[/]")
+            device_count = torch.xpu.device_count()
+            t.add_row("GPU count", str(device_count))
+            for i in range(device_count):
+                name = torch.xpu.get_device_name(i)
+                props = torch.xpu.get_device_properties(i)
+                vram_gb = props.total_memory / (1024 ** 3)
+                t.add_row(f"GPU {i}", f"{name}  ({vram_gb:.1f} GB VRAM)")
+        elif mps_available:
+            t.add_row("MPS available", "[accent]yes[/]")
+            t.add_row("GPU", f"{prof.device_name}  ({prof.vram_gb:.1f} GB Unified)")
         else:
-            t.add_row("GPU",             "[muted]none - will use CPU[/]")
+            t.add_row("CUDA available", "[warn]no[/]")
+            t.add_row("GPU", "[muted]none - will use CPU[/]")
 
     except ImportError:
         t.add_row("torch",           "[error]not installed[/]")
@@ -135,5 +177,14 @@ def gpu(
             t3.add_row("interpolation", "[muted]not installed[/]  pip install amverge[interpolation]")
     except ImportError:
         t3.add_row("interpolation", "[muted]not installed[/]  pip install amverge[interpolation]")
+
+    try:
+        import onnxruntime as ort
+
+        providers = ort.get_available_providers()
+        prov_str = ", ".join(providers) if providers else "none"
+        t3.add_row("onnxruntime", f"[accent]installed[/]  v{ort.__version__} ({prov_str})")
+    except ImportError:
+        t3.add_row("onnxruntime", "[muted]not installed[/]  pip install amverge[upscale]")
 
     console.print(t3)

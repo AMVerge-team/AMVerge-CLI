@@ -34,7 +34,26 @@ def _hw_device() -> Optional[str]:
         available = set(hwdevices_available())
     except Exception:  # noqa: BLE001 - an older PyAV without the api decodes on the CPU as before
         return None
-    return next((d for d in _PREFERRED.get(sys.platform, _OTHER) if d in available), None)
+
+    skip_cuda = False
+    try:
+        from ..infra.hardware import detect_hardware_profile, is_rocm_torch
+
+        # PyAV lists compiled-in hwaccels, not physical adapters; probe host hardware with "auto"
+        # (ignoring AMVERGE_AI_DEVICE=cpu) so ROCm/XPU skips NVDEC cuda and uses d3d11va / vaapi.
+        if is_rocm_torch():
+            skip_cuda = True
+        else:
+            profile = detect_hardware_profile("auto")
+            if profile.is_rocm or profile.backend == "xpu":
+                skip_cuda = True
+    except Exception:
+        pass
+
+    candidates = _PREFERRED.get(sys.platform, _OTHER)
+    if skip_cuda:
+        candidates = tuple(d for d in candidates if d != "cuda")
+    return next((d for d in candidates if d in available), None)
 
 
 _DISCRETE_HW_BACKENDS = frozenset({"cuda", "d3d11va", "vaapi"})
@@ -114,9 +133,9 @@ class ResizedCuvidDecoder:
         if _hw_device() != "cuda" or sys.platform not in ("win32", "linux"):
             return None
         try:
-            from ..infra.hardware import detect_hardware_profile
+            from ..infra.hardware import detect_hardware_profile, is_rocm_torch
 
-            if detect_hardware_profile().is_rocm:
+            if is_rocm_torch() or detect_hardware_profile("auto").is_rocm:
                 return None
         except Exception:
             pass

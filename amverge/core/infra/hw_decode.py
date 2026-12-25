@@ -152,12 +152,9 @@ def probe_decode_capabilities(ffmpeg_exe: Optional[str] = None) -> DecodeCapabil
 
 
 def _is_rocm_torch() -> bool:
-    try:
-        import torch
+    from .hardware import is_rocm_torch
 
-        return bool(getattr(getattr(torch, "version", None), "hip", None))
-    except Exception:
-        return False
+    return is_rocm_torch()
 
 
 def build_ffmpeg_decode_candidates(
@@ -200,7 +197,7 @@ def build_ffmpeg_decode_candidates(
         return [("cpu", cpu_cmd)]
 
     dev_str = str(device_hint or "").strip().lower()
-    is_rocm_hint = dev_str == "rocm" or (dev_str.startswith("cuda") and _is_rocm_torch())
+    is_rocm_hint = dev_str.startswith("rocm") or (dev_str.startswith("cuda") and _is_rocm_torch())
     skip_h264_10bit = codec == "h264" and high_bit_depth
     cuvid_supported = codec in NVDEC_CODECS and not skip_h264_10bit
 

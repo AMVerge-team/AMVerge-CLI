@@ -43,43 +43,47 @@ def bench(
     # transnetv2
     if not skip_ml:
         try:
-            import torch
-            device = "cuda" if torch.cuda.is_available() else "cpu"
+            import torch  # noqa: F401
+            from ...core.infra.hardware import detect_hardware_profile
+
+            prof = detect_hardware_profile()
+            device = prof.torch_device
+            device_label = f"{prof.backend}:{prof.device_index}" if prof.backend in ("cuda", "rocm", "xpu") else prof.backend
 
             with make_progress(transient=True) as progress:
-                progress.add_task(f"TransNetV2 decode ({device})...", total=None)
+                progress.add_task(f"TransNetV2 decode ({device_label})...", total=None)
                 t0 = time.perf_counter()
                 from ...core.detection.ai_scene_detection import decode_video_frames_nelux
-                try:
+                from ...core.detection.nelux_runtime import nelux_available
+                if prof.is_nvidia and nelux_available():
                     frames = decode_video_frames_nelux(video)
                     decode_elapsed = time.perf_counter() - t0
                     n_frames = len(frames)
                     results.append((
-                        f"nelux decode ({device})",
+                        f"nelux decode ({device_label})",
                         f"{decode_elapsed:.2f}s",
                         f"{n_frames:,} frames  {n_frames / decode_elapsed:.0f} fps throughput",
                     ))
 
                     with make_progress(transient=True) as progress2:
-                        progress2.add_task(f"TransNetV2 inference ({device})...", total=None)
+                        progress2.add_task(f"TransNetV2 inference ({device_label})...", total=None)
                         t0 = time.perf_counter()
                         from ...core.detection.ai_scene_detection import run_model_one_pass
-                        scenes_secs, scenes_frames = run_model_one_pass(frames, video)
+                        scenes_secs, scenes_frames = run_model_one_pass(frames, video, device=device)
                         infer_elapsed = time.perf_counter() - t0
 
                     results.append((
-                        f"TransNetV2 inference ({device})",
+                        f"TransNetV2 inference ({device_label})",
                         f"{infer_elapsed:.2f}s",
                         f"{len(scenes_secs):,} scenes detected  {n_frames / infer_elapsed:.0f} fps throughput",
                     ))
-
-                except ImportError:
+                else:
                     t0 = time.perf_counter()
                     from ...core.detection.ai_scene_detection import decode_and_detect_scenes
-                    scenes_secs, _ = decode_and_detect_scenes(video)
+                    scenes_secs, _ = decode_and_detect_scenes(video, device=device)
                     total_elapsed = time.perf_counter() - t0
                     results.append((
-                        f"TransNetV2 full ({device})",
+                        f"TransNetV2 full ({device_label})",
                         f"{total_elapsed:.2f}s",
                         f"{len(scenes_secs):,} scenes detected",
                     ))

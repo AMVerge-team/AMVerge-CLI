@@ -2,6 +2,7 @@ import gc
 import os
 import subprocess
 import threading
+from typing import Optional, Sequence
 
 import numpy as np
 
@@ -9,6 +10,59 @@ from ..infra.config import get_models_dir
 from ..infra.model_store import download_with_resume
 from .ffmpeg_helpers import CREATE_NO_WINDOW, build_ffmpeg_pipe, get_color_args, mux_audio
 from .registry import QUALITY_PRESETS, get_model
+
+ARTCNN_PREFERRED_PROVIDERS: tuple[str, ...] = (
+    "CUDAExecutionProvider",
+    "ROCMExecutionProvider",
+    "DmlExecutionProvider",
+    "CPUExecutionProvider",
+)
+
+
+def select_artcnn_providers(available: Optional[Sequence[str]] = None) -> list[str]:
+    """Select ONNX Runtime execution providers for ArtCNN (CUDA -> ROCm -> DirectML -> CPU)."""
+    if os.environ.get("AMVERGE_AI_DEVICE", "").strip().lower() == "cpu":
+        return ["CPUExecutionProvider"]
+    if available is None:
+        try:
+            import onnxruntime
+
+            available = onnxruntime.get_available_providers()
+        except Exception:
+            available = []
+    avail_set = set(available or ())
+    providers = [ep for ep in ARTCNN_PREFERRED_PROVIDERS if ep in avail_set]
+    if "CPUExecutionProvider" not in providers:
+        providers.append("CPUExecutionProvider")
+    return providers
+
+
+def _create_artcnn_session(onnxruntime, model_path: str, providers: Sequence[str]):
+    """Build an ArtCNN InferenceSession with DirectML-safe options and CPU fallback."""
+    def _make_options(for_dml: bool):
+        so = onnxruntime.SessionOptions()
+        so.enable_cpu_mem_arena = False
+        so.enable_mem_pattern = False
+        if for_dml and hasattr(onnxruntime, "ExecutionMode"):
+            so.execution_mode = onnxruntime.ExecutionMode.ORT_SEQUENTIAL
+        return so
+
+    ordered = list(providers) or ["CPUExecutionProvider"]
+    uses_dml = "DmlExecutionProvider" in ordered
+    try:
+        return onnxruntime.InferenceSession(
+            model_path,
+            sess_options=_make_options(uses_dml),
+            providers=ordered,
+        )
+    except Exception:
+        if ordered == ["CPUExecutionProvider"]:
+            raise
+        return onnxruntime.InferenceSession(
+            model_path,
+            sess_options=_make_options(False),
+            providers=["CPUExecutionProvider"],
+        )
 
 
 def get_artcnn_dir():
@@ -81,26 +135,19 @@ def upscale_video_artcnn(input_path, output_path, model_key, entry, scale, prese
 
     q = QUALITY_PRESETS.get(preset, QUALITY_PRESETS["high"])
 
-    providers = []
-    if "CUDAExecutionProvider" in onnxruntime.get_available_providers():
-        providers.append("CUDAExecutionProvider")
-    providers.append("CPUExecutionProvider")
+    providers = select_artcnn_providers()
 
     if not is_artcnn_downloaded(model_key):
         download_artcnn(model_key, progress_cb)
 
-    so = onnxruntime.SessionOptions()
-    so.enable_cpu_mem_arena = False
-    so.enable_mem_pattern = False
-
-    session = onnxruntime.InferenceSession(get_artcnn_path(model_key), sess_options=so, providers=providers)
+    session = _create_artcnn_session(onnxruntime, get_artcnn_path(model_key), providers)
     input_name = session.get_inputs()[0].name
 
     chroma_session = None
     chroma_input = None
     chroma_path = get_artcnn_chroma_path(model_key)
     if chroma_path:
-        chroma_session = onnxruntime.InferenceSession(chroma_path, sess_options=so, providers=providers)
+        chroma_session = _create_artcnn_session(onnxruntime, chroma_path, providers)
         chroma_input = chroma_session.get_inputs()[0].name
 
     cap = cv2.VideoCapture(str(input_path))
