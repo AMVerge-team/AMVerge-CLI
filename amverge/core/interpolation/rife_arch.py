@@ -17,13 +17,20 @@ v2 (4.20-4.25, heavy, lite), v4.7, and the v1 line (4.6, ...) - without a
 per-model table. Non-RIFE checkpoints (e.g. PerVFI) raise a clear error.
 """
 
+from collections import OrderedDict
 from dataclasses import dataclass
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-_WARP_GRID_CACHE: dict[tuple, torch.Tensor] = {}
+_MAX_WARP_GRID_CACHE = 8
+_WARP_GRID_CACHE: OrderedDict[tuple, torch.Tensor] = OrderedDict()
+
+
+def clear_warp_grid_cache() -> None:
+    """Release cached coordinate grids so VRAM is freed after interpolation."""
+    _WARP_GRID_CACHE.clear()
 
 
 def _warp(img: torch.Tensor, flow: torch.Tensor) -> torch.Tensor:
@@ -31,15 +38,25 @@ def _warp(img: torch.Tensor, flow: torch.Tensor) -> torch.Tensor:
     key = (flow.device, b, h, w, flow.dtype)
     base = _WARP_GRID_CACHE.get(key)
     if base is None:
-        ys = torch.linspace(-1.0, 1.0, h, device=flow.device, dtype=torch.float32)
-        xs = torch.linspace(-1.0, 1.0, w, device=flow.device, dtype=torch.float32)
-        grid_y, grid_x = torch.meshgrid(ys, xs, indexing="ij")
-        base = torch.stack((grid_x, grid_y), dim=-1).unsqueeze(0).expand(b, -1, -1, -1).to(flow.dtype)
+        with torch.no_grad():
+            ys = torch.linspace(-1.0, 1.0, h, device=flow.device, dtype=torch.float32)
+            xs = torch.linspace(-1.0, 1.0, w, device=flow.device, dtype=torch.float32)
+            grid_y, grid_x = torch.meshgrid(ys, xs, indexing="ij")
+            base = (
+                torch.stack((grid_x, grid_y), dim=-1)
+                .unsqueeze(0)
+                .expand(b, -1, -1, -1)
+                .to(flow.dtype)
+            )
         _WARP_GRID_CACHE[key] = base
+        while len(_WARP_GRID_CACHE) > _MAX_WARP_GRID_CACHE:
+            _WARP_GRID_CACHE.popitem(last=False)
+    else:
+        _WARP_GRID_CACHE.move_to_end(key)
 
     ih, iw = img.shape[2], img.shape[3]
-    norm_u = flow[:, 0] / ((iw - 1.0) / 2.0)
-    norm_v = flow[:, 1] / ((ih - 1.0) / 2.0)
+    norm_u = flow[:, 0] / max((iw - 1.0) / 2.0, 1.0)
+    norm_v = flow[:, 1] / max((ih - 1.0) / 2.0, 1.0)
     sample_grid = base + torch.stack((norm_u, norm_v), dim=-1)
 
     return F.grid_sample(

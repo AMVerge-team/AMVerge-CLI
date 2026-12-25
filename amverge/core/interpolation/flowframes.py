@@ -64,7 +64,8 @@ def _kill_existing(timeout: float = 10.0) -> bool:
         try:
             r = subprocess.run(
                 ["tasklist", "/FI", "IMAGENAME eq Flowframes.exe", "/NH"],
-                capture_output=True, text=True, creationflags=CREATE_NO_WINDOW,
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                creationflags=CREATE_NO_WINDOW,
             )
             if "Flowframes.exe" not in r.stdout:
                 return True
@@ -87,22 +88,43 @@ def _find_session_log(logs_dir: str, known_sessions: set[str]) -> Optional[str]:
     return None
 
 
-def _find_newest_output(output_dir: str, start_time: float) -> Optional[str]:
+def _is_same_file(a: str, b: str) -> bool:
+    if not a or not b:
+        return False
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+
+def _fmt_cli_number(value: float) -> str:
+    if float(value).is_integer():
+        return str(int(value))
+    return f"{float(value):.6f}".rstrip("0").rstrip(".")
+
+
+def _find_newest_output(
+    output_dir: str,
+    start_wall: float,
+    exclude_path: Optional[str] = None,
+) -> Optional[str]:
     best = None
-    best_mtime = 0
+    best_mtime = 0.0
     try:
         for entry in os.listdir(output_dir):
             ext = os.path.splitext(entry)[1].lower()
             if ext not in MEDIA_EXTENSIONS:
                 continue
             full = os.path.join(output_dir, entry)
+            if exclude_path and _is_same_file(full, exclude_path):
+                continue
             try:
                 st = os.stat(full)
             except OSError:
                 continue
             if not st.st_size:
                 continue
-            if st.st_mtime >= start_time - 2 and st.st_mtime >= best_mtime:
+            if st.st_mtime >= start_wall - 2.0 and st.st_mtime >= best_mtime:
                 best_mtime = st.st_mtime
                 best = full
     except OSError:
@@ -159,15 +181,15 @@ def run_flowframes(
     ]
 
     if quality is not None:
-        args += ["-q", str(int(quality))]
+        args += ["-q", _fmt_cli_number(quality)]
     if max_fps is not None and max_fps > 0:
-        args += ["-fps", str(int(max_fps))]
+        args += ["-fps", _fmt_cli_number(max_fps)]
     if max_height is not None and max_height > 0:
         args += ["-mh", str(int(max_height))]
     if scene_change:
         args.append("-scn")
         if scene_sensitivity is not None:
-            args += ["-scnv", str(int(scene_sensitivity))]
+            args += ["-scnv", _fmt_cli_number(scene_sensitivity)]
 
     if not _kill_existing():
         raise RuntimeError(
@@ -175,7 +197,8 @@ def run_flowframes(
             "Close it manually or run: taskkill /F /T /IM Flowframes.exe"
         )
 
-    start_time = time.monotonic()
+    start_wall = time.time()
+    start_mono = time.monotonic()
     env = _build_clean_env()
 
     proc = subprocess.Popen(
@@ -195,56 +218,54 @@ def run_flowframes(
     error_message: Optional[str] = None
     poll_interval = 1.5
 
+    def _drain_session_log() -> None:
+        nonlocal session_log, last_line_count, ai_complete, last_pct, error_message
+        if session_log is None:
+            session_log = _find_session_log(logs_dir, known_sessions)
+        if not session_log:
+            return
+        try:
+            content = Path(session_log).read_text(encoding="utf-8", errors="replace")
+            lines = content.splitlines()
+        except OSError:
+            return
+        for j in range(last_line_count, len(lines)):
+            line = lines[j]
+            if not line:
+                continue
+            if log_cb:
+                cleaned = re.sub(r"^\[[^\]]*\]\s*\[[^\]]*\]:\s*", "", line)
+                log_cb(cleaned)
+            pct = _parse_progress_line(line)
+            if pct is not None:
+                ai_complete = ai_complete or pct >= 99.5
+                pct = min(100.0, pct)
+                if pct > last_pct:
+                    last_pct = pct
+                    if progress_cb:
+                        progress_cb(int(pct), f"Interpolating... {int(pct)}%")
+            if _parse_completion_line(line):
+                ai_complete = True
+            error_match = _parse_error_line(line)
+            if error_match:
+                error_message = error_match
+        last_line_count = len(lines)
+
     try:
         while proc.poll() is None:
             if cancel_check and cancel_check():
                 _kill_existing(timeout=2.0)
                 raise RuntimeError("Cancelled by user")
 
-            if time.monotonic() - start_time > timeout:
+            if time.monotonic() - start_mono > timeout:
                 _kill_existing(timeout=2.0)
                 raise RuntimeError(f"Flowframes timed out after {timeout:.0f}s")
 
-            if session_log is None:
-                session_log = _find_session_log(logs_dir, known_sessions)
-
-            if session_log and not ai_complete:
-                try:
-                    content = Path(session_log).read_text(errors="replace")
-                    lines = content.splitlines()
-                except OSError:
-                    lines = []
-
-                for j in range(last_line_count, len(lines)):
-                    line = lines[j]
-                    if not line:
-                        continue
-
-                    if log_cb:
-                        cleaned = re.sub(r"^\[[^\]]*\]\s*\[[^\]]*\]:\s*", "", line)
-                        log_cb(cleaned)
-
-                    pct = _parse_progress_line(line)
-                    if pct is not None:
-                        ai_complete = ai_complete or pct >= 99.5
-                        pct = min(100, pct)
-                        if pct > last_pct:
-                            last_pct = pct
-                            if progress_cb:
-                                progress_cb(int(pct), f"Interpolating... {int(pct)}%")
-
-                    completion = _parse_completion_line(line)
-                    if completion:
-                        ai_complete = True
-
-                    error_match = _parse_error_line(line)
-                    if error_match:
-                        error_message = error_match
-
-                last_line_count = len(lines)
+            if not ai_complete:
+                _drain_session_log()
 
             if ai_complete:
-                candidate = _find_newest_output(output_dir, start_time)
+                candidate = _find_newest_output(output_dir, start_wall, exclude_path=input_path)
                 if candidate:
                     try:
                         size = os.path.getsize(candidate)
@@ -263,7 +284,16 @@ def run_flowframes(
 
             time.sleep(poll_interval)
 
-        proc.wait()
+        try:
+            proc.wait(timeout=15.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5.0)
+
+        # capture final log lines and fast-exit outputs written right before process exit
+        _drain_session_log()
+        if not output_file:
+            output_file = _find_newest_output(output_dir, start_wall, exclude_path=input_path)
 
     except Exception:
         try:
@@ -272,6 +302,10 @@ def run_flowframes(
             pass
         if proc.poll() is None:
             proc.kill()
+            try:
+                proc.wait(timeout=5.0)
+            except Exception:
+                pass
         raise
 
     if error_message and not output_file:
@@ -294,9 +328,21 @@ def _parse_progress_line(line: str) -> Optional[float]:
         if total > 0:
             return done / total * 100
 
-    pct = re.search(r"(\d+(?:\.\d+)?)\s*%", line)
+    pct = re.search(
+        r"(?:Interpolat\w*|Progress|Processing|Extracting|Encoding)[^%\n]*?(\d+(?:\.\d+)?)\s*%",
+        line,
+        re.IGNORECASE,
+    )
     if pct:
-        return float(pct.group(1))
+        val = float(pct.group(1))
+        if 0.0 <= val <= 100.0:
+            return val
+
+    bare = re.match(r"^\s*(\d+(?:\.\d+)?)\s*%\s*$", line)
+    if bare:
+        val = float(bare.group(1))
+        if 0.0 <= val <= 100.0:
+            return val
 
     return None
 

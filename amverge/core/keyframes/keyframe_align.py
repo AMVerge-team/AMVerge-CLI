@@ -53,6 +53,8 @@ def get_keyframe_timestamps_pyav(video_path: str) -> list[float]:
     """
     keyframe_times: list[float] = []
     with av.open(video_path) as container:
+        if not container.streams.video:
+            return []
         stream = container.streams.video[0]
         for packet in container.demux(stream):
             if not packet.is_keyframe:
@@ -82,6 +84,8 @@ def get_open_gop_keyframes(video_path: str) -> list[float]:
     """
     open_gop: list[float] = []
     with av.open(video_path) as container:
+        if not container.streams.video:
+            return []
         stream = container.streams.video[0]
         last_key = None
         for packet in container.demux(stream):
@@ -103,6 +107,8 @@ def scan_keyframes(video_path: str) -> tuple[list[float], list[float]]:
     keyframe_times: list[float] = []
     open_gop: list[float] = []
     with av.open(video_path) as container:
+        if not container.streams.video:
+            return [], []
         stream = container.streams.video[0]
         last_key = None
         for packet in container.demux(stream):
@@ -137,8 +143,16 @@ def scan_keyframes_near(video_path: str, points: list[float]) -> tuple[list[floa
             if stream.time_base is None:
                 return [], []
             tb = float(stream.time_base)
+            # mpeg-ts streams start at a positive pts offset; shift 0-based boundary queries into stream time
+            start_offset = (
+                float(stream.start_time * tb)
+                if stream.start_time is not None and stream.start_time > 0
+                else 0.0
+            )
+            pts_list = [max(0.0, float(p)) for p in points]
+            shift = start_offset if (start_offset > 0.0 and (not pts_list or min(pts_list) < start_offset)) else 0.0
             windows: list[list[float]] = []
-            for pt in sorted({0.0, *(max(0.0, float(p)) for p in points)}):
+            for pt in sorted({start_offset, *(p + shift for p in pts_list)}):
                 lo, hi = max(0.0, pt - 0.25), pt + 0.25
                 if windows and lo <= windows[-1][1] + 2.0:
                     windows[-1][1] = max(windows[-1][1], hi)

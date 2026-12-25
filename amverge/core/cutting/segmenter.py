@@ -10,14 +10,19 @@ from typing import Any, Callable
 
 from ..infra.binaries import get_ffmpeg
 from ..infra.ipc import log
-from ..keyframes.keyframe_align import get_keyframe_timestamps_pyav, get_open_gop_keyframes
-from ..video.probe_utils import probe_video_duration
+from ..keyframes.keyframe_align import scan_keyframes
+from ..video.probe_utils import probe_video_duration, probe_video_start
 
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 
 _COPY_VIDEO_ARGS = ["-c:v", "copy"]
 _SPLIT_TOLERANCE = 1e-3
-_REENCODE_VIDEO_ARGS = ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "16", "-pix_fmt", "yuv420p"]
+_REENCODE_VIDEO_ARGS = [
+    "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+    "-c:v", "libx264", "-preset", "ultrafast", "-crf", "16", "-pix_fmt", "yuv420p",
+]
+
+_BASE_PCT_RE = re.compile(r"%%|%[0-9]*d|%")
 
 _SILENCED = [
     re.compile(r"track\s+\d+:\s+codec frame size is not set", re.IGNORECASE),
@@ -49,6 +54,26 @@ def _clean_ffmpeg_output(text: str | None) -> str:
     return "\n".join(lines)
 
 
+def _normalize_segment_pattern(output_pattern: str) -> str:
+    """Escape literal '%' characters in directory and stem while keeping printf '%04d' intact."""
+    dir_part, base_part = os.path.split(output_pattern)
+    safe_dir = dir_part.replace("%", "%%") if dir_part else ""
+    safe_base = _BASE_PCT_RE.sub(
+        lambda m: m.group(0) if (m.group(0) == "%%" or m.group(0).endswith("d")) else "%%",
+        base_part,
+    )
+    return os.path.join(safe_dir, safe_base) if safe_dir else safe_base
+
+
+def _format_single_output(output_pattern: str, index: int) -> str:
+    """Format a single output path from a segment pattern safely even with '%' in parent dirs."""
+    safe_pattern = _normalize_segment_pattern(output_pattern)
+    _, safe_base = os.path.split(safe_pattern)
+    if any(m.group(0) != "%%" and m.group(0).endswith("d") for m in _BASE_PCT_RE.finditer(safe_base)):
+        return safe_pattern % index
+    return safe_pattern.replace("%%", "%")
+
+
 def _cuts_on_open_gop_keyframes(video_path: str, cut_points: list[float]) -> bool:
     """Whether the segment muxer would split at a keyframe with open-GOP
     leading pictures: it starts each segment at the first keyframe at or
@@ -57,10 +82,14 @@ def _cuts_on_open_gop_keyframes(video_path: str, cut_points: list[float]) -> boo
     detection never cuts there, but other cut lists can."""
     if not cut_points:
         return False
-    open_gop = get_open_gop_keyframes(video_path)
+    keyframes, open_gop = scan_keyframes(video_path)
     if not open_gop:
         return False
-    keyframes = get_keyframe_timestamps_pyav(video_path)
+    # cut_points are 0-based from the first video frame; shift positive mpeg-ts pts back to match
+    offset = max(0.0, float(probe_video_start(video_path) or 0.0))
+    if offset > 0.0:
+        keyframes = [k - offset for k in keyframes]
+        open_gop = [k - offset for k in open_gop]
     for cut in cut_points:
         split = next((k for k in keyframes if k >= cut - _SPLIT_TOLERANCE), None)
         if split is not None and any(abs(split - k) < _SPLIT_TOLERANCE for k in open_gop):
@@ -79,13 +108,13 @@ def _output_args(
 
     With no cut points there is nothing to split, and the segment muxer
     rejects an empty ``-segment_times`` outright -- write the whole chunk as
-    one plain file at ``output_pattern % start_num`` instead, same as any
-    other segment index.
+    one plain file at ``_format_single_output(output_pattern, start_num)``
+    instead, same as any other segment index.
     """
     extra = extra or []
     if not cut_points:
         return [*video_args, "-c:a", "aac", "-b:a", "160k", "-ac", "2", "-ar", "48000",
-                *extra, output_pattern % start_num]
+                *extra, _format_single_output(output_pattern, start_num)]
     return [
         *_video_args_for_chunk(video_args, cut_points),
         "-c:a", "aac", "-b:a", "160k", "-ac", "2", "-ar", "48000",
@@ -93,7 +122,7 @@ def _output_args(
         "-segment_times", _fmt_segment_times(cut_points),
         "-segment_start_number", str(start_num),
         "-reset_timestamps", "1",
-        *extra, output_pattern,
+        *extra, _normalize_segment_pattern(output_pattern),
     ]
 
 
@@ -166,7 +195,9 @@ def run_ffmpeg_segment(
                 chunk = cut_points[i: i + CHUNK_SIZE]
                 start_time = cut_points[i - 1] if i > 0 else 0.0
                 end_time = chunk[-1] if i + CHUNK_SIZE < len(cut_points) else None
-                relative = [p - start_time for p in chunk]
+                # exclude chunk[-1] when it is also end_time to avoid a 1ms stub segment
+                inner_cuts = chunk[:-1] if end_time is not None else chunk
+                relative = [p - start_time for p in inner_cuts]
                 _run_chunk(video_path, output_pattern, relative, i, start_time, end_time, ff, video_args)
 
     try:
@@ -215,34 +246,43 @@ def _run_chunk_streaming(
     # with no cut points there's one plain output file, not a segment-muxer
     # stream whose "opening ... for writing" lines name each one as it lands
     current: tuple[int, str] | None = (
-        None if cut_points else (start_num, output_pattern % start_num)
+        None if cut_points else (start_num, _format_single_output(output_pattern, start_num))
     )
     tail: list[str] = []
     assert proc.stderr is not None
-    for line in proc.stderr:
-        line = line.rstrip("\r\n")
-        if not line:
-            continue
-        tail.append(line)
-        if len(tail) > 40:
-            tail.pop(0)
+    try:
+        for line in proc.stderr:
+            line = line.rstrip("\r\n")
+            if not line:
+                continue
+            tail.append(line)
+            if len(tail) > 40:
+                tail.pop(0)
 
-        m = _OPENING_RE.search(line)
-        if m:
-            path = m.group("path")
-            im = _SEG_INDEX_RE.search(os.path.basename(path))
-            if im:
-                if current is not None and on_segment:
-                    on_segment(current[0], current[1])
-                current = (int(im.group(1)), path)
-            continue
+            m = _OPENING_RE.search(line)
+            if m:
+                path = m.group("path")
+                im = _SEG_INDEX_RE.search(os.path.basename(path))
+                if im:
+                    if current is not None and on_segment:
+                        on_segment(current[0], current[1])
+                    current = (int(im.group(1)), path)
+                continue
 
-        tm = _OUT_TIME_RE.match(line)
-        if tm and on_progress and total_duration and total_duration > 0:
-            secs = start_time + int(tm.group(1)) / 1_000_000.0
-            on_progress(min(1.0, secs / total_duration))
+            tm = _OUT_TIME_RE.match(line)
+            if tm and on_progress and total_duration and total_duration > 0:
+                secs = start_time + int(tm.group(1)) / 1_000_000.0
+                on_progress(min(1.0, secs / total_duration))
 
-    code = proc.wait()
+        code = proc.wait()
+    except BaseException:
+        if proc.poll() is None:
+            proc.kill()
+        try:
+            proc.wait(timeout=5.0)
+        except Exception:
+            pass
+        raise
     if code != 0:
         raise RuntimeError(f"ffmpeg exit {code}: {os.linesep.join(tail[-15:])}")
 
@@ -280,7 +320,8 @@ def run_ffmpeg_segment_streaming(
             chunk = cut_points[i: i + CHUNK_SIZE]
             start_time = cut_points[i - 1] if i > 0 else 0.0
             end_time = chunk[-1] if i + CHUNK_SIZE < len(cut_points) else None
-            relative = [p - start_time for p in chunk]
+            inner_cuts = chunk[:-1] if end_time is not None else chunk
+            relative = [p - start_time for p in inner_cuts]
             _run_chunk_streaming(video_path, output_pattern, relative, i, start_time,
                                  end_time, ff, on_segment, on_progress, duration, video_args)
 
