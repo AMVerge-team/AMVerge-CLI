@@ -34,7 +34,23 @@ def _hw_device() -> Optional[str]:
         available = set(hwdevices_available())
     except Exception:  # noqa: BLE001 - an older PyAV without the api decodes on the CPU as before
         return None
-    return next((d for d in _PREFERRED.get(sys.platform, _OTHER) if d in available), None)
+
+    skip_cuda = False
+    try:
+        from ..infra.hardware import detect_hardware_profile
+
+        profile = detect_hardware_profile()
+        # PyAV lists compiled-in hwaccels, not physical adapters; skip NVDEC on ROCm / Intel XPU
+        # so Windows AMD/Intel uses d3d11va and Linux AMD/Intel uses vaapi instead of failing on cuda.
+        if profile.is_rocm or profile.backend == "xpu":
+            skip_cuda = True
+    except Exception:
+        pass
+
+    candidates = _PREFERRED.get(sys.platform, _OTHER)
+    if skip_cuda:
+        candidates = tuple(d for d in candidates if d != "cuda")
+    return next((d for d in candidates if d in available), None)
 
 
 _DISCRETE_HW_BACKENDS = frozenset({"cuda", "d3d11va", "vaapi"})

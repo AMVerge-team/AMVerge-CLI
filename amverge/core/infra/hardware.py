@@ -178,11 +178,26 @@ _BACKEND_RANK: dict[BackendKind, int] = {
 _INTEGRATED_GPU_KEYWORDS = (
     "radeon(tm) graphics",
     "radeon graphics",
+    "radeon(tm) 890m",
+    "radeon(tm) 880m",
+    "radeon(tm) 860m",
+    "radeon(tm) 840m",
+    "radeon(tm) 820m",
+    "radeon 890m",
+    "radeon 880m",
+    "radeon 860m",
+    "radeon 840m",
+    "radeon 820m",
     "radeon(tm) 780m",
     "radeon(tm) 760m",
     "radeon(tm) 740m",
+    "radeon 780m",
+    "radeon 760m",
+    "radeon 740m",
     "radeon(tm) 680m",
     "radeon(tm) 660m",
+    "radeon 680m",
+    "radeon 660m",
     "radeon(tm) vega",
     "uhd graphics",
     "hd graphics",
@@ -191,6 +206,18 @@ _INTEGRATED_GPU_KEYWORDS = (
     "arc graphics",
     "microsoft basic render",
 )
+
+
+def is_rocm_torch(torch_mod: Optional[object] = None) -> bool:
+    """Return True when the active PyTorch build targets AMD ROCm / HIP (Windows or Linux)."""
+    if torch_mod is None:
+        try:
+            import torch as torch_mod
+        except Exception:
+            return False
+    if bool(getattr(getattr(torch_mod, "version", None), "hip", None)):
+        return True
+    return "+rocm" in str(getattr(torch_mod, "__version__", "")).lower()
 
 
 def _is_integrated_gpu_name(name: str) -> bool:
@@ -230,7 +257,7 @@ def _format_gpu_label(prefix: str, idx: int, name: str, vram_gb: float, is_integ
 
 
 def _build_cuda_or_rocm_profile(torch, dev_idx: int = 0) -> HardwareProfile:
-    is_rocm = bool(getattr(getattr(torch, "version", None), "hip", None))
+    is_rocm = is_rocm_torch(torch)
     is_nvidia = not is_rocm
     try:
         device_name = str(torch.cuda.get_device_name(dev_idx))
@@ -357,7 +384,7 @@ def list_compute_devices(include_cpu: bool = True) -> list[ComputeDeviceInfo]:
     if torch is not None:
         cuda_mod = getattr(torch, "cuda", None)
         if bool(cuda_mod is not None and cuda_mod.is_available()):
-            is_rocm = bool(getattr(getattr(torch, "version", None), "hip", None))
+            is_rocm = is_rocm_torch(torch)
             backend_id: BackendKind = "rocm" if is_rocm else "cuda"
             tag = "ROCm" if is_rocm else "CUDA"
             raw_cuda: list[tuple[int, str, float, Optional[tuple[int, int]]]] = []
@@ -517,7 +544,11 @@ def detect_hardware_profile(preferred: Optional[str] = None) -> HardwareProfile:
         return matches[0]
 
     chosen: Optional[ComputeDeviceInfo] = None
-    if base_pref in ("cuda", "rocm"):
+    if base_pref == "rocm":
+        chosen = _pick_for_backend(("rocm",))
+        if chosen is None:
+            return _build_cpu_profile()
+    elif base_pref == "cuda":
         chosen = _pick_for_backend(("cuda", "rocm"))
         if chosen is None:
             return _build_cpu_profile()

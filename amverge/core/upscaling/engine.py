@@ -40,14 +40,21 @@ def _get_dispatch_info(model_key):
 
 
 def _get_device():
-    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    try:
+        from ..infra.hardware import detect_hardware_profile, set_active_torch_device
+
+        prof = detect_hardware_profile()
+        set_active_torch_device(prof.torch_device)
+        return torch.device(prof.torch_device)
+    except Exception:
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
 def _tensor_to_frame(tensor, device="cuda"):
     frame = tensor.squeeze(0).permute(1, 2, 0).detach()
     frame = torch.clamp(frame, 0, 1)
     frame = (frame * 255).contiguous().to(torch.uint8)
-    if device == "cuda" or str(frame.device).startswith("cuda"):
+    if frame.device.type != "cpu":
         frame = frame.cpu()
     return cv2.cvtColor(frame.numpy(), cv2.COLOR_RGB2BGR)
 
