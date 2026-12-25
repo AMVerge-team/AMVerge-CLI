@@ -78,6 +78,8 @@
       ],
       "credit": "by bloc97 (MIT License)",
       "description": "GPU shader-based upscaler, no ML deps",
+      "size_bytes": 776303,
+      "hash": "139cd282086457c5adc79caf7b75b8b825091d71c9b54958c18745fea62d7ed7",
       "modes": [
         "light",
         "medium",
