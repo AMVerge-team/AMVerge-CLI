@@ -167,8 +167,9 @@ class AmvergeVideo:
         from ..cutting.smart_cut import cut_scene as _cut
         if use_cuda is None:
             try:
-                import torch
-                use_cuda = bool(torch.cuda.is_available()) and not getattr(getattr(torch, "version", None), "hip", None)
+                from ..infra.hardware import detect_hardware_profile
+
+                use_cuda = detect_hardware_profile().backend != "cpu"
             except ImportError:
                 use_cuda = False
 

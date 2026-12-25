@@ -332,7 +332,7 @@ def detect_scenes(
                 phase1_scenes=phase1_scenes,
                 phase2_scenes=phase2_scenes,
                 keyframes=keyframes,
-                use_cuda=prof.is_nvidia,
+                use_cuda=(prof.backend != "cpu"),
                 emit_ipc_events=False,
                 on_phase2_start=lambda n: _progress(
                     "segment", 60, f"Phase 2/2: Re-encoding {n}/{total_count} scenes..."
