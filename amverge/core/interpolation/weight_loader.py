@@ -49,6 +49,7 @@ def download_weights(model_key, progress_cb=None, retries=3):
             progress_cb=progress_cb,
             progress_formatter=lambda pct, _dl, _tot: f"Downloading {label}... {pct}%",
             done_message=f"Downloaded {label}",
+            remove_dest_on_hash_mismatch=True,
         )
     except Exception as e:
         raise RuntimeError(f"Download failed for {model_key}: {e}") from e
@@ -88,20 +89,22 @@ def _is_flow_weight_downloaded(flow_file):
     return os.path.exists(path) and os.path.getsize(path) > 0
 
 
-def _download_flow_weights(flow_file, progress_cb=None, retries=3):
+def _download_flow_weights(flow_file, expected_hash=None, progress_cb=None, retries=3):
     url = f"https://github.com/AniScripts/AniSmooth-Models/releases/download/interpolation/{flow_file}"
     dest = _get_flow_weights_path(flow_file)
-    if os.path.exists(dest) and os.path.getsize(dest) > 0:
+    if os.path.exists(dest) and os.path.getsize(dest) > 0 and verify_sha256(dest, expected_hash):
         return True
     try:
         return download_with_resume(
             url,
             dest,
+            expected_hash=expected_hash,
             retries=retries,
             timeout=300,
             progress_cb=progress_cb,
             progress_formatter=lambda pct, _dl, _tot: f"Downloading GMFlow weights... {pct}%",
             done_message="Downloaded GMFlow weights",
+            remove_dest_on_hash_mismatch=True,
         )
     except Exception as e:
         raise RuntimeError(f"Download failed for GMFlow weights: {e}") from e
@@ -122,11 +125,16 @@ def _load_pervfi_model(model_key, device="cpu"):
         )
 
     gen_path = get_weight_path(model_key)
+    if entry.get("hash") and not verify_weight_hash(model_key, gen_path):
+        raise RuntimeError(
+            f"Model integrity verification failed for {model_key}. "
+            "File is corrupted or untrusted."
+        )
     flow_file = entry.get("flow_file")
     generator = entry.get("generator", "v00")
 
     if flow_file and not _is_flow_weight_downloaded(flow_file):
-        _download_flow_weights(flow_file)
+        _download_flow_weights(flow_file, expected_hash=entry.get("flow_hash"))
 
     pipeline = Pipeline_infer(generator, gen_path, device=device)
     pipeline.eval()
@@ -206,6 +214,11 @@ def load_weights_if_available(model_key, device="cpu"):
         )
 
     path = get_weight_path(model_key)
+    if entry.get("hash") and not verify_weight_hash(model_key, path):
+        raise RuntimeError(
+            f"Model integrity verification failed for {model_key}. "
+            "File is corrupted or untrusted."
+        )
     checkpoint = torch.load(path, map_location=device, weights_only=True)
 
     from .rife_arch import RIFEModel, infer_config

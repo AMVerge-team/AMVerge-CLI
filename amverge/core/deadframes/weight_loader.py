@@ -21,10 +21,12 @@ def get_weight_path(model_key):
 
 def is_weight_downloaded(model_key):
     entry = get_model(model_key)
-    if entry is None or "file" not in entry:
+    if entry is None:
         raise ValueError(f"Unknown model: {model_key}")
+    if "file" not in entry:
+        return True
     path = get_weight_path(model_key)
-    return os.path.exists(path) and os.path.getsize(path) > 0
+    return os.path.isfile(path) and os.path.getsize(path) > 0
 
 
 def verify_weight_hash(model_key, path=None):
@@ -63,6 +65,7 @@ def download_weights(
             progress_cb=progress_cb,
             progress_formatter=lambda pct, _dl, _tot: f"Downloading {label}... {pct}%",
             done_message=f"Downloaded {label}",
+            remove_dest_on_hash_mismatch=True,
         )
     except Exception as e:
         raise RuntimeError(f"Download failed for {model_key}: {e}") from e

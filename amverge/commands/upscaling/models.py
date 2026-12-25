@@ -7,12 +7,14 @@ from typing import Optional
 import typer
 
 from ...ui import banner, console, make_table, ok, fail
-from ...core.infra.config import get_models_dir
+from ...core.infra.config import get_amverge_config_dir, get_ffmpeg_dir, get_models_dir
 from ...core.upscaling.registry import (
     UPSCALE_REGISTRY, get_ml_models, get_onnx_models,
 )
 from ...core.upscaling.weight_loader import (
-    WEIGHTS_DIR, get_weight_path, is_weight_downloaded as _upscale_is_downloaded, download_weights as _upscale_download,
+    get_weight_path,
+    is_weight_downloaded as _upscale_is_downloaded,
+    download_weights as _upscale_download,
 )
 from ...core.upscaling.anime4k import (
     download_anime4k_shaders, is_anime4k_downloaded as _anime4k_is_downloaded, list_shaders, get_shader_dir,
@@ -22,6 +24,7 @@ from ...core.interpolation.weight_loader import (
     is_weight_downloaded as _interp_is_downloaded,
     download_weights as _interp_download,
     get_weight_path as _interp_weight_path,
+    _get_flow_weights_path as _interp_flow_weight_path,
 )
 from ...core.interpolation.flowframes import FLOWFRAMES_MODELS, is_flowframes_model_installed, flowframes_available
 from ...core.vocals.registry import (
@@ -39,7 +42,6 @@ from ...core.characters.registry import (
     download_model as _char_download,
     delete_model as _char_delete,
 )
-from ...core.infra.config import get_amverge_config_dir
 
 
 def _format_size(size_bytes):
@@ -50,27 +52,115 @@ def _format_size(size_bytes):
     return f"{size_bytes} B"
 
 
-def _upscale_model_size(key):
-    from ...core.upscaling.artcnn import get_artcnn_path
+def _upscale_model_size_bytes(key):
+    from ...core.upscaling.artcnn import get_artcnn_chroma_path, get_artcnn_path
 
     entry = UPSCALE_REGISTRY.get(key, {})
+    method = entry.get("method")
 
-    if entry.get("method") == "ml":
+    if method == "ml":
         path = get_weight_path(key)
-    elif entry.get("method") == "onnx":
+        return os.path.getsize(path) if os.path.isfile(path) else 0
+    if method == "onnx":
+        total = 0
         path = get_artcnn_path(key)
-    elif entry.get("method") == "shader":
+        if os.path.isfile(path):
+            total += os.path.getsize(path)
+        chroma_path = get_artcnn_chroma_path(key)
+        if chroma_path and os.path.isfile(chroma_path):
+            total += os.path.getsize(chroma_path)
+        return total
+    if method == "shader":
         shader_dir = get_shader_dir()
         files = [os.path.join(shader_dir, f) for f in list_shaders()]
-        if files:
-            return _format_size(sum(os.path.getsize(f) for f in files))
-        return "0 B"
-    else:
-        return "-"
+        return sum(os.path.getsize(f) for f in files if os.path.isfile(f))
+    return 0
 
-    if os.path.exists(path):
-        return _format_size(os.path.getsize(path))
-    return "-"
+
+def _upscale_model_size(key):
+    entry = UPSCALE_REGISTRY.get(key, {})
+    method = entry.get("method")
+    if method not in ("ml", "onnx", "shader"):
+        return "-"
+    size = _upscale_model_size_bytes(key)
+    if size > 0:
+        return _format_size(size)
+    return "0 B" if method == "shader" else "-"
+
+
+def _delete_anime4k_files() -> int:
+    import glob
+
+    shader_dir = get_shader_dir()
+    deleted = 0
+    if not os.path.isdir(shader_dir):
+        return 0
+    for fp in glob.glob(os.path.join(shader_dir, "*.glsl")):
+        os.unlink(fp)
+        deleted += 1
+    zip_path = os.path.join(shader_dir, "Anime4K_v4.0.zip")
+    if os.path.isfile(zip_path):
+        os.unlink(zip_path)
+        deleted += 1
+    return deleted
+
+
+def _delete_artcnn_model(key: str) -> bool:
+    from ...core.upscaling.artcnn import get_artcnn_chroma_path, get_artcnn_path
+
+    entry = get_onnx_models().get(key)
+    if entry is None:
+        return False
+
+    deleted = False
+    chroma_path = get_artcnn_chroma_path(key)
+    if chroma_path:
+        # chroma variants share the base luma onnx with R8F64; remove only the variant file unless unshared
+        if os.path.isfile(chroma_path):
+            os.unlink(chroma_path)
+            deleted = True
+        base_file = entry.get("file")
+        shared = any(
+            other_key != key and other_entry.get("file") == base_file
+            for other_key, other_entry in get_onnx_models().items()
+        )
+        if not shared:
+            base_path = get_artcnn_path(key)
+            if os.path.isfile(base_path):
+                os.unlink(base_path)
+                deleted = True
+        return deleted
+
+    base_path = get_artcnn_path(key)
+    if os.path.isfile(base_path):
+        os.unlink(base_path)
+        return True
+    return False
+
+
+def _delete_interp_model(key: str) -> bool:
+    entry = INTERPOLATION_REGISTRY.get(key, {})
+    path = _interp_weight_path(key)
+    deleted = False
+    if os.path.isfile(path):
+        os.unlink(path)
+        deleted = True
+
+    flow_file = entry.get("flow_file")
+    if flow_file:
+        # remove shared gmflow weights once no other installed model references them
+        still_used = any(
+            other_key != key
+            and other_entry.get("flow_file") == flow_file
+            and _interp_is_downloaded(other_key)
+            for other_key, other_entry in INTERPOLATION_REGISTRY.items()
+        )
+        if not still_used:
+            flow_path = _interp_flow_weight_path(flow_file)
+            if os.path.isfile(flow_path):
+                os.unlink(flow_path)
+                deleted = True
+    return deleted
 
 
 def _upscale_is_downloaded_check(key):
@@ -130,15 +220,17 @@ def models(
     banner("models")
 
     if show_storage:
-        console.print(f"  Upscale:       [dim]{WEIGHTS_DIR}[/dim]")
-        console.print(f"  Anime4K:       [dim]{os.path.join(get_models_dir(), 'anime4k')}[/dim]")
-        console.print(f"  ArtCNN ONNX:   [dim]{os.path.join(get_models_dir(), 'artcnn')}[/dim]")
-        console.print(f"  Interpolation: [dim]{os.path.join(get_models_dir(), 'interpolation')}[/dim]")
+        models_dir = get_models_dir()
+        config_dir = get_amverge_config_dir()
+        console.print(f"  Upscale:       [dim]{models_dir}[/dim]")
+        console.print(f"  Anime4K:       [dim]{os.path.join(models_dir, 'anime4k')}[/dim]")
+        console.print(f"  ArtCNN ONNX:   [dim]{os.path.join(models_dir, 'artcnn')}[/dim]")
+        console.print(f"  Interpolation: [dim]{os.path.join(config_dir, 'models', 'interpolation')}[/dim]")
         console.print(f"  Flowframes:    [dim]%LOCALAPPDATA%\\Flowframes\\FlowframesData\\pkgs\\[/dim]")
-        console.print(f"  Depth:         [dim]{os.path.join(os.path.dirname(get_models_dir()), 'depth')}[/dim]")
+        console.print(f"  Depth:         [dim]{os.path.join(config_dir, 'models', 'depth')}[/dim]")
         console.print(f"  Vocals:        [dim]{_vocals_dir()}[/dim]")
         console.print(f"  Characters:    [dim]{get_character_models_dir()}[/dim]")
-        console.print(f"  FFmpeg:        [dim]{os.path.dirname(os.path.dirname(WEIGHTS_DIR))}/ffmpeg/bin[/dim]")
+        console.print(f"  FFmpeg:        [dim]{os.path.join(get_ffmpeg_dir(), 'bin')}[/dim]")
         return
 
     if delete:
@@ -174,7 +266,7 @@ def models(
 
 
 def _handle_delete(key, upscale_only, interpolation_only, flowframes_only, depth_only, vocals_only, characters_only, show_both):
-    from ...core.depth import MODEL_CONFIGS
+    from ...core.depth.registry import MODEL_CONFIGS
     in_upscale = key in UPSCALE_REGISTRY or key in get_ml_models() or key in get_onnx_models() or key == "anime4k"
     in_interp = key in INTERPOLATION_REGISTRY
     in_ff = key in FLOWFRAMES_MODELS
@@ -201,8 +293,6 @@ def _handle_delete(key, upscale_only, interpolation_only, flowframes_only, depth
 
 
 def _do_upscale_delete(key):
-    from ...core.upscaling.artcnn import get_artcnn_path
-
     if key in get_ml_models():
         path = get_weight_path(key)
         if os.path.exists(path):
@@ -211,34 +301,27 @@ def _do_upscale_delete(key):
         else:
             fail(f"Not on disk: {key}")
     elif key == "anime4k":
-        import glob
-        shader_dir = get_shader_dir()
-        deleted = 0
-        if os.path.exists(shader_dir):
-            for fp in glob.glob(os.path.join(shader_dir, "*.glsl")):
-                os.unlink(fp)
-                deleted += 1
-        ok(f"Deleted {deleted} shader files")
+        deleted = _delete_anime4k_files()
+        if deleted > 0:
+            ok(f"Deleted {deleted} shader files")
+        else:
+            fail(f"Not on disk: {key}")
     elif key in get_onnx_models():
-        path = get_artcnn_path(key)
-        if os.path.exists(path):
-            os.unlink(path)
+        if _delete_artcnn_model(key):
             ok(f"Deleted: {key}")
         else:
             fail(f"Not on disk: {key}")
 
 
 def _do_interp_delete(key):
-    path = _interp_weight_path(key)
-    if os.path.exists(path):
-        os.unlink(path)
+    if _delete_interp_model(key):
         ok(f"Deleted: {key}")
     else:
         fail(f"Not on disk: {key}")
 
 
 def _handle_download_action(key, upscale_only, interpolation_only, flowframes_only, depth_only, vocals_only, characters_only, show_both):
-    from ...core.depth import MODEL_CONFIGS
+    from ...core.depth.registry import MODEL_CONFIGS
     in_upscale = key in get_ml_models() or key == "anime4k" or key in get_onnx_models()
     in_interp = key in INTERPOLATION_REGISTRY
     in_ff = key in FLOWFRAMES_MODELS
@@ -270,7 +353,11 @@ def _do_upscale_download(key):
     if key in get_ml_models():
         entry = get_ml_models()[key]
         console.print(f"  Downloading [accent]{entry.get('name', key)}[/accent]...")
-        success = _upscale_download(key)
+        try:
+            success = _upscale_download(key)
+        except Exception as exc:
+            fail(f"Failed: {key}: {exc}")
+            raise typer.Exit(1)
         ok(f"Downloaded: {key}") if success else fail(f"Failed: {key}")
     elif key == "anime4k":
         console.print("  Downloading [accent]Anime4K shaders[/accent]...")
@@ -303,7 +390,7 @@ def _models_json(delete, download, depth, interpolation, upscale, vocals=True, c
             for key, entry in UPSCALE_REGISTRY.items():
                 payload["upscale"].append(_upscale_json_entry(key, entry))
         if depth:
-            from ...core.depth import MODEL_CONFIGS, is_model_downloaded
+            from ...core.depth.registry import MODEL_CONFIGS
             for key, cfg in MODEL_CONFIGS.items():
                 payload["depth"].append(_depth_json_entry(key, cfg))
         if interpolation:
@@ -361,7 +448,7 @@ def _character_json_entry(key, entry):
 
 
 def _depth_json_entry(key, cfg):
-    from ...core.depth import is_model_downloaded
+    from ...core.depth.registry import is_model_downloaded
     path = _depth_model_path(key)
     on_disk = os.path.getsize(path) if path and os.path.exists(path) else 0
     # fall back to the registry's declared size so a row can state what the
@@ -393,14 +480,9 @@ def _interp_json_entry(key, entry):
 
 
 def _upscale_json_entry(key, entry):
-    from ...core.upscaling.artcnn import get_artcnn_path
-
-    size = entry.get("size_bytes", 0)
+    on_disk = _upscale_model_size_bytes(key)
+    size = on_disk or entry.get("size_bytes", 0)
     method = entry.get("method")
-    if method == "ml" and os.path.exists(get_weight_path(key)):
-        size = os.path.getsize(get_weight_path(key))
-    elif method == "onnx" and os.path.exists(get_artcnn_path(key)):
-        size = os.path.getsize(get_artcnn_path(key))
     return {
         "key": key,
         "name": entry.get("name", key),
@@ -415,7 +497,7 @@ def _upscale_json_entry(key, entry):
 
 
 def _json_upscale_action(key, action):
-    from ...core.upscaling.artcnn import download_artcnn, get_artcnn_path
+    from ...core.upscaling.artcnn import download_artcnn
 
     method = UPSCALE_REGISTRY[key].get("method")
     if action == "download":
@@ -429,8 +511,14 @@ def _json_upscale_action(key, action):
         return f"Downloaded: {key}"
 
     if method == "shader":
-        raise RuntimeError(f"{key} cannot be deleted here")
-    path = get_weight_path(key) if method == "ml" else get_artcnn_path(key)
+        if _delete_anime4k_files() == 0:
+            raise RuntimeError(f"Not on disk: {key}")
+        return f"Deleted: {key}"
+    if method == "onnx":
+        if not _delete_artcnn_model(key):
+            raise RuntimeError(f"Not on disk: {key}")
+        return f"Deleted: {key}"
+    path = get_weight_path(key)
     if not os.path.exists(path):
         raise RuntimeError(f"Not on disk: {key}")
     os.unlink(path)
@@ -438,7 +526,7 @@ def _json_upscale_action(key, action):
 
 
 def _json_download(key):
-    from ...core.depth import MODEL_CONFIGS, download_model as _depth_download
+    from ...core.depth.registry import MODEL_CONFIGS
 
     if key in UPSCALE_REGISTRY:
         try:
@@ -448,6 +536,7 @@ def _json_download(key):
             return {"ok": False, "action": "download", "key": key, "message": str(exc)}
 
     if key in MODEL_CONFIGS:
+        from ...core.depth.depth_map import download_model as _depth_download
         try:
             _depth_download(key)
             return {"ok": True, "action": "download", "key": key, "message": f"Downloaded: {key}"}
@@ -481,7 +570,7 @@ def _json_download(key):
 
 
 def _json_delete(key):
-    from ...core.depth import MODEL_CONFIGS
+    from ...core.depth.registry import MODEL_CONFIGS
 
     if key in UPSCALE_REGISTRY:
         try:
@@ -498,9 +587,7 @@ def _json_delete(key):
         return {"ok": False, "action": "delete", "key": key, "message": f"Not on disk: {key}"}
 
     if key in INTERPOLATION_REGISTRY:
-        path = _interp_weight_path(key)
-        if os.path.exists(path):
-            os.unlink(path)
+        if _delete_interp_model(key):
             return {"ok": True, "action": "delete", "key": key, "message": f"Deleted: {key}"}
         return {"ok": False, "action": "delete", "key": key, "message": f"Not on disk: {key}"}
 
@@ -585,7 +672,7 @@ def _show_interpolation_table(verbose):
 
 
 def _show_flowframes_table(verbose):
-    if not flowframes_available:
+    if not flowframes_available():
         return
 
     if verbose:
@@ -613,7 +700,7 @@ def _show_flowframes_table(verbose):
 
 
 def _depth_model_path(key):
-    from ...core.depth import MODEL_CONFIGS
+    from ...core.depth.registry import MODEL_CONFIGS
     config = MODEL_CONFIGS.get(key, {})
     file = config.get("file", "")
     if not file:
@@ -638,16 +725,14 @@ def _do_depth_delete(key):
 
 
 def _do_depth_download(key):
-    from ...core.depth import MODEL_CONFIGS, download_model as _depth_download
-    entry = MODEL_CONFIGS.get(key, {})
+    from ...core.depth.depth_map import download_model as _depth_download
     console.print(f"  Downloading [accent]Depth-Anything-V2-{key}[/accent]...")
     _depth_download(key)
     ok(f"Downloaded: {key}")
 
 
 def _show_depth_table(verbose):
-    from ...core.depth import MODEL_CONFIGS, is_model_downloaded as _depth_is_downloaded
-    from ...core.infra.config import get_amverge_config_dir
+    from ...core.depth.registry import MODEL_CONFIGS, is_model_downloaded as _depth_is_downloaded
 
     if verbose:
         columns = ("Key", "bright_black", {}), ("File", "bright_black", {}), ("Size", "bright_black", {}), ("URL", "bright_black", {}), ("Status", "bright_black", {})

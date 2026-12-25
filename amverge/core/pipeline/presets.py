@@ -1,14 +1,30 @@
 import json
 import os
+import re
+from pathlib import Path
 from typing import Optional
 
 from ..infra.config import get_amverge_config_dir
+
+_PRESET_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 
 def _get_pipelines_dir():
     d = os.path.join(get_amverge_config_dir(), "pipelines")
     os.makedirs(d, exist_ok=True)
     return d
+
+
+def _preset_path(name: str) -> str:
+    if not isinstance(name, str) or not _PRESET_NAME_RE.match(name) or ".." in name:
+        raise ValueError(
+            f"Invalid preset name: {name!r} (use letters, digits, '.', '_', or '-')"
+        )
+    base_dir = Path(_get_pipelines_dir()).resolve()
+    target = (base_dir / f"{name}.json").resolve()
+    if target.parent != base_dir:
+        raise ValueError(f"Invalid preset name: {name!r}")
+    return str(target)
 
 
 def list_presets():
@@ -21,7 +37,7 @@ def list_presets():
 
 
 def load_preset(name: str) -> Optional[dict]:
-    path = os.path.join(_get_pipelines_dir(), f"{name}.json")
+    path = _preset_path(name)
     if not os.path.exists(path):
         return None
     with open(path, "r", encoding="utf-8") as f:
@@ -29,14 +45,23 @@ def load_preset(name: str) -> Optional[dict]:
 
 
 def save_preset(name: str, config: dict):
-    path = os.path.join(_get_pipelines_dir(), f"{name}.json")
-    config["name"] = name
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(config, f, indent=2, default=str)
+    path = _preset_path(name)
+    payload = {**config, "name": name}
+    tmp_path = f"{path}.{os.getpid()}.tmp"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2, default=str)
+        os.replace(tmp_path, path)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 def delete_preset(name: str) -> bool:
-    path = os.path.join(_get_pipelines_dir(), f"{name}.json")
+    path = _preset_path(name)
     if os.path.exists(path):
         os.unlink(path)
         return True
