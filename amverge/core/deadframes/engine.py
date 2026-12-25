@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import math
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -25,18 +28,63 @@ from ..infra.binaries import get_ffmpeg, get_ffprobe
 _CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 
 
+def _parse_fps_fraction(frac_str: Any) -> Optional[float]:
+    if not frac_str or str(frac_str).strip().upper() == "N/A":
+        return None
+    raw = str(frac_str).strip()
+    try:
+        if "/" in raw:
+            num_s, den_s = raw.split("/", 1)
+            den = float(den_s)
+            if den == 0.0:
+                return None
+            val = float(num_s) / den
+        else:
+            val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val) or val <= 0.0:
+        return None
+    return val
+
+
+def _parse_positive_float(raw: Any) -> float:
+    if raw is None:
+        return 0.0
+    s = str(raw).strip()
+    if not s or s.upper() == "N/A":
+        return 0.0
+    try:
+        val = float(s)
+    except ValueError:
+        return 0.0
+    return val if math.isfinite(val) and val > 0.0 else 0.0
+
+
+def _safe_copy_passthrough(input_path: str, output_path: str) -> None:
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if out.exists() and os.path.samefile(input_path, output_path):
+            return
+    except OSError:
+        if os.path.normcase(os.path.abspath(input_path)) == os.path.normcase(os.path.abspath(output_path)):
+            return
+    shutil.copy2(input_path, output_path)
+
+
 def _get_video_info(input_path: str) -> dict[str, Any]:
     ffprobe = get_ffprobe()
     cmd = [
         ffprobe,
         "-v", "error",
         "-select_streams", "v:0",
-        "-show_entries", "stream=r_frame_rate,width,height,pix_fmt,field_order,codec_name,duration",
+        "-show_entries", "stream=avg_frame_rate,r_frame_rate,width,height,pix_fmt,field_order,codec_name,duration,nb_frames:format=duration",
         "-of", "json",
         input_path,
     ]
     result = subprocess.run(
-        cmd, capture_output=True, text=True,
+        cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
         creationflags=_CREATE_NO_WINDOW,
     )
     if result.returncode != 0:
@@ -48,27 +96,28 @@ def _get_video_info(input_path: str) -> dict[str, Any]:
     if not streams:
         raise RuntimeError(f"No video stream found in: {input_path}")
     s = streams[0]
-    rfr = s.get("r_frame_rate", "30/1")
 
-    def _parse_fraction(frac_str: str) -> float:
-        if "/" in frac_str:
-            num, den = frac_str.split("/")
-            return float(num) / float(den)
-        return float(frac_str)
+    # prefer avg_frame_rate over r_frame_rate (which is 1000/1 on vfr mkv/webm)
+    avg_fps = _parse_fps_fraction(s.get("avg_frame_rate"))
+    r_fps = _parse_fps_fraction(s.get("r_frame_rate"))
+    if avg_fps is not None and avg_fps <= 240.0:
+        fps = avg_fps
+    elif r_fps is not None and r_fps <= 240.0:
+        fps = r_fps
+    else:
+        fps = 30.0
 
-    fps = _parse_fraction(rfr)
-    duration = float(s.get("duration", 0))
-    if duration <= 0:
-        w = s.get("width", 0)
-        h = s.get("height", 0)
-        if w > 0 and h > 0:
-            total = s.get("nb_frames")
-            if total:
-                duration = float(total) / fps
+    duration = _parse_positive_float(s.get("duration"))
+    if duration <= 0.0:
+        duration = _parse_positive_float((data.get("format") or {}).get("duration"))
+    if duration <= 0.0:
+        total = _parse_positive_float(s.get("nb_frames"))
+        if total > 0.0 and fps > 0.0:
+            duration = total / fps
     return {
         "fps": fps,
-        "width": s.get("width", 0),
-        "height": s.get("height", 0),
+        "width": int(s.get("width") or 0),
+        "height": int(s.get("height") or 0),
         "pix_fmt": s.get("pix_fmt", "yuv420p"),
         "duration": duration,
     }
@@ -86,7 +135,7 @@ def _get_audio_info(input_path: str) -> Optional[dict[str, Any]]:
             input_path,
         ]
         result = subprocess.run(
-            cmd, capture_output=True, text=True,
+            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
             creationflags=_CREATE_NO_WINDOW,
         )
         if result.returncode != 0:
@@ -150,7 +199,7 @@ def _get_color_args(input_path: str) -> list[str]:
                 "stream=color_primaries,color_transfer,color_space,color_range",
                 "-of", "default=nw=1", str(input_path),
             ],
-            text=True, stderr=subprocess.DEVNULL,
+            text=True, encoding="utf-8", errors="replace", stderr=subprocess.DEVNULL,
             creationflags=_CREATE_NO_WINDOW,
         )
     except Exception:
@@ -243,6 +292,7 @@ def _build_ffmpeg_cmd(
     prores: bool = False,
     no_audio: bool = False,
     audio_filter: str = "",
+    filter_script_path: Optional[str] = None,
 ) -> list[str]:
     filter_parts: list[str] = [
         f"[0:v]select='{_select_expr(frame_ranges, 'n')}',setpts=N/FRAME_RATE/TB[outv]"
@@ -252,6 +302,13 @@ def _build_ffmpeg_cmd(
     if has_audio_track:
         filter_parts.append(audio_filter)
 
+    filter_graph = ";".join(filter_parts)
+    if filter_script_path is not None:
+        Path(filter_script_path).write_text(filter_graph, encoding="utf-8")
+        filter_args = ["-filter_complex_script", filter_script_path]
+    else:
+        filter_args = ["-filter_complex", filter_graph]
+
     is_10bit = "10" in pix_fmt or "p10" in pix_fmt
     color_args = _get_color_args(input_path)
 
@@ -260,7 +317,7 @@ def _build_ffmpeg_cmd(
             get_ffmpeg(), "-y",
             "-fflags", "+genpts",
             "-i", input_path,
-            "-filter_complex", ";".join(filter_parts),
+            *filter_args,
             "-map", "[outv]",
             "-c:v", "prores_ks",
             "-profile:v", "3",
@@ -286,7 +343,7 @@ def _build_ffmpeg_cmd(
         get_ffmpeg(), "-y",
         "-fflags", "+genpts",
         "-i", input_path,
-        "-filter_complex", ";".join(filter_parts),
+        *filter_args,
         "-map", "[outv]",
         "-fps_mode", "cfr",
         "-r", str(fps),
@@ -554,65 +611,72 @@ class DeadFrameDetector:
         auto_sample_limit: int = 0,
         progress_cb: Optional[Callable[[int, str], None]] = None,
         preview_cb: Optional[Callable[[object, int], None]] = None,
+        lock_flow: bool = False,
     ) -> list[bool]:
         cap = self.cv2.VideoCapture(input_path)
         if not cap.isOpened():
+            cap.release()
             raise RuntimeError(f"Cannot open video: {input_path}")
-        total_frames = int(cap.get(self.cv2.CAP_PROP_FRAME_COUNT))
         stats_list: list[dict[str, object]] = []
         decisions: list[bool] = [True]
-        ret, prev_frame = cap.read()
-        if not ret:
-            cap.release()
-            return decisions
-        prev_gray = self.cv2.cvtColor(prev_frame, self.cv2.COLOR_BGR2GRAY)
-        prev_gray, _ = self._maybe_scale(prev_gray)
         pair_idx = 0
-        start_time = time.time()
-
-        def _emit(pct, stage="Detecting"):
-            if progress_cb:
-                progress_cb(pct, f"{stage}... frame {pair_idx}/{total_frames - 1}")
-
-        _emit(0)
-
-        while True:
-            ret, curr_frame = cap.read()
+        total_frames = 0
+        try:
+            total_frames = max(0, int(cap.get(self.cv2.CAP_PROP_FRAME_COUNT) or 0))
+            ret, prev_frame = cap.read()
             if not ret:
-                break
-            curr_gray = self.cv2.cvtColor(curr_frame, self.cv2.COLOR_BGR2GRAY)
-            curr_gray, _ = self._maybe_scale(curr_gray)
-            try:
-                mean_mag, diff_frac, inlier_ratio, frob_norm = (
-                    self._collect_pair_stats(prev_gray, curr_gray)
+                return decisions
+            prev_gray = self.cv2.cvtColor(prev_frame, self.cv2.COLOR_BGR2GRAY)
+            prev_gray, _ = self._maybe_scale(prev_gray)
+
+            def _emit(pct, stage="Detecting"):
+                if progress_cb:
+                    denom = max(1, total_frames - 1) if total_frames > 1 else max(1, pair_idx)
+                    progress_cb(pct, f"{stage}... frame {pair_idx}/{denom}")
+
+            _emit(0)
+
+            while True:
+                ret, curr_frame = cap.read()
+                if not ret:
+                    break
+                curr_gray = self.cv2.cvtColor(curr_frame, self.cv2.COLOR_BGR2GRAY)
+                curr_gray, _ = self._maybe_scale(curr_gray)
+                try:
+                    mean_mag, diff_frac, inlier_ratio, frob_norm = (
+                        self._collect_pair_stats(prev_gray, curr_gray)
+                    )
+                except Exception:
+                    mean_mag, diff_frac, inlier_ratio, frob_norm = (
+                        0.0, 0.0, 0.0, None
+                    )
+                is_dead = self._is_dead_from_stats(
+                    mean_mag, diff_frac, inlier_ratio, frob_norm
                 )
-            except Exception:
-                mean_mag, diff_frac, inlier_ratio, frob_norm = (
-                    0.0, 0.0, 0.0, None
+                stats_list.append(
+                    {
+                        "frame_index": pair_idx + 1,
+                        "mean_mag": mean_mag,
+                        "diff_fraction": diff_frac,
+                        "inlier_ratio": inlier_ratio,
+                        "frob_norm": frob_norm,
+                        "is_dead": is_dead,
+                    }
                 )
-            is_dead = self._is_dead_from_stats(
-                mean_mag, diff_frac, inlier_ratio, frob_norm
-            )
-            stats_list.append(
-                {
-                    "frame_index": pair_idx + 1,
-                    "mean_mag": mean_mag,
-                    "diff_fraction": diff_frac,
-                    "inlier_ratio": inlier_ratio,
-                    "frob_norm": frob_norm,
-                    "is_dead": is_dead,
-                }
-            )
-            decisions.append(not is_dead)
-            prev_gray = curr_gray
-            pair_idx += 1
-            if pair_idx % 10 == 0 and total_frames > 1:
-                pct = min(50, int(pair_idx * 50 / (total_frames - 1)))
-                _emit(pct)
-                if preview_cb:
-                    preview_cb(curr_frame, pct)
-        cap.release()
-        _emit(50, "Detected")
+                decisions.append(not is_dead)
+                prev_gray = curr_gray
+                pair_idx += 1
+                if pair_idx % 10 == 0 and total_frames > 1:
+                    pct = min(50, int(pair_idx * 50 / (total_frames - 1)))
+                    _emit(pct)
+                    if preview_cb:
+                        preview_cb(curr_frame, pct)
+        finally:
+            cap.release()
+
+        if progress_cb:
+            denom = max(1, total_frames - 1) if total_frames > 1 else max(1, pair_idx)
+            progress_cb(50, f"Detected... frame {pair_idx}/{denom}")
 
         if auto and len(stats_list) > 0:
             sample = stats_list
@@ -620,12 +684,12 @@ class DeadFrameDetector:
                 sample = stats_list[:auto_sample_limit]
             self._compute_thresholds_from_stats(
                 sample,
-                lock_flow=(self.flow_threshold < 0.1),
+                lock_flow=(lock_flow or self.flow_threshold < 0.1),
                 lock_area=(self.motion_area_fraction < 0.01),
             )
-            _emit(55, "Calibrating")
+            if progress_cb:
+                progress_cb(55, "Calibrating...")
             for i, s in enumerate(stats_list):
-                old = s["is_dead"]
                 new = self._is_dead_from_stats(
                     float(s["mean_mag"]),
                     float(s["diff_fraction"]),
@@ -633,8 +697,8 @@ class DeadFrameDetector:
                     s["frob_norm"],
                 )
                 s["is_dead"] = new
-                if i % 100 == 0:
-                    _emit(55 + int(i / len(stats_list) * 15), "Reclassifying")
+                if i % 100 == 0 and progress_cb:
+                    progress_cb(55 + int(i / len(stats_list) * 15), "Reclassifying...")
             decisions = [True]
             for s in stats_list:
                 decisions.append(not bool(s["is_dead"]))
@@ -650,7 +714,7 @@ def run_deadframes(
     orb_features: int = 500,
     min_matches: int = 8,
     ransac_threshold: float = 5.0,
-    detect_scale: float = 1.0,
+    detect_scale: Optional[float] = None,
     keep_talking: bool = False,
     keep_camera: bool = False,
     parallax_mode: bool = False,
@@ -668,9 +732,12 @@ def run_deadframes(
             "OpenCV (cv2) is required. Install with: pip install amverge[deadframes]"
         )
 
-    if detect_scale >= 1.0:
-        info = _get_video_info(input_path)
-        detect_scale = min(1.0, 360.0 / max(1, info["height"]))
+    info = _get_video_info(input_path)
+    # only auto-downscale to 360p when caller omitted detect_scale; explicit 1.0 stays full res
+    if detect_scale is None:
+        effective_scale = min(1.0, 360.0 / max(1, info["height"]))
+    else:
+        effective_scale = float(detect_scale)
 
     detector = DeadFrameDetector(
         flow_threshold=flow_threshold,
@@ -679,7 +746,7 @@ def run_deadframes(
         orb_features=orb_features,
         min_matches=min_matches,
         ransac_threshold=ransac_threshold,
-        detect_scale=detect_scale,
+        detect_scale=effective_scale,
         keep_talking=keep_talking,
         keep_camera=keep_camera,
         parallax_mode=parallax_mode,
@@ -694,6 +761,7 @@ def run_deadframes(
         auto_sample_limit=auto_sample_limit,
         progress_cb=progress_cb,
         preview_cb=preview_cb,
+        lock_flow=(small_movements is not None),
     )
 
     if progress_cb:
@@ -701,7 +769,6 @@ def run_deadframes(
 
     decisions = _smooth_decisions(decisions, cadence)
 
-    info = _get_video_info(input_path)
     fps = info["fps"]
     pix_fmt = info["pix_fmt"]
 
@@ -712,10 +779,9 @@ def run_deadframes(
     dropped = total - kept
 
     if dropped == 0 or kept <= 1:
-        import shutil
         if progress_cb:
             progress_cb(90, "Copying input")
-        shutil.copy2(input_path, output_path)
+        _safe_copy_passthrough(input_path, output_path)
         return {
             "total_frames": total,
             "kept_frames": kept,
@@ -739,33 +805,44 @@ def run_deadframes(
     if progress_cb:
         progress_cb(75, "Building FFmpeg command")
 
-    cmd = _build_ffmpeg_cmd(
-        input_path=input_path,
-        output_path=output_path,
-        frame_ranges=frame_ranges,
-        fps=fps,
-        pix_fmt=pix_fmt,
-        prores=prores,
-        no_audio=no_audio,
-        audio_filter=audio_filter,
-    )
+    Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+    # pass filtergraph via script file to avoid Windows 32K argv limit on long videos
+    fd, script_path = tempfile.mkstemp(prefix="amverge_deadframes_", suffix=".ffscript")
+    os.close(fd)
+    try:
+        cmd = _build_ffmpeg_cmd(
+            input_path=input_path,
+            output_path=output_path,
+            frame_ranges=frame_ranges,
+            fps=fps,
+            pix_fmt=pix_fmt,
+            prores=prores,
+            no_audio=no_audio,
+            audio_filter=audio_filter,
+            filter_script_path=script_path,
+        )
 
-    if progress_cb:
-        progress_cb(80, "Encoding")
+        if progress_cb:
+            progress_cb(80, "Encoding")
 
-    result = subprocess.run(
-        cmd, capture_output=True, text=True,
-        creationflags=_CREATE_NO_WINDOW,
-    )
-    if result.returncode != 0:
-        tail = "\n".join(result.stderr.strip().splitlines()[-10:])
-        raise RuntimeError(f"FFmpeg failed:\n{tail}")
+        result = subprocess.run(
+            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            creationflags=_CREATE_NO_WINDOW,
+        )
+        if result.returncode != 0:
+            tail = "\n".join(result.stderr.strip().splitlines()[-10:])
+            raise RuntimeError(f"FFmpeg failed:\n{tail}")
+    finally:
+        if os.path.exists(script_path):
+            try:
+                os.unlink(script_path)
+            except OSError:
+                pass
 
     if _decodable_frame_count(output_path) < 2:
-        import shutil
         if progress_cb:
             progress_cb(90, "Result had no usable frames - copying input")
-        shutil.copy2(input_path, output_path)
+        _safe_copy_passthrough(input_path, output_path)
 
     if progress_cb:
         progress_cb(100, "Done")

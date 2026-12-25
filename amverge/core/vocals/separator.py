@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import math
 import os
 import subprocess
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -20,6 +22,7 @@ CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
 PREFERRED_PROVIDERS = (
     "CUDAExecutionProvider",
+    "ROCMExecutionProvider",
     "DmlExecutionProvider",
     "CoreMLExecutionProvider",
     "CPUExecutionProvider",
@@ -29,12 +32,33 @@ StageCallback = Callable[[str, str], None]
 ProgressCallback = Callable[[int, str], None]
 
 
-def select_execution_providers(available: Optional[list[str]] = None) -> list[str]:
-    """Select ONNX Runtime execution providers in hardware-accelerated priority order."""
+def select_execution_providers(
+    available: Optional[list[str]] = None,
+    preferred_device: Optional[str] = None,
+) -> list[str]:
+    """Select ONNX Runtime execution providers honoring AMVERGE_AI_DEVICE."""
     if available is None:
         import onnxruntime
 
         available = list(onnxruntime.get_available_providers())
+
+    raw = preferred_device if preferred_device is not None else os.environ.get("AMVERGE_AI_DEVICE", "")
+    base = raw.strip().lower().split(":", 1)[0]
+    if base == "cpu":
+        return ["CPUExecutionProvider"]
+
+    explicit_map = {
+        "cuda": ("CUDAExecutionProvider",),
+        "rocm": ("ROCMExecutionProvider",),
+        "dml": ("DmlExecutionProvider",),
+        "mps": ("CoreMLExecutionProvider",),
+    }
+    if base in explicit_map:
+        selected = [ep for ep in explicit_map[base] if ep in available]
+        if "CPUExecutionProvider" not in selected:
+            selected.append("CPUExecutionProvider")
+        return selected
+
     selected = [ep for ep in PREFERRED_PROVIDERS if ep in available]
     if not selected:
         selected = ["CPUExecutionProvider"]
@@ -161,15 +185,27 @@ def decode_audio_pcm(
     end: Optional[float] = None,
 ) -> np.ndarray:
     """Decode audio from a media file to stereo float32 PCM via ffmpeg."""
+    if start is not None:
+        if not math.isfinite(start) or start < 0.0:
+            raise ValueError(f"Invalid start time: {start!r}")
+    if end is not None:
+        if not math.isfinite(end) or end <= 0.0:
+            raise ValueError(f"Invalid end time: {end!r} (must be > 0)")
+    eff_start = float(start) if start is not None else 0.0
+    if end is not None and end <= eff_start:
+        raise ValueError(f"Invalid audio range: end ({end}) must be greater than start ({eff_start})")
+
     ffmpeg = get_ffmpeg()
     cmd = [ffmpeg, "-v", "error"]
-    if start is not None and start > 0:
-        cmd.extend(["-ss", f"{start:.6f}"])
-    if end is not None and end > 0:
-        cmd.extend(["-to", f"{end:.6f}"])
+    if eff_start > 0.0:
+        cmd.extend(["-ss", f"{eff_start:.6f}"])
+    cmd.extend(["-i", str(input_path)])
+    if end is not None:
+        # pass -t after -i so duration is exact relative to the seek target without keyframe/pts drift
+        cmd.extend(["-t", f"{end - eff_start:.6f}"])
     cmd.extend([
-        "-i", str(input_path),
         "-vn",
+        "-map", "0:a:0",
         "-ac", "2",
         "-ar", str(sample_rate),
         "-f", "f32le",
@@ -180,6 +216,7 @@ def decode_audio_pcm(
         cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        timeout=600,
         creationflags=CREATE_NO_WINDOW,
     )
     if proc.returncode != 0:
@@ -202,13 +239,15 @@ def encode_audio_pcm(
     fmt: str = "mp3",
     sample_rate: int = 44100,
 ) -> None:
-    """Encode stereo float32 PCM audio to 320k MP3 or 16-bit WAV via ffmpeg."""
+    """Encode stereo float32 PCM audio to 320k MP3 or 16-bit WAV atomically via ffmpeg."""
     fmt_norm = fmt.lower().lstrip(".")
     if fmt_norm not in ("mp3", "wav"):
         raise ValueError(f"Unsupported output format: {fmt} (expected 'mp3' or 'wav')")
 
     out_path = Path(output_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_suffix = out_path.suffix or f".{fmt_norm}"
+    tmp_path = out_path.parent / f".{out_path.stem}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp{tmp_suffix}"
 
     ffmpeg = get_ffmpeg()
     cmd = [
@@ -222,19 +261,28 @@ def encode_audio_pcm(
         cmd.extend(["-c:a", "libmp3lame", "-b:a", "320k"])
     else:
         cmd.extend(["-c:a", "pcm_s16le"])
-    cmd.append(str(out_path))
+    cmd.append(str(tmp_path))
 
     pcm_bytes = np.clip(audio, -1.0, 1.0).T.astype(np.float32).tobytes()
-    proc = subprocess.run(
-        cmd,
-        input=pcm_bytes,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        creationflags=CREATE_NO_WINDOW,
-    )
-    if proc.returncode != 0:
-        err = proc.stderr.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"ffmpeg encode failed: {err or f'exit code {proc.returncode}'}")
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=pcm_bytes,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=600,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        if proc.returncode != 0:
+            err = proc.stderr.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"ffmpeg encode failed: {err or f'exit code {proc.returncode}'}")
+        os.replace(str(tmp_path), str(out_path))
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
 
 
 class VocalSeparator:
@@ -270,11 +318,23 @@ class VocalSeparator:
             so = onnxruntime.SessionOptions()
             so.enable_cpu_mem_arena = False
             so.enable_mem_pattern = False
-            self._session = onnxruntime.InferenceSession(
-                get_vocal_model_path(self.model_key),
-                sess_options=so,
-                providers=providers,
-            )
+            if "DmlExecutionProvider" in providers:
+                so.execution_mode = onnxruntime.ExecutionMode.ORT_SEQUENTIAL
+            model_path = get_vocal_model_path(self.model_key)
+            try:
+                self._session = onnxruntime.InferenceSession(
+                    model_path,
+                    sess_options=so,
+                    providers=providers,
+                )
+            except Exception:
+                if providers == ["CPUExecutionProvider"]:
+                    raise
+                self._session = onnxruntime.InferenceSession(
+                    model_path,
+                    sess_options=so,
+                    providers=["CPUExecutionProvider"],
+                )
         if self._input_name is None:
             self._input_name = self._session.get_inputs()[0].name
         return self._session
@@ -377,6 +437,8 @@ def extract_vocals(
 
     if stage_cb:
         stage_cb("encode", f"Encoding {fmt.upper()} output...")
+    if progress_cb:
+        progress_cb(99, f"Encoding {fmt.upper()} output...")
     encode_audio_pcm(vocals, output_path, fmt=fmt, sample_rate=sep.sample_rate)
 
     if progress_cb:
