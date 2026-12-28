@@ -407,8 +407,20 @@ def test_select_providers_honors_env_rocm_and_session_falls_back_to_cpu(monkeypa
     monkeypatch.setenv("AMVERGE_AI_DEVICE", "cpu")
     assert select_providers() == ["CPUExecutionProvider"]
 
+    # Windows AMD (AMVERGE_AI_DEVICE=rocm:0 with onnxruntime-directml) falls through to DirectML, not CPU
+    fake_ort.get_available_providers.return_value = ["DmlExecutionProvider", "CPUExecutionProvider"]
     monkeypatch.setenv("AMVERGE_AI_DEVICE", "rocm:0")
-    assert select_providers() == ["ROCMExecutionProvider", "CPUExecutionProvider"]
+    assert select_providers() == ["DmlExecutionProvider", "CPUExecutionProvider"]
+
+    # Linux ROCm (ROCMExecutionProvider present) prefers ROCm over DirectML
+    fake_ort.get_available_providers.return_value = [
+        "CUDAExecutionProvider",
+        "ROCMExecutionProvider",
+        "DmlExecutionProvider",
+        "CoreMLExecutionProvider",
+        "CPUExecutionProvider",
+    ]
+    assert select_providers() == ["ROCMExecutionProvider", "DmlExecutionProvider", "CPUExecutionProvider"]
 
     monkeypatch.delenv("AMVERGE_AI_DEVICE", raising=False)
     providers = select_providers()
@@ -671,3 +683,179 @@ def test_dino_reid_embedder_uses_hardware_profile_for_device_and_dtype(monkeypat
     assert emb.device == "cuda:1"
     assert activated == ["cuda:1"]
     assert moved == {"device": "cuda:1", "dtype": "fp32"}
+
+
+def test_rescan_renamed_char_002_sorting_first_never_collides_or_overwrites(tmp_path: Path):
+    db = tmp_path / "collide.db"
+    thumbs = tmp_path / "thumbs"
+    red_frame = np.full((360, 640, 3), (220, 30, 30), dtype=np.uint8)
+    blue_frame = np.full((360, 640, 3), (30, 30, 220), dtype=np.uint8)
+
+    class _Det:
+        def detect(self, _rgb):
+            return [Det(bbox=(200.0, 60.0, 320.0, 200.0), score=0.95)]
+
+    class _Emb:
+        def embed_crops(self, crops):
+            out = []
+            for c in crops:
+                is_red = int(c[c.shape[0] // 2, c.shape[1] // 2, 0]) > 150
+                out.append((_basis(0 if is_red else 5, EMBED_DIM), 390.0))
+            return out
+
+    # Scan 1: red has 3 scenes -> char_001 (unnamed), blue has 2 scenes -> char_002
+    scan1_input = {
+        "episodes": [{
+            "episodeId": "ep1",
+            "episodeName": "Ep 1",
+            "sourcePath": "",
+            "scenes": [
+                {"clipId": f"r{i}", "startSec": float(i * 4), "endSec": float(i * 4 + 3)} for i in range(3)
+            ] + [
+                {"clipId": f"b{i}", "startSec": float(20 + i * 4), "endSec": float(20 + i * 4 + 3)} for i in range(2)
+            ],
+        }]
+    }
+
+    def _reader1(_path, timestamps):
+        frame = red_frame if timestamps[0] < 18.0 else blue_frame
+        return [(int(round(t * 24)), frame) for t in timestamps], 24.0
+
+    first = scan_episodes(
+        scan1_input, db_path=db, thumbs_dir=thumbs, detector=_Det(), embedder=_Emb(), frame_reader=_reader1
+    )
+    assert [(c["id"], c["sceneCount"]) for c in first["characters"]] == [("char_001", 3), ("char_002", 2)]
+
+    # Rename char_002 -> "Frieren"
+    with CharacterStore(db) as store:
+        store.rename_character("char_002", "Frieren")
+
+    # Scan 2: blue ("Frieren") now has 4 scenes and sorts FIRST (idx=1); red (unnamed) has 2 scenes (idx=2)
+    scan2_input = {
+        "episodes": [{
+            "episodeId": "ep1",
+            "episodeName": "Ep 1",
+            "sourcePath": "",
+            "scenes": [
+                {"clipId": f"r{i}", "startSec": float(i * 4), "endSec": float(i * 4 + 3)} for i in range(2)
+            ] + [
+                {"clipId": f"b{i}", "startSec": float(20 + i * 4), "endSec": float(20 + i * 4 + 3)} for i in range(4)
+            ],
+        }]
+    }
+    second = scan_episodes(
+        scan2_input, db_path=db, thumbs_dir=thumbs, detector=_Det(), embedder=_Emb(), frame_reader=_reader1
+    )
+    by_id = {c["id"]: c for c in second["characters"]}
+    assert len(by_id) == 2
+    assert by_id["char_002"]["name"] == "Frieren"
+    assert by_id["char_002"]["sceneCount"] == 4
+    assert by_id["char_001"]["name"] != "Frieren"
+    assert by_id["char_001"]["sceneCount"] == 2
+
+    # Also verify reverse case: rename char_001 -> "Stark", then Scan 3 gives blue (unnamed) 4 scenes, red 2 scenes
+    with CharacterStore(db) as store:
+        store.rename_character("char_001", "Stark")
+    third = scan_episodes(
+        scan2_input, db_path=db, thumbs_dir=thumbs, detector=_Det(), embedder=_Emb(), frame_reader=_reader1
+    )
+    by_id3 = {c["id"]: c for c in third["characters"]}
+    assert by_id3["char_002"]["name"] == "Frieren"
+    assert by_id3["char_001"]["name"] == "Stark"
+
+
+def test_failed_db_replace_preserves_existing_thumbnails_and_cleans_staged_thumbs(tmp_path: Path):
+    import os
+
+    db = tmp_path / "thumbs_atomic.db"
+    thumbs = tmp_path / "thumbs"
+    frame_v1 = np.full((360, 640, 3), (200, 40, 40), dtype=np.uint8)
+    frame_v2 = np.full((360, 640, 3), (40, 200, 40), dtype=np.uint8)
+    input_data = {
+        "episodes": [{
+            "episodeId": "ep1",
+            "episodeName": "Ep 1",
+            "sourcePath": "",
+            "scenes": [
+                {"clipId": "c1", "startSec": 0.0, "endSec": 3.0},
+                {"clipId": "c2", "startSec": 4.0, "endSec": 7.0},
+            ],
+        }]
+    }
+
+    class _Det:
+        def detect(self, _rgb):
+            return [Det(bbox=(200.0, 60.0, 320.0, 200.0), score=0.95)]
+
+    class _Emb:
+        def embed_crops(self, crops):
+            return [(_basis(0, EMBED_DIM), 390.0) for _ in crops]
+
+    first = scan_episodes(
+        input_data,
+        db_path=db,
+        thumbs_dir=thumbs,
+        detector=_Det(),
+        embedder=_Emb(),
+        frame_reader=lambda _p, ts: ([(int(round(t * 24)), frame_v1) for t in ts], 24.0),
+    )
+    thumb_file = Path(first["characters"][0]["thumbnailPath"])
+    assert thumb_file.is_file()
+    orig_thumb_bytes = thumb_file.read_bytes()
+
+    real_replace = os.replace
+
+    def _fail_db_replace(src, dst):
+        if Path(dst) == db:
+            raise PermissionError("simulated locked db on Windows")
+        return real_replace(src, dst)
+
+    with patch("os.replace", side_effect=_fail_db_replace):
+        with pytest.raises(PermissionError, match="locked db"):
+            scan_episodes(
+                input_data,
+                db_path=db,
+                thumbs_dir=thumbs,
+                detector=_Det(),
+                embedder=_Emb(),
+                frame_reader=lambda _p, ts: ([(int(round(t * 24)), frame_v2) for t in ts], 24.0),
+            )
+
+    # live thumbnail bytes must be completely untouched and staged temps cleaned up
+    assert thumb_file.read_bytes() == orig_thumb_bytes
+    assert list(thumbs.glob("*.stage.webp")) == []
+    assert list(tmp_path.glob("*.tmp.db*")) == []
+
+
+def test_merge_and_delete_characters_rollback_atomically_on_rebuild_error(tmp_path: Path):
+    db = tmp_path / "atomic_tx.db"
+    with CharacterStore(db) as store:
+        store.upsert_episode("ep1", "Ep 1", "/ep1.mkv")
+        sk = store.upsert_scene("ep1", "c1", 0.0, 3.0)
+        t1 = store.insert_track(sk, "ep1", 0, 72, [0, 24], 2, 0.9, 0.25, _basis(0))
+        t2 = store.insert_track(sk, "ep1", 0, 72, [0, 24], 2, 0.8, 0.20, _basis(1))
+        store.upsert_character("char_001", "A", None, _basis(0))
+        store.upsert_character("char_002", "B", None, _basis(1))
+        store.set_track_assignment(t1, "char_001", "auto", 1.0)
+        store.set_track_assignment(t2, "char_002", "auto", 1.0)
+        store.conn.commit()
+        store.rebuild_scene_characters()
+
+        # 1. merge_characters failure during rebuild_scene_characters rolls back all mutations
+        with patch.object(store, "rebuild_scene_characters", side_effect=RuntimeError("rebuild boom")):
+            with pytest.raises(RuntimeError, match="rebuild boom"):
+                store.merge_characters("char_001", ["char_002"])
+
+        clusters_after_failed_merge = store.build_character_clusters()
+        assert {c["id"] for c in clusters_after_failed_merge} == {"char_001", "char_002"}
+        assert store.get_pins() == {}
+
+        # 2. delete_characters failure during rebuild_scene_characters rolls back all deletions
+        with patch.object(store, "rebuild_scene_characters", side_effect=RuntimeError("delete rebuild boom")):
+            with pytest.raises(RuntimeError, match="delete rebuild boom"):
+                store.delete_characters(["char_002"])
+
+        clusters_after_failed_delete = store.build_character_clusters()
+        assert {c["id"] for c in clusters_after_failed_delete} == {"char_001", "char_002"}
+        assert len(clusters_after_failed_delete[0]["scenes"]) == 1
+        assert clusters_after_failed_delete[0]["scenes"][0]["solo"] is False

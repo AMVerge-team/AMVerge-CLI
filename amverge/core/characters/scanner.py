@@ -762,6 +762,7 @@ def scan_episodes(
     )
     target_store_path: str | Path = stage_db_path if stage_db_path is not None else db_path
     stage_journal_mode = "DELETE" if stage_db_path is not None else "WAL"
+    staged_thumbs: list[tuple[Path, Path]] = []
 
     try:
         with CharacterStore(target_store_path, journal_mode=stage_journal_mode) as store, ExitStack() as stack:
@@ -1090,14 +1091,27 @@ def scan_episodes(
                 else {}
             )
 
-            char_ids: list[str] = []
-            used_cids: set[str] = set()
+            reserved_cids: set[str] = set()
             for idx, cl in enumerate(result.clusters, start=1):
                 prior_match = renamed_matches.get(idx - 1)
-                candidate_cid = cl.pin_key or (prior_match["id"] if prior_match else None) or f"char_{idx:03d}"
-                if candidate_cid in used_cids:
-                    candidate_cid = f"char_{idx:03d}"
-                cid = candidate_cid
+                preferred = cl.pin_key or (prior_match["id"] if prior_match else None)
+                if preferred:
+                    reserved_cids.add(str(preferred))
+
+            char_ids: list[str] = []
+            used_cids: set[str] = set()
+            next_auto = 1
+            for idx, cl in enumerate(result.clusters, start=1):
+                prior_match = renamed_matches.get(idx - 1)
+                preferred = cl.pin_key or (prior_match["id"] if prior_match else None)
+                if preferred and str(preferred) not in used_cids:
+                    cid = str(preferred)
+                else:
+                    n = next_auto
+                    while f"char_{n:03d}" in used_cids or f"char_{n:03d}" in reserved_cids:
+                        n += 1
+                    cid = f"char_{n:03d}"
+                    next_auto = n + 1
                 used_cids.add(cid)
                 char_ids.append(cid)
 
@@ -1130,7 +1144,11 @@ def scan_episodes(
                 thumb_rgb = track_thumbs.get(best_tid)
                 saved_thumb: Optional[str] = None
                 if thumb_rgb is not None:
-                    saved_thumb = save_character_thumbnail(thumb_rgb, os.path.join(str(thumbs_dir), f"{cid}.webp"))
+                    final_thumb = thumbs_path / f"{cid}.webp"
+                    staged_thumb = thumbs_path / f".{cid}.{os.getpid()}.{uuid.uuid4().hex[:8]}.stage.webp"
+                    save_character_thumbnail(thumb_rgb, staged_thumb)
+                    staged_thumbs.append((staged_thumb, final_thumb))
+                    saved_thumb = str(final_thumb)
                 char_name = str(prior_match["name"]) if prior_match else f"Character {idx}"
                 store.upsert_character(
                     char_id=cid,
@@ -1166,9 +1184,17 @@ def scan_episodes(
                         stale.unlink()
                     except OSError:
                         pass
+        for staged_thumb, final_thumb in staged_thumbs:
+            os.replace(str(staged_thumb), str(final_thumb))
     finally:
         if stage_db_path is not None and stage_db_path.exists():
             _unlink_sqlite_files(stage_db_path)
+        for staged_thumb, _final_thumb in staged_thumbs:
+            if staged_thumb.exists():
+                try:
+                    staged_thumb.unlink()
+                except OSError:
+                    pass
         for live_file in thumbs_path.glob("_live_*.webp"):
             try:
                 live_file.unlink()

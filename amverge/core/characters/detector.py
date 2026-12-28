@@ -32,7 +32,7 @@ def select_providers(preferred_device: Optional[str] = None) -> list[str]:
 
     explicit_map = {
         "cuda": ("CUDAExecutionProvider",),
-        "rocm": ("ROCMExecutionProvider",),
+        "rocm": ("ROCMExecutionProvider", "DmlExecutionProvider"),
         "dml": ("DmlExecutionProvider",),
         "mps": ("CoreMLExecutionProvider",),
     }

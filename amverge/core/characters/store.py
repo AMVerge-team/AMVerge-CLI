@@ -396,7 +396,7 @@ class CharacterStore:
                 bucket.append(vec)
         return by_char
 
-    def rebuild_scene_characters(self) -> None:
+    def rebuild_scene_characters(self, *, commit: bool = True) -> None:
         """Recompute `scene_characters` scores from current `track_assignments`."""
         cur = self.conn.cursor()
         cur.execute("DELETE FROM scene_characters")
@@ -453,7 +453,8 @@ class CharacterStore:
                     (sk, cid, best_q, best_fs, coverage, 1 if solo else 0, score),
                 )
 
-        self.conn.commit()
+        if commit:
+            self.conn.commit()
 
     def build_character_clusters(self) -> list[dict[str, Any]]:
         """Return ranked CharacterCluster list in exact camelCase JSON schema."""
@@ -550,71 +551,72 @@ class CharacterStore:
             if row is None:
                 raise KeyError(f"Source character not found: {sid}")
 
-        # Move assignments and pins from sources to target, and pin anchor tracks.
-        placeholders = ",".join("?" for _ in sources)
-        source_tracks = cur.execute(
-            f"SELECT track_id FROM track_assignments WHERE character_id IN ({placeholders})",
-            sources,
-        ).fetchall()
-        target_anchors = cur.execute(
-            """
-            SELECT ta.track_id
-            FROM track_assignments ta
-            JOIN tracks t ON t.track_id = ta.track_id
-            WHERE ta.character_id = ?
-            ORDER BY t.quality DESC
-            LIMIT 4
-            """,
-            (target_id,),
-        ).fetchall()
+        with self.conn:
+            cur = self.conn.cursor()
+            # Move assignments and pins from sources to target, and pin anchor tracks.
+            placeholders = ",".join("?" for _ in sources)
+            source_tracks = cur.execute(
+                f"SELECT track_id FROM track_assignments WHERE character_id IN ({placeholders})",
+                sources,
+            ).fetchall()
+            target_anchors = cur.execute(
+                """
+                SELECT ta.track_id
+                FROM track_assignments ta
+                JOIN tracks t ON t.track_id = ta.track_id
+                WHERE ta.character_id = ?
+                ORDER BY t.quality DESC
+                LIMIT 4
+                """,
+                (target_id,),
+            ).fetchall()
 
-        cur.execute(
-            f"UPDATE track_assignments SET character_id = ?, assignment = 'pinned' WHERE character_id IN ({placeholders})",
-            [target_id, *sources],
-        )
-        cur.execute(
-            f"UPDATE character_pins SET character_id = ? WHERE character_id IN ({placeholders})",
-            [target_id, *sources],
-        )
+            cur.execute(
+                f"UPDATE track_assignments SET character_id = ?, assignment = 'pinned' WHERE character_id IN ({placeholders})",
+                [target_id, *sources],
+            )
+            cur.execute(
+                f"UPDATE character_pins SET character_id = ? WHERE character_id IN ({placeholders})",
+                [target_id, *sources],
+            )
 
-        for r in source_tracks:
-            self.pin_track(int(r["track_id"]), target_id)
-        for r in target_anchors:
-            self.pin_track(int(r["track_id"]), target_id)
+            for r in source_tracks:
+                self.pin_track(int(r["track_id"]), target_id)
+            for r in target_anchors:
+                self.pin_track(int(r["track_id"]), target_id)
 
-        # Keep a thumbnail if target didn't have one.
-        thumb = target["thumbnail_path"]
-        if not thumb:
-            for sid in sources:
-                srow = cur.execute("SELECT thumbnail_path FROM characters WHERE id = ?", (sid,)).fetchone()
-                if srow and srow["thumbnail_path"]:
-                    thumb = srow["thumbnail_path"]
-                    break
+            # Keep a thumbnail if target didn't have one.
+            thumb = target["thumbnail_path"]
+            if not thumb:
+                for sid in sources:
+                    srow = cur.execute("SELECT thumbnail_path FROM characters WHERE id = ?", (sid,)).fetchone()
+                    if srow and srow["thumbnail_path"]:
+                        thumb = srow["thumbnail_path"]
+                        break
 
-        # Recompute centroid from all assigned tracks.
-        t_rows = cur.execute(
-            """
-            SELECT t.embedding, t.quality
-            FROM track_assignments ta
-            JOIN tracks t ON t.track_id = ta.track_id
-            WHERE ta.character_id = ?
-            """,
-            (target_id,),
-        ).fetchall()
-        embs = [decode_vec(r["embedding"]) for r in t_rows]
-        embs_clean = [e for e in embs if e is not None]
-        ws = [max(float(r["quality"]), 0.05) for r, e in zip(t_rows, embs) if e is not None]
-        new_centroid = compute_centroid(embs_clean, ws) if embs_clean else None
+            # Recompute centroid from all assigned tracks.
+            t_rows = cur.execute(
+                """
+                SELECT t.embedding, t.quality
+                FROM track_assignments ta
+                JOIN tracks t ON t.track_id = ta.track_id
+                WHERE ta.character_id = ?
+                """,
+                (target_id,),
+            ).fetchall()
+            embs = [decode_vec(r["embedding"]) for r in t_rows]
+            embs_clean = [e for e in embs if e is not None]
+            ws = [max(float(r["quality"]), 0.05) for r, e in zip(t_rows, embs) if e is not None]
+            new_centroid = compute_centroid(embs_clean, ws) if embs_clean else None
 
-        cur.execute(
-            "UPDATE characters SET thumbnail_path = ?, centroid = ? WHERE id = ?",
-            (thumb, encode_vec(new_centroid) if new_centroid is not None else None, target_id),
-        )
-        cur.execute(f"DELETE FROM scene_characters WHERE character_id IN ({placeholders})", sources)
-        cur.execute(f"DELETE FROM characters WHERE id IN ({placeholders})", sources)
-        self.conn.commit()
+            cur.execute(
+                "UPDATE characters SET thumbnail_path = ?, centroid = ? WHERE id = ?",
+                (thumb, encode_vec(new_centroid) if new_centroid is not None else None, target_id),
+            )
+            cur.execute(f"DELETE FROM scene_characters WHERE character_id IN ({placeholders})", sources)
+            cur.execute(f"DELETE FROM characters WHERE id IN ({placeholders})", sources)
+            self.rebuild_scene_characters(commit=False)
 
-        self.rebuild_scene_characters()
         return self.build_character_clusters()
 
     def rename_character(self, char_id: str, new_name: str) -> list[dict[str, Any]]:
@@ -634,11 +636,11 @@ class CharacterStore:
         if not ids:
             return self.build_character_clusters()
         placeholders = ",".join("?" for _ in ids)
-        cur = self.conn.cursor()
-        cur.execute(f"DELETE FROM character_pins WHERE character_id IN ({placeholders})", ids)
-        cur.execute(f"DELETE FROM track_assignments WHERE character_id IN ({placeholders})", ids)
-        cur.execute(f"DELETE FROM scene_characters WHERE character_id IN ({placeholders})", ids)
-        cur.execute(f"DELETE FROM characters WHERE id IN ({placeholders})", ids)
-        self.conn.commit()
-        self.rebuild_scene_characters()
+        with self.conn:
+            cur = self.conn.cursor()
+            cur.execute(f"DELETE FROM character_pins WHERE character_id IN ({placeholders})", ids)
+            cur.execute(f"DELETE FROM track_assignments WHERE character_id IN ({placeholders})", ids)
+            cur.execute(f"DELETE FROM scene_characters WHERE character_id IN ({placeholders})", ids)
+            cur.execute(f"DELETE FROM characters WHERE id IN ({placeholders})", ids)
+            self.rebuild_scene_characters(commit=False)
         return self.build_character_clusters()
