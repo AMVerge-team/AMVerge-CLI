@@ -89,7 +89,8 @@ def gpu(
                 t.add_row(f"GPU {i}", f"{name}  ({vram_gb:.1f} GB VRAM)")
         elif mps_available:
             t.add_row("MPS available", "[accent]yes[/]")
-            t.add_row("GPU", f"{prof.device_name}  ({prof.vram_gb:.1f} GB Unified)")
+            gpu_label = prof.device_name if prof.backend == "mps" else "Apple Silicon (MPS)"
+            t.add_row("GPU", f"{gpu_label}  ({prof.vram_gb:.1f} GB Unified)")
         else:
             t.add_row("CUDA available", "[warn]no[/]")
             t.add_row("GPU", "[muted]none - will use CPU[/]")

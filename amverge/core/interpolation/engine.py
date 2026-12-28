@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import gc
 import os
 import subprocess
@@ -241,7 +242,7 @@ def interpolate_video(
                     model.flownet.f0 = saved_f0
                     model.flownet.f1 = saved_f1
 
-                    with torch.autocast(device_type=device.type, enabled=(device.type == "cuda")):
+                    with (torch.autocast(device_type="cuda") if device.type == "cuda" else contextlib.nullcontext()):
                         mid = model(p0_padded, t0_padded, alpha)
 
                     mid_unpadded = _unpad_tensor_body(mid, h, w)
@@ -321,7 +322,7 @@ def _interpolate_pair_pervfi(ffmpeg_proc, model, device, prev_tensor, curr_frame
 
     for f in range(1, factor):
         alpha = f / factor
-        with torch.autocast(device_type=device.type, enabled=(device.type == "cuda")):
+        with (torch.autocast(device_type="cuda") if device.type == "cuda" else contextlib.nullcontext()):
             mid = model.inference_rand_noise(p0_padded, t0_padded, heat=0.3, time=alpha)
 
         mid_unpadded = mid[:, :, :h, :w]

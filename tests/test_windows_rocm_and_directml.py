@@ -533,3 +533,195 @@ def test_depth_anything_v2_image2tensor_uses_model_device():
         sys.modules.pop("amverge.vendor.depth_anything_v2.dpt", None)
 
 
+def test_interpolation_engine_skips_torch_autocast_on_mps_and_cpu(tmp_path):
+    import contextlib
+    import numpy as np
+    from amverge.core.interpolation import engine as interp_engine
+
+    autocast_calls: list[str] = []
+
+    def _strict_autocast(device_type, enabled=True):
+        autocast_calls.append(device_type)
+        if device_type != "cuda":
+            raise RuntimeError(f"User specified an unsupported autocast device_type '{device_type}'")
+        return contextlib.nullcontext()
+
+    class _FakeTensor:
+        def __init__(self, arr: np.ndarray):
+            self.arr = arr
+            self.shape = arr.shape
+
+        def float(self):
+            return self
+
+        def __truediv__(self, val):
+            return _FakeTensor(self.arr.astype(np.float32) / val)
+
+        def __mul__(self, val):
+            return _FakeTensor(self.arr * val)
+
+        def permute(self, *dims):
+            return _FakeTensor(np.transpose(self.arr, dims))
+
+        def unsqueeze(self, dim):
+            return _FakeTensor(np.expand_dims(self.arr, dim))
+
+        def squeeze(self, dim):
+            return _FakeTensor(np.squeeze(self.arr, dim))
+
+        def to(self, *args, **kwargs):
+            return self
+
+        def detach(self):
+            return self
+
+        def clamp(self, lo, hi):
+            return _FakeTensor(np.clip(self.arr, lo, hi))
+
+        def cpu(self):
+            return self
+
+        def numpy(self):
+            return self.arr.astype(np.uint8)
+
+        def __getitem__(self, item):
+            return _FakeTensor(self.arr[item])
+
+    fake_torch = SimpleNamespace(
+        autocast=_strict_autocast,
+        channels_last="channels_last",
+        uint8="uint8",
+        from_numpy=lambda arr: _FakeTensor(arr),
+        nn=SimpleNamespace(
+            functional=SimpleNamespace(
+                pad=lambda t, _pad, mode="constant", value=0.0: t,
+            )
+        ),
+    )
+
+    frame = np.zeros((32, 32, 3), dtype=np.uint8)
+
+    class _FakeCap:
+        def __init__(self):
+            self._frames = [frame.copy(), frame.copy()]
+
+        def isOpened(self):
+            return True
+
+        def get(self, prop):
+            return {3: 32, 4: 32, 5: 24.0, 7: 2}.get(prop, 2)
+
+        def read(self):
+            if self._frames:
+                return True, self._frames.pop(0)
+            return False, None
+
+        def release(self):
+            pass
+
+    class _FakePipe:
+        def __init__(self):
+            self.stdin = SimpleNamespace(write=lambda _b: None, close=lambda: None)
+            self.stderr = iter(())
+
+        def poll(self):
+            return None
+
+        def wait(self):
+            return 0
+
+    class _FakeRifeModel:
+        def __init__(self):
+            self.flownet = SimpleNamespace(f0=None, f1=None)
+
+        def encode_pair(self, _a, _b):
+            self.flownet.f0 = "f0"
+            self.flownet.f1 = "f1"
+
+        def __call__(self, p0, _p1, _alpha):
+            return p0
+
+    class _FakePervfiModel:
+        def inference_rand_noise(self, p0, _p1, heat=0.3, time=0.5):
+            return p0
+
+    fake_cv2 = SimpleNamespace(
+        VideoCapture=lambda _p: _FakeCap(),
+        CAP_PROP_FRAME_WIDTH=3,
+        CAP_PROP_FRAME_HEIGHT=4,
+        CAP_PROP_FPS=5,
+        CAP_PROP_FRAME_COUNT=7,
+        COLOR_BGR2RGB=4,
+        COLOR_RGB2BGR=5,
+        cvtColor=lambda img, _c: img,
+    )
+
+    with mock.patch.object(interp_engine, "torch", fake_torch, create=True), \
+         mock.patch.object(interp_engine, "cv2", fake_cv2, create=True), \
+         mock.patch.object(interp_engine, "is_weight_downloaded", return_value=True), \
+         mock.patch.object(interp_engine, "_build_pipe", return_value=["ffmpeg"]), \
+         mock.patch.object(interp_engine, "_mux_audio", return_value=False), \
+         mock.patch.object(interp_engine, "empty_device_cache"), \
+         mock.patch.object(interp_engine.subprocess, "Popen", side_effect=lambda *a, **kw: _FakePipe()):
+        # 1. RIFE + PerVFI on MPS and CPU must NEVER invoke torch.autocast
+        for dev_type in ("mps", "cpu"):
+            autocast_calls.clear()
+            dev = SimpleNamespace(type=dev_type)
+            with mock.patch.object(interp_engine, "_get_device", return_value=dev), \
+                 mock.patch.object(interp_engine, "load_weights_if_available", return_value=_FakeRifeModel()):
+                interp_engine.interpolate_video(str(tmp_path / "in.mp4"), str(tmp_path / "out.mp4"), factor=2)
+            assert autocast_calls == []
+
+            interp_engine._interpolate_pair_pervfi(
+                _FakePipe(), _FakePervfiModel(), dev, _FakeTensor(np.zeros((1, 3, 32, 32), dtype=np.float32)), frame, 2, 32, 32
+            )
+            assert autocast_calls == []
+
+        # 2. CUDA still enters torch.autocast(device_type="cuda")
+        autocast_calls.clear()
+        cuda_dev = SimpleNamespace(type="cuda")
+        with mock.patch.object(interp_engine, "_get_device", return_value=cuda_dev), \
+             mock.patch.object(interp_engine, "load_weights_if_available", return_value=_FakeRifeModel()):
+            interp_engine.interpolate_video(str(tmp_path / "in.mp4"), str(tmp_path / "out.mp4"), factor=2)
+        assert autocast_calls == ["cuda"]
+
+        autocast_calls.clear()
+        interp_engine._interpolate_pair_pervfi(
+            _FakePipe(), _FakePervfiModel(), cuda_dev, _FakeTensor(np.zeros((1, 3, 32, 32), dtype=np.float32)), frame, 2, 32, 32
+        )
+        assert autocast_calls == ["cuda"]
+
+
+def test_amverge_gpu_command_apple_silicon_cpu_override_does_not_print_arm_gpu(monkeypatch):
+    from amverge.cli import app
+    from amverge.core.infra import hardware
+
+    monkeypatch.setenv("AMVERGE_AI_DEVICE", "cpu")
+    t_mps = SimpleNamespace(
+        __version__="2.5.1",
+        float16="float16",
+        bfloat16="bfloat16",
+        float32="float32",
+        version=SimpleNamespace(cuda=None, hip=None),
+        cuda=SimpleNamespace(is_available=lambda: False),
+        xpu=SimpleNamespace(is_available=lambda: False),
+        backends=SimpleNamespace(
+            mps=SimpleNamespace(is_available=lambda: True),
+            mkldnn=SimpleNamespace(is_available=lambda: True),
+        ),
+        cpu=SimpleNamespace(_is_amx_tile_supported=lambda: False),
+    )
+
+    runner = CliRunner()
+    with mock.patch.dict("sys.modules", {"torch": t_mps}), \
+         mock.patch.object(hardware.platform, "processor", return_value="arm"), \
+         mock.patch.object(hardware, "_system_ram_gb", return_value=24.0):
+        res = runner.invoke(app, ["gpu"])
+    assert res.exit_code == 0, res.stdout
+    assert "CPU" in res.stdout
+    assert "MPS available" in res.stdout
+    assert "Apple Silicon (MPS)" in res.stdout
+    assert "24.0 GB Unified" in res.stdout
+    assert "arm  (24.0 GB Unified)" not in res.stdout
+
+
