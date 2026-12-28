@@ -610,3 +610,97 @@ def test_videotoolbox_real_export_and_av1_fallback(media_files, tmp_path):
     )
     assert video_stream(av1_out)["codec_name"] == "av1"
     assert [f.number for f in read_frames(av1_out)] == expected_nums
+
+
+def test_av1_amf_and_vaapi_use_255_qindex_scale():
+    from amverge.core.export import params
+
+    amf_args = params.video_encode_args("av1_main", use_gpu=True, gpu_backend="amd")
+    assert amf_args[amf_args.index("-c:v") + 1] == "av1_amf"
+    assert amf_args[amf_args.index("-qp_i") + 1] == "120"
+    assert amf_args[amf_args.index("-qp_p") + 1] == "120"
+
+    vaapi_args = params.video_encode_args("av1_main", use_gpu=True, gpu_backend="vaapi")
+    assert vaapi_args[vaapi_args.index("-c:v") + 1] == "av1_vaapi"
+    assert vaapi_args[vaapi_args.index("-rc_mode") + 1] == "CQP"
+    assert vaapi_args[vaapi_args.index("-global_quality") + 1] == "120"
+
+    # nvenc (0..63) and qsv ICQ (1..51) remain on their native scales
+    nv_args = params.video_encode_args("av1_main", use_gpu=True, gpu_backend="nvidia")
+    assert nv_args[nv_args.index("-cq") + 1] == "28"
+    qsv_args = params.video_encode_args("av1_main", use_gpu=True, gpu_backend="intel")
+    assert qsv_args[qsv_args.index("-global_quality") + 1] == "28"
+
+
+def test_h265_main10_probed_at_10bit_with_distinct_cache_and_vaapi_filter_fallback():
+    from amverge.core.export import ExportSettings
+    from amverge.core.export import engine as export_engine
+    from amverge.core.export import probe as export_probe
+
+    export_probe.clear_gpu_probe_cache()
+    encoders_stdout = (
+        " V..... hevc_nvenc           NVIDIA NVENC hevc encoder\n"
+        " V..... hevc_vaapi           H.265/HEVC (VAAPI)\n"
+    )
+    probe_cmds: list[list[str]] = []
+
+    def fake_run(cmd, **_kwargs):
+        if "-encoders" in cmd:
+            return SimpleNamespace(returncode=0, stdout=encoders_stdout, stderr="")
+        probe_cmds.append(list(cmd))
+        enc = cmd[cmd.index("-c:v") + 1]
+        is_main10 = "-profile:v" in cmd and cmd[cmd.index("-profile:v") + 1] == "main10"
+        if enc == "hevc_nvenc":
+            # older GPU supports 8-bit hevc_nvenc but rejects 10-bit main10 + p010le
+            ok = not is_main10
+            return SimpleNamespace(returncode=0 if ok else 1, stdout="", stderr="")
+        if enc == "hevc_vaapi":
+            dev = cmd[cmd.index("-vaapi_device") + 1]
+            vf = cmd[cmd.index("-vf") + 1]
+            # renderD128 supports only 8-bit nv12; renderD129 supports 10-bit p010 main10
+            if is_main10:
+                ok = dev == "/dev/dri/renderD129" and "format=p010,hwupload" in vf
+            else:
+                ok = dev == "/dev/dri/renderD128" and "format=nv12,hwupload" in vf
+            return SimpleNamespace(returncode=0 if ok else 1, stdout="", stderr="")
+        return SimpleNamespace(returncode=1, stdout="", stderr="")
+
+    with mock.patch.object(export_probe.subprocess, "run", side_effect=fake_run), \
+         mock.patch.object(export_probe, "find_vaapi_devices", return_value=["/dev/dri/renderD128", "/dev/dri/renderD129"]):
+        # 1. NVIDIA: 8-bit passes, 10-bit must run its own p010le+main10 probe and reject GPU
+        assert export_probe.probe_gpu_backend(
+            "ff-10bit", ExportSettings(codec="h265_main", hardware="auto", gpu_backend="nvidia")
+        ) == "nvidia"
+        assert export_probe.probe_gpu_backend(
+            "ff-10bit", ExportSettings(codec="h265_main10", hardware="auto", gpu_backend="nvidia")
+        ) is None
+
+        nv_10bit_cmds = [c for c in probe_cmds if "hevc_nvenc" in c and "-profile:v" in c]
+        assert len(nv_10bit_cmds) == 1
+        assert nv_10bit_cmds[0][nv_10bit_cmds[0].index("-profile:v") + 1] == "main10"
+        assert nv_10bit_cmds[0][nv_10bit_cmds[0].index("-pix_fmt") + 1] == "p010le"
+
+        # 2. VAAPI: 8-bit caches renderD128, 10-bit probes p010+main10 and caches renderD129 separately
+        assert export_probe.probe_gpu_backend(
+            "ff-10bit", ExportSettings(codec="h265_main", hardware="auto", gpu_backend="vaapi")
+        ) == "vaapi"
+        assert export_probe.probe_vaapi_device("ff-10bit", "hevc_vaapi") == "/dev/dri/renderD128"
+        assert export_probe.probe_gpu_backend(
+            "ff-10bit", ExportSettings(codec="h265_main10", hardware="auto", gpu_backend="vaapi")
+        ) == "vaapi"
+        assert export_probe.probe_vaapi_device(
+            "ff-10bit", "hevc_vaapi", profile="main10", is_10bit=True
+        ) == "/dev/dri/renderD129"
+        # original 8-bit cache entry remains unaffected
+        assert export_probe.probe_vaapi_device("ff-10bit", "hevc_vaapi") == "/dev/dri/renderD128"
+
+    # 3. _is_gpu_session_error catches VAAPI filter negotiation errors without matching disk errors
+    assert export_engine._is_gpu_session_error(
+        "[Parsed_format_1 @ 0x55] Impossible to convert between the formats supported by the filter "
+        "'Parsed_format_1' and the filter 'auto_scale_0'"
+    ) is True
+    assert export_engine._is_gpu_session_error(
+        "[Parsed_hwupload_2 @ 0x55] Failed to configure output pad on Parsed_hwupload_2"
+    ) is True
+    assert export_engine._is_gpu_session_error("No space left on device") is False
+    export_probe.clear_gpu_probe_cache()

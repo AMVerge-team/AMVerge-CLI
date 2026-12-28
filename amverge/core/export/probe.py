@@ -45,8 +45,8 @@ class CopyContainerError(ValueError):
 
 
 _LISTED_ENCODERS_CACHE: dict[str, set[str]] = {}
-_ENCODER_PROBE_CACHE: dict[tuple[str, str, Optional[str]], bool] = {}
-_VAAPI_DEVICE_CACHE: dict[tuple[str, str], Optional[str]] = {}
+_ENCODER_PROBE_CACHE: dict[tuple[str, str, Optional[str], Optional[str], bool], bool] = {}
+_VAAPI_DEVICE_CACHE: dict[tuple[str, str, Optional[str], bool], Optional[str]] = {}
 _PROBE_LOCK = threading.Lock()
 _RATE_CACHE: dict[str, Optional[Fraction]] = {}
 _ORIGIN_CACHE: dict[str, Fraction] = {}
@@ -101,8 +101,23 @@ def _list_ffmpeg_encoders(ffmpeg: str) -> set[str]:
     return set(found)
 
 
-def _run_encoder_probe(ffmpeg: str, encoder: str, vaapi_device: Optional[str] = None) -> bool:
-    key = (ffmpeg, encoder, vaapi_device)
+def _codec_probe_spec(codec: Optional[str]) -> tuple[Optional[str], bool]:
+    """Return ``(profile, is_10bit)`` probe requirements for a normalized export codec."""
+    norm = params.normalize_codec(codec) if codec else ""
+    if norm == "h265_main10":
+        return ("main10", True)
+    return (None, False)
+
+
+def _run_encoder_probe(
+    ffmpeg: str,
+    encoder: str,
+    vaapi_device: Optional[str] = None,
+    *,
+    profile: Optional[str] = None,
+    is_10bit: bool = False,
+) -> bool:
+    key = (ffmpeg, encoder, vaapi_device, profile, is_10bit)
     if key in _ENCODER_PROBE_CACHE:
         return _ENCODER_PROBE_CACHE[key]
 
@@ -111,10 +126,16 @@ def _run_encoder_probe(ffmpeg: str, encoder: str, vaapi_device: Optional[str] = 
         cmd += ["-vaapi_device", vaapi_device]
     cmd += ["-f", "lavfi", "-i", "color=black:s=256x256:r=1", "-frames:v", "1"]
     if vaapi_device:
-        cmd += ["-vf", "format=nv12,hwupload"]
+        vaapi_fmt = "p010" if is_10bit else "nv12"
+        cmd += ["-vf", f"format={vaapi_fmt},hwupload"]
+    elif is_10bit:
+        cmd += ["-pix_fmt", "p010le"]
     elif encoder.endswith("_qsv"):
         cmd += ["-pix_fmt", "nv12"]
-    cmd += ["-c:v", encoder, "-f", "null", "-"]
+    cmd += ["-c:v", encoder]
+    if profile:
+        cmd += ["-profile:v", profile]
+    cmd += ["-f", "null", "-"]
 
     try:
         r = subprocess.run(
@@ -133,26 +154,44 @@ def _run_encoder_probe(ffmpeg: str, encoder: str, vaapi_device: Optional[str] = 
     return ok
 
 
-def probe_vaapi_device(ffmpeg: str, encoder: str, vaapi_device: Optional[str] = None) -> Optional[str]:
-    """return the first working vaapi drm render node for encoder, cached per (ffmpeg, encoder)."""
+def probe_vaapi_device(
+    ffmpeg: str,
+    encoder: str,
+    vaapi_device: Optional[str] = None,
+    *,
+    profile: Optional[str] = None,
+    is_10bit: bool = False,
+) -> Optional[str]:
+    """return the first working vaapi drm render node for encoder, cached per (ffmpeg, encoder, profile, is_10bit)."""
     if vaapi_device:
-        return vaapi_device if _run_encoder_probe(ffmpeg, encoder, vaapi_device) else None
-    cache_key = (ffmpeg, encoder)
+        return (
+            vaapi_device
+            if _run_encoder_probe(ffmpeg, encoder, vaapi_device, profile=profile, is_10bit=is_10bit)
+            else None
+        )
+    cache_key = (ffmpeg, encoder, profile, is_10bit)
     if cache_key in _VAAPI_DEVICE_CACHE:
         return _VAAPI_DEVICE_CACHE[cache_key]
     for dev in find_vaapi_devices():
-        if _run_encoder_probe(ffmpeg, encoder, dev):
+        if _run_encoder_probe(ffmpeg, encoder, dev, profile=profile, is_10bit=is_10bit):
             _VAAPI_DEVICE_CACHE[cache_key] = dev
             return dev
     _VAAPI_DEVICE_CACHE[cache_key] = None
     return None
 
 
-def probe_hw_encoder(ffmpeg: str, encoder: str, vaapi_device: Optional[str] = None) -> bool:
+def probe_hw_encoder(
+    ffmpeg: str,
+    encoder: str,
+    vaapi_device: Optional[str] = None,
+    *,
+    profile: Optional[str] = None,
+    is_10bit: bool = False,
+) -> bool:
     """run a cached 1-frame null encode to verify hardware encoder availability."""
     if encoder.endswith("_vaapi"):
-        return probe_vaapi_device(ffmpeg, encoder, vaapi_device) is not None
-    return _run_encoder_probe(ffmpeg, encoder, None)
+        return probe_vaapi_device(ffmpeg, encoder, vaapi_device, profile=profile, is_10bit=is_10bit) is not None
+    return _run_encoder_probe(ffmpeg, encoder, None, profile=profile, is_10bit=is_10bit)
 
 
 def detect_gpu_encoders(ffmpeg: str, *, backends: Optional[tuple[str, ...]] = None) -> set[str]:
@@ -359,10 +398,11 @@ def probe_gpu_backend(
     ]
     if not candidates:
         return None
+    profile, is_10bit = _codec_probe_spec(codec)
     with _PROBE_LOCK:
         listed = _list_ffmpeg_encoders(ffmpeg)
         for backend, enc in candidates:
-            if enc in listed and probe_hw_encoder(ffmpeg, enc):
+            if enc in listed and probe_hw_encoder(ffmpeg, enc, profile=profile, is_10bit=is_10bit):
                 return backend
     return None
 

@@ -23,6 +23,7 @@ from .probe import (
     _all_same_video_codec,
     _cached_seek_origin,
     _cached_video_rate,
+    _codec_probe_spec,
     _copy_concat_safe,
     _copy_streams,
     _ffmpeg_video_copy_error,
@@ -150,9 +151,22 @@ def _run_ffmpeg(
 
 def _is_gpu_session_error(text: str) -> bool:
     t = text.lower()
+    if "parsed_format" in t and "impossible to convert between the formats" in t:
+        return True
     if not any(
         k in t
-        for k in ("nvenc", "openencodesessionex", "cuda", "amf", "qsv", "videotoolbox", "vtcompression", "vaapi", "hwupload")
+        for k in (
+            "nvenc",
+            "openencodesessionex",
+            "cuda",
+            "amf",
+            "qsv",
+            "videotoolbox",
+            "vtcompression",
+            "vaapi",
+            "hwupload",
+            "parsed_hwupload",
+        )
     ):
         return False
     return any(
@@ -169,6 +183,13 @@ def _is_gpu_session_error(text: str) -> bool:
             "failed to initialise",
             "failed to initialize",
             "failed to create",
+            "failed to configure output pad",
+            "failed to configure input pad",
+            "impossible to convert between the formats",
+            "error reinitializing filters",
+            "unsupported pixel format",
+            "incompatible pixel format",
+            "does not support",
             "not supported",
             "device",
             "not found",
@@ -210,7 +231,12 @@ def _export_one(
     seek_origin = _cached_seek_origin(job.input) if job.seek_ms else Fraction(0)
     codec = job.codec or settings.codec
     vaapi_enc = params.gpu_encoder_name(codec, "vaapi") if (use_gpu and gpu_backend == "vaapi") else None
-    vaapi_device = probe_vaapi_device(ffmpeg, vaapi_enc) if vaapi_enc else None
+    profile, is_10bit = _codec_probe_spec(codec)
+    vaapi_device = (
+        probe_vaapi_device(ffmpeg, vaapi_enc, profile=profile, is_10bit=is_10bit)
+        if vaapi_enc
+        else None
+    )
 
     def copy_args() -> list[str]:
         bsf = params.stream_copy_bsf(source_video_codec, ext)

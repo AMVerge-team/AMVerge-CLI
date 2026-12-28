@@ -46,7 +46,7 @@ GPU_VIDEO_PARAMS: dict[str, dict[str, tuple[str, list[str]]]] = {
         "h264_high": ("h264_amf", ["-profile:v", "high", "-pix_fmt", "yuv420p", "-rc", "cqp", "-qp_i", "19", "-qp_p", "19"]),
         "h265_main": ("hevc_amf", ["-profile:v", "main", "-pix_fmt", "yuv420p", "-rc", "cqp", "-qp_i", "19", "-qp_p", "19"]),
         "h265_main10": ("hevc_amf", ["-profile:v", "main10", "-pix_fmt", "p010le", "-rc", "cqp", "-qp_i", "20", "-qp_p", "20"]),
-        "av1_main": ("av1_amf", ["-pix_fmt", "yuv420p", "-rc", "cqp", "-qp_i", "28", "-qp_p", "28"]),
+        "av1_main": ("av1_amf", ["-pix_fmt", "yuv420p", "-rc", "cqp", "-qp_i", "120", "-qp_p", "120"]),
     },
     "intel": {
         "h264_main": ("h264_qsv", ["-profile:v", "main", "-pix_fmt", "nv12", "-global_quality", "19"]),
@@ -60,7 +60,7 @@ GPU_VIDEO_PARAMS: dict[str, dict[str, tuple[str, list[str]]]] = {
         "h264_high": ("h264_vaapi", ["-profile:v", "high", "-qp", "19"]),
         "h265_main": ("hevc_vaapi", ["-profile:v", "main", "-qp", "19"]),
         "h265_main10": ("hevc_vaapi", ["-profile:v", "main10", "-qp", "20"]),
-        "av1_main": ("av1_vaapi", ["-rc_mode", "CQP", "-global_quality", "28"]),
+        "av1_main": ("av1_vaapi", ["-rc_mode", "CQP", "-global_quality", "120"]),
     },
 }
 
