@@ -127,7 +127,11 @@ def scan_keyframes(video_path: str) -> tuple[list[float], list[float]]:
     return sorted(set(keyframe_times)), open_gop
 
 
-def scan_keyframes_near(video_path: str, points: list[float]) -> tuple[list[float], list[float]]:
+def scan_keyframes_near(
+    video_path: str,
+    points: list[float],
+    zero_based: bool = True,
+) -> tuple[list[float], list[float]]:
     """Seek only around ``points`` (scene start/end boundaries) instead of
     demuxing a whole multi-GB episode when checking a handful of export ranges.
     Captures the enclosing keyframe at/before each point, any keyframe inside
@@ -150,7 +154,7 @@ def scan_keyframes_near(video_path: str, points: list[float]) -> tuple[list[floa
                 else 0.0
             )
             pts_list = [max(0.0, float(p)) for p in points]
-            shift = start_offset if (start_offset > 0.0 and (not pts_list or min(pts_list) < start_offset)) else 0.0
+            shift = start_offset if (zero_based and start_offset > 0.0) else 0.0
             windows: list[list[float]] = []
             for pt in sorted({start_offset, *(p + shift for p in pts_list)}):
                 lo, hi = max(0.0, pt - 0.25), pt + 0.25

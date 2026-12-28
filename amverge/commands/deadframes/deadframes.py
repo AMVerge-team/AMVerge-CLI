@@ -102,9 +102,9 @@ def deadframes(
         3, "--cadence",
         help="Min consecutive dead frames to drop (preserves native animation holds)",
     ),
-    detect_scale: float = typer.Option(
-        1.0, "--detect-scale",
-        help="Detection resolution scale (0.5 = half size, faster)",
+    detect_scale: float | None = typer.Option(
+        None, "--detect-scale",
+        help="Detection resolution scale (default: auto-downscale to 360p; 1.0 = full resolution)",
     ),
     small_movements: float = typer.Option(
         None, "--small-movements",

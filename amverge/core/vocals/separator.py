@@ -49,7 +49,7 @@ def select_execution_providers(
 
     explicit_map = {
         "cuda": ("CUDAExecutionProvider",),
-        "rocm": ("ROCMExecutionProvider",),
+        "rocm": ("ROCMExecutionProvider", "DmlExecutionProvider"),
         "dml": ("DmlExecutionProvider",),
         "mps": ("CoreMLExecutionProvider",),
     }

@@ -271,17 +271,111 @@ def test_rife_warp_grid_cache_is_bounded_and_clearable(monkeypatch):
         rife_arch._warp(img, flow)
         assert len(rife_arch._WARP_GRID_CACHE) <= rife_arch._MAX_WARP_GRID_CACHE
 
-    # 1x1 edge case must not divide by zero
+    # 1x1 edge case must not divide by zero, and 2x2 must divide by 0.5 (not clamped 1.0)
     if hasattr(torch, "zeros"):
         img1 = torch.zeros((1, 3, 1, 1), dtype=torch.float32)
         flow1 = torch.zeros((1, 2, 1, 1), dtype=torch.float32)
+        img2 = torch.tensor(
+            [[[[0.0, 10.0], [20.0, 30.0]]]], dtype=torch.float32
+        )
+        # flow = (+0.5, 0.0) on iw=2 -> normalized dx = +0.5 / 0.5 = +1.0 (shifts x=-1 to x=0 -> midpoint 5.0)
+        flow2 = torch.zeros((1, 2, 2, 2), dtype=torch.float32)
+        flow2[:, 0, :, :] = 0.5
+        out2 = rife_arch._warp(img2, flow2)
+        assert float(out2[0, 0, 0, 0]) == pytest.approx(5.0, abs=1e-4)
     else:
         img1 = torch.Tensor(np.zeros((1, 3, 1, 1), dtype=np.float32))
         flow1 = torch.Tensor(np.zeros((1, 2, 1, 1), dtype=np.float32))
+        img2 = torch.Tensor(np.zeros((1, 3, 2, 2), dtype=np.float32))
+        flow2_arr = np.zeros((1, 2, 2, 2), dtype=np.float32)
+        flow2_arr[:, 0, :, :] = 0.5
+        out2 = rife_arch._warp(img2, torch.Tensor(flow2_arr))
+        # at (y=0, x=0), base x=-1.0 + (0.5 / 0.5) = 0.0 (would be -0.5 if clamped to 1.0)
+        assert float(out2.arr[0, 0, 0, 0]) == pytest.approx(0.0, abs=1e-5)
     rife_arch._warp(img1, flow1)
+
+    # concurrent threads calling _warp stay thread-safe and bounded
+    import threading
+
+    errors: list[BaseException] = []
+
+    def _worker(tid: int) -> None:
+        try:
+            for step in range(20):
+                sz = 16 + ((tid + step) % 12) * 2
+                if hasattr(torch, "zeros"):
+                    im = torch.zeros((1, 3, sz, sz), dtype=torch.float32)
+                    fl = torch.zeros((1, 2, sz, sz), dtype=torch.float32)
+                else:
+                    im = torch.Tensor(np.zeros((1, 3, sz, sz), dtype=np.float32))
+                    fl = torch.Tensor(np.zeros((1, 2, sz, sz), dtype=np.float32))
+                rife_arch._warp(im, fl)
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_worker, args=(i,)) for i in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == []
+    assert len(rife_arch._WARP_GRID_CACHE) <= rife_arch._MAX_WARP_GRID_CACHE
 
     rife_arch.clear_warp_grid_cache()
     assert len(rife_arch._WARP_GRID_CACHE) == 0
+
+
+def test_interpolation_engine_clears_warp_grid_cache_in_finally(tmp_path: Path):
+    from amverge.core.interpolation import engine as interp_engine
+
+    cleared = []
+
+    class _EmptyCap:
+        def isOpened(self):
+            return True
+
+        def get(self, _prop):
+            return 32
+
+        def read(self):
+            return False, None
+
+        def release(self):
+            pass
+
+    class _FakePipe:
+        stdin = SimpleNamespace(close=lambda: None)
+        stderr = iter(())
+
+        def wait(self):
+            return 0
+
+    fake_cv2 = SimpleNamespace(
+        VideoCapture=lambda _p: _EmptyCap(),
+        CAP_PROP_FRAME_WIDTH=3,
+        CAP_PROP_FRAME_HEIGHT=4,
+        CAP_PROP_FPS=5,
+        CAP_PROP_FRAME_COUNT=7,
+    )
+    fake_rife = SimpleNamespace(clear_warp_grid_cache=lambda: cleared.append("cleared"))
+
+    with patch.object(interp_engine, "cv2", fake_cv2, create=True), patch.object(
+        interp_engine, "is_weight_downloaded", return_value=True
+    ), patch.object(
+        interp_engine, "_get_device", return_value=SimpleNamespace(type="cpu", __str__=lambda self: "cpu")
+    ), patch.object(
+        interp_engine, "load_weights_if_available", return_value=object()
+    ), patch.object(
+        interp_engine, "_build_pipe", return_value=["ffmpeg"]
+    ), patch.object(
+        interp_engine.subprocess, "Popen", return_value=_FakePipe()
+    ), patch.dict(
+        sys.modules, {"amverge.core.interpolation.rife_arch": fake_rife}
+    ):
+        with pytest.raises(RuntimeError, match="No decodable frames"):
+            interp_engine.interpolate_video(str(tmp_path / "empty.mp4"), str(tmp_path / "out.mp4"))
+
+    assert cleared == ["cleared"]
 
 
 # ---------------------------------------------------------------------------
@@ -442,6 +536,12 @@ def test_vocals_providers_dml_sequential_cpu_fallback_and_atomic_encode(tmp_path
         "ROCMExecutionProvider",
         "CPUExecutionProvider",
     ]
+    # Windows AMD (AMVERGE_AI_DEVICE=rocm:0 + onnxruntime-directml) uses DirectML instead of CPU
+    monkeypatch.setenv("AMVERGE_AI_DEVICE", "rocm:0")
+    assert vocal_sep.select_execution_providers(["DmlExecutionProvider", "CPUExecutionProvider"]) == [
+        "DmlExecutionProvider",
+        "CPUExecutionProvider",
+    ]
     monkeypatch.delenv("AMVERGE_AI_DEVICE", raising=False)
 
     # DML sets ORT_SEQUENTIAL and falls back to CPUExecutionProvider if GPU session init raises
@@ -527,6 +627,12 @@ def test_segmenter_percent_escaping_mpegts_opengop_chunking_and_child_cleanup(tm
     assert segmenter._format_single_output(pat2, 3) == "/tmp/50%d_dir/Mob Psycho 100%_0003.mp4"
     pat3 = "/tmp/100%%_dir/clip100%%%04d.mp4"
     assert segmenter._format_single_output(pat3, 7) == "/tmp/100%%_dir/clip100%0007.mp4"
+    # stems containing literal '%d' / '%<digits>d' before final '%04d' preserve only the final specifier
+    assert segmenter._normalize_segment_pattern("/tmp/100%done_%04d.mp4") == "/tmp/100%%done_%04d.mp4"
+    assert segmenter._format_single_output("/tmp/100%done_%04d.mp4", 0) == "/tmp/100%done_0000.mp4"
+    assert segmenter._format_single_output("/tmp/50%dub_%04d.mp4", 2) == "/tmp/50%dub_0002.mp4"
+    assert segmenter._format_single_output("/tmp/100%02days_%04d.mp4", 5) == "/tmp/100%02days_0005.mp4"
+    assert segmenter._normalize_segment_pattern("/tmp/100%%done_%04d.mp4") == "/tmp/100%%done_%04d.mp4"
     assert "-vf" in segmenter._REENCODE_VIDEO_ARGS
     assert "pad=ceil(iw/2)*2:ceil(ih/2)*2" in segmenter._REENCODE_VIDEO_ARGS
 
@@ -642,6 +748,113 @@ def test_keyframe_align_audio_only_and_mpegts_near_scan():
 
     assert any(abs(k - 3.4) < 0.01 for k in kfs)
     assert seeks and seeks[0] >= int(1.1 / tb)
+
+    # MPEG-TS with all 0-based query points >= start_offset (1.4s): must still shift to [13.4, 19.4]
+    seeks_hi: list[int] = []
+    pkts_hi = [
+        SimpleNamespace(pts=int(13.4 / tb), dts=int(13.4 / tb), is_keyframe=True, time_base=tb),
+        SimpleNamespace(pts=int(19.4 / tb), dts=int(19.4 / tb), is_keyframe=True, time_base=tb),
+    ]
+
+    class _TsHiContainer:
+        streams = SimpleNamespace(video=[stream])
+
+        def seek(self, pts, **_kw):
+            seeks_hi.append(pts)
+
+        def demux(self, _s):
+            return iter(pkts_hi)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            pass
+
+    with patch.object(keyframe_align.av, "open", return_value=_TsHiContainer()):
+        kfs_zb, _ = keyframe_align.scan_keyframes_near("/fake/ep.ts", [12.0, 18.0])
+    seek_secs = [p * tb for p in seeks_hi]
+    assert any(abs(s - 13.15) < 0.05 for s in seek_secs)
+    assert any(abs(s - 19.15) < 0.05 for s in seek_secs)
+    assert any(abs(k - 13.4) < 0.01 for k in kfs_zb)
+
+    # Explicit zero_based=False uses raw stream PTS without double-shifting
+    seeks_hi.clear()
+    with patch.object(keyframe_align.av, "open", return_value=_TsHiContainer()):
+        keyframe_align.scan_keyframes_near("/fake/ep.ts", [13.4, 19.4], zero_based=False)
+    seek_secs_raw = [p * tb for p in seeks_hi]
+    assert any(abs(s - 13.15) < 0.05 for s in seek_secs_raw)
+    assert any(abs(s - 19.15) < 0.05 for s in seek_secs_raw)
+    assert not any(abs(s - 14.55) < 0.05 for s in seek_secs_raw)
+
+
+def test_deadframes_cli_and_pipeline_default_detect_scale_to_none(tmp_path: Path):
+    from amverge.commands.deadframes import deadframes as df_cmd
+    from amverge.commands.pipeline import pipeline as pipeline_cmd
+
+    src = tmp_path / "in.mp4"
+    src.write_bytes(b"video")
+    out = tmp_path / "out.mp4"
+
+    seen_scales: list[object] = []
+
+    def _spy_run_deadframes(**kwargs):
+        seen_scales.append(kwargs.get("detect_scale"))
+        return {"kept_frames": 10, "dropped_frames": 0, "total_frames": 10, "duration_after": 1.0}
+
+    with patch.object(df_cmd, "_ensure_ffmpeg_interactive"), patch.object(
+        df_cmd, "_ensure_model_downloaded"
+    ), patch("amverge.core.deadframes.engine.DEADFRAMES_AVAILABLE", True), patch(
+        "amverge.core.deadframes.run_deadframes", side_effect=_spy_run_deadframes
+    ):
+        res_default = runner.invoke(app, ["deadframes", str(src), "-o", str(out), "--ipc"])
+        assert res_default.exit_code == 0, res_default.output
+        res_explicit = runner.invoke(app, ["deadframes", str(src), "-o", str(out), "--ipc", "--detect-scale", "1.0"])
+        assert res_explicit.exit_code == 0, res_explicit.output
+
+    assert seen_scales == [None, pytest.approx(1.0)]
+
+    # pipeline._run_step_deadframes also defaults detect_scale to None and honors explicit 1.0
+    pipe_scales: list[object] = []
+
+    def _spy_pipe_df(**kwargs):
+        pipe_scales.append(kwargs.get("detect_scale"))
+        return {}
+
+    with patch("amverge.core.deadframes.DEADFRAMES_AVAILABLE", True), patch(
+        "amverge.core.deadframes.engine.run_deadframes", side_effect=_spy_pipe_df
+    ):
+        pipeline_cmd._run_step_deadframes(str(src), str(out), {}, None)
+        pipeline_cmd._run_step_deadframes(str(src), str(out), {"detect_scale": 1.0}, None)
+
+    assert pipe_scales == [None, pytest.approx(1.0)]
+
+
+def test_flowframes_cli_preserves_float_quality(tmp_path: Path):
+    from amverge.commands.interpolation import flowframes as ff_cmd
+
+    src = tmp_path / "in.mp4"
+    src.write_bytes(b"video")
+    out = tmp_path / "out.mp4"
+    captured: dict[str, object] = {}
+
+    def _spy_run_flowframes(**kwargs):
+        captured.update(kwargs)
+        out.write_bytes(b"done")
+        return str(out)
+
+    with patch.object(ff_cmd, "flowframes_available", return_value=True), patch.object(
+        ff_cmd, "_ensure_ffmpeg_interactive"
+    ), patch.object(ff_cmd, "get_flowframes_path", return_value="Flowframes.exe"), patch.object(
+        ff_cmd, "get_gpu_info", return_value={"cuda_available": False}
+    ), patch.object(
+        ff_cmd, "run_flowframes", side_effect=_spy_run_flowframes
+    ):
+        res = runner.invoke(
+            app, ["flowframes", str(src), "-o", str(out), "--quality", "18.5", "--no-monitor"]
+        )
+    assert res.exit_code == 0, res.output
+    assert captured["quality"] == pytest.approx(18.5)
 
 
 def test_live_ffmpeg_segment_into_percent_directory_zero_and_multi_cut(tmp_path: Path):

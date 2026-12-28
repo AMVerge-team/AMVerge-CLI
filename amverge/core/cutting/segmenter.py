@@ -55,13 +55,28 @@ def _clean_ffmpeg_output(text: str | None) -> str:
 
 
 def _normalize_segment_pattern(output_pattern: str) -> str:
-    """Escape literal '%' characters in directory and stem while keeping printf '%04d' intact."""
+    """Escape literal '%' characters in directory and stem while keeping only the final printf '%[0-9]*d' intact."""
     dir_part, base_part = os.path.split(output_pattern)
     safe_dir = dir_part.replace("%", "%%") if dir_part else ""
-    safe_base = _BASE_PCT_RE.sub(
-        lambda m: m.group(0) if (m.group(0) == "%%" or m.group(0).endswith("d")) else "%%",
-        base_part,
-    )
+    tokens = list(_BASE_PCT_RE.finditer(base_part))
+    last_spec_idx = -1
+    for i, m in enumerate(tokens):
+        tok = m.group(0)
+        if tok != "%%" and tok.endswith("d"):
+            last_spec_idx = i
+
+    parts: list[str] = []
+    pos = 0
+    for i, m in enumerate(tokens):
+        parts.append(base_part[pos : m.start()])
+        tok = m.group(0)
+        if tok == "%%" or i == last_spec_idx:
+            parts.append(tok)
+        else:
+            parts.append("%" + tok)
+        pos = m.end()
+    parts.append(base_part[pos:])
+    safe_base = "".join(parts)
     return os.path.join(safe_dir, safe_base) if safe_dir else safe_base
 
 
