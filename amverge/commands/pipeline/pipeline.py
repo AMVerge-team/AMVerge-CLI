@@ -356,7 +356,11 @@ def pipeline(
             console.print("  [muted]No saved presets.[/]")
         else:
             for p in presets:
-                cfg = load_preset(p)
+                try:
+                    cfg = load_preset(p)
+                except ValueError:
+                    warn(f"Skipping invalid preset: {p}")
+                    continue
                 ops = cfg.get("operations", []) if cfg else []
                 console.print(f"  [accent]{p}[/]  [muted]{', '.join(ops)}[/]")
         console.print()

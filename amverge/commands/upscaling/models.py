@@ -105,6 +105,20 @@ def _delete_anime4k_files() -> int:
     return deleted
 
 
+def _installed_artcnn_dependents(key: str, base_file: str) -> list[str]:
+    from ...core.upscaling.artcnn import get_artcnn_chroma_path
+
+    dependents: list[str] = []
+    for other_key, other_entry in get_onnx_models().items():
+        if other_key == key or other_entry.get("file") != base_file:
+            continue
+        if other_entry.get("chroma_file"):
+            other_chroma = get_artcnn_chroma_path(other_key)
+            if other_chroma and os.path.isfile(other_chroma):
+                dependents.append(other_key)
+    return dependents
+
+
 def _delete_artcnn_model(key: str) -> bool:
     from ...core.upscaling.artcnn import get_artcnn_chroma_path, get_artcnn_path
 
@@ -112,30 +126,28 @@ def _delete_artcnn_model(key: str) -> bool:
     if entry is None:
         return False
 
-    deleted = False
+    base_file = entry.get("file", "")
+    base_path = get_artcnn_path(key)
     chroma_path = get_artcnn_chroma_path(key)
     if chroma_path:
-        # chroma variants share the base luma onnx with R8F64; remove only the variant file unless unshared
+        deleted = False
         if os.path.isfile(chroma_path):
             os.unlink(chroma_path)
             deleted = True
-        base_file = entry.get("file")
-        shared = any(
-            other_key != key and other_entry.get("file") == base_file
-            for other_key, other_entry in get_onnx_models().items()
-        )
-        if not shared:
-            base_path = get_artcnn_path(key)
+        if deleted and not _installed_artcnn_dependents(key, base_file):
             if os.path.isfile(base_path):
                 os.unlink(base_path)
-                deleted = True
         return deleted
 
-    base_path = get_artcnn_path(key)
-    if os.path.isfile(base_path):
-        os.unlink(base_path)
-        return True
-    return False
+    if not os.path.isfile(base_path):
+        return False
+    dependents = _installed_artcnn_dependents(key, base_file)
+    if dependents:
+        raise RuntimeError(
+            f"Cannot delete {key}: shared base file is required by installed model(s): {', '.join(dependents)}"
+        )
+    os.unlink(base_path)
+    return True
 
 
 def _delete_interp_model(key: str) -> bool:
@@ -307,10 +319,14 @@ def _do_upscale_delete(key):
         else:
             fail(f"Not on disk: {key}")
     elif key in get_onnx_models():
-        if _delete_artcnn_model(key):
-            ok(f"Deleted: {key}")
-        else:
-            fail(f"Not on disk: {key}")
+        try:
+            if _delete_artcnn_model(key):
+                ok(f"Deleted: {key}")
+            else:
+                fail(f"Not on disk: {key}")
+        except RuntimeError as exc:
+            fail(str(exc))
+            raise typer.Exit(1)
 
 
 def _do_interp_delete(key):

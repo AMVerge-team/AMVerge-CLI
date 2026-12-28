@@ -334,7 +334,30 @@ def test_ipc_commands_suppress_rich_output_on_missing_ffmpeg(tmp_path: Path, mon
 
 @pytest.mark.parametrize(
     "bad_name",
-    ["../app_config", "../../etc/passwd", "sub/preset", "sub\\preset", ".hidden", "..", "", "bad name", "a..b"],
+    [
+        "../app_config",
+        "../../etc/passwd",
+        "sub/preset",
+        "sub\\preset",
+        ".hidden",
+        "..",
+        "",
+        "a..b",
+        "trailing.",
+        "trailing ",
+        " leading",
+        "bad:name",
+        "bad*name",
+        "bad<name>",
+        "bad|name",
+        'bad"name',
+        "bad?name",
+        "bad\x00name",
+        "bad\nname",
+        "bad\n",
+        "a\n",
+        "My Anime\n",
+    ],
 )
 def test_presets_reject_path_traversal_and_invalid_names(tmp_path: Path, monkeypatch, bad_name: str):
     monkeypatch.setenv("AMVERGE_CONFIG_DIR", str(tmp_path))
@@ -351,16 +374,32 @@ def test_presets_reject_path_traversal_and_invalid_names(tmp_path: Path, monkeyp
     assert json.loads(sentinel.read_text(encoding="utf-8")) == {"keep": True}
 
 
-def test_presets_roundtrip_without_mutating_caller_dict(tmp_path: Path, monkeypatch):
+def test_presets_roundtrip_spaces_unicode_and_pipeline_list_skips_invalid(tmp_path: Path, monkeypatch):
+    from amverge.commands.pipeline import pipeline as pipeline_cmd
+
     monkeypatch.setenv("AMVERGE_CONFIG_DIR", str(tmp_path))
-    original = {"operations": ["upscale", "interpolate"]}
-    presets.save_preset("anime-hq_1.0", original)
-    assert "name" not in original
-    loaded = presets.load_preset("anime-hq_1.0")
-    assert loaded == {"operations": ["upscale", "interpolate"], "name": "anime-hq_1.0"}
-    assert presets.list_presets() == ["anime-hq_1.0"]
-    assert presets.delete_preset("anime-hq_1.0") is True
-    assert presets.load_preset("anime-hq_1.0") is None
+    for name in ("anime-hq_1.0", "My Anime", "アニメ 4K", "Frieren (1080p)"):
+        original = {"operations": ["upscale", "interpolate"]}
+        presets.save_preset(name, original)
+        assert "name" not in original
+        loaded = presets.load_preset(name)
+        assert loaded == {"operations": ["upscale", "interpolate"], "name": name}
+
+    # Drop an invalid preset file on disk and verify `pipeline --list` never crashes
+    pipelines_dir = tmp_path / "pipelines"
+    (pipelines_dir / ".hidden.json").write_text('{"operations": ["upscale"]}', encoding="utf-8")
+    (pipelines_dir / "a..b.json").write_text('{"operations": ["upscale"]}', encoding="utf-8")
+
+    with patch.object(
+        pipeline_cmd, "available_ops", return_value={"deadframes": True, "upscale": True, "interpolate": False}
+    ):
+        res = runner.invoke(app, ["pipeline", "--list"])
+    assert res.exit_code == 0, res.output
+    assert "My Anime" in res.output
+    assert "アニメ 4K" in res.output
+
+    assert presets.delete_preset("My Anime") is True
+    assert presets.load_preset("My Anime") is None
 
 
 # ---------------------------------------------------------------------------
@@ -428,19 +467,50 @@ def test_models_delete_artcnn_chroma_preserves_shared_base_and_cleans_anime4k_an
 
     monkeypatch.setenv("AMVERGE_CONFIG_DIR", str(tmp_path))
 
-    # 1. ArtCNN R8F64 + R8F64_Chroma
+    # 1. ArtCNN shared-base lifecycle (R8F64 + R8F64_Chroma + R8F64_Chroma_DN)
     base_onnx = Path(get_artcnn_path("R8F64"))
     chroma_onnx = Path(get_artcnn_chroma_path("R8F64_Chroma"))
+    chroma_dn_onnx = Path(get_artcnn_chroma_path("R8F64_Chroma_DN"))
     base_onnx.parent.mkdir(parents=True, exist_ok=True)
     base_onnx.write_bytes(b"base-luma")
     chroma_onnx.write_bytes(b"chroma-net")
+    chroma_dn_onnx.write_bytes(b"chroma-dn-net")
 
+    # Deleting base R8F64 while chroma variants are installed must fail and keep base intact
+    res_del_base_blocked = runner.invoke(app, ["models", "--json", "--delete", "R8F64"])
+    assert res_del_base_blocked.exit_code == 0, res_del_base_blocked.output
+    payload_blocked = json.loads(res_del_base_blocked.stdout)["result"]
+    assert payload_blocked["ok"] is False
+    assert "R8F64_Chroma" in payload_blocked["message"]
+    assert base_onnx.exists()
+
+    res_del_base_cli = runner.invoke(app, ["models", "--delete", "R8F64"])
+    assert res_del_base_cli.exit_code == 1
+    assert base_onnx.exists()
+
+    # Deleting R8F64_Chroma removes only its chroma file while R8F64_Chroma_DN still depends on base
     res_del_chroma = runner.invoke(app, ["models", "--json", "--delete", "R8F64_Chroma"])
     assert res_del_chroma.exit_code == 0, res_del_chroma.output
     assert json.loads(res_del_chroma.stdout)["result"]["ok"] is True
     assert not chroma_onnx.exists()
-    # shared base file for R8F64 must remain intact
     assert base_onnx.exists()
+
+    # Deleting the last chroma variant cleans up the shared base file too (no orphan left)
+    res_del_chroma_dn = runner.invoke(app, ["models", "--json", "--delete", "R8F64_Chroma_DN"])
+    assert res_del_chroma_dn.exit_code == 0, res_del_chroma_dn.output
+    assert json.loads(res_del_chroma_dn.stdout)["result"]["ok"] is True
+    assert not chroma_dn_onnx.exists()
+    assert not base_onnx.exists()
+
+    # Standalone R8F64: deleting uninstalled R8F64_Chroma must NOT touch standalone base; deleting R8F64 removes it
+    base_onnx.write_bytes(b"standalone-luma")
+    res_del_missing_chroma = runner.invoke(app, ["models", "--json", "--delete", "R8F64_Chroma"])
+    assert json.loads(res_del_missing_chroma.stdout)["result"]["ok"] is False
+    assert base_onnx.exists()
+
+    res_del_base_ok = runner.invoke(app, ["models", "--json", "--delete", "R8F64"])
+    assert json.loads(res_del_base_ok.stdout)["result"]["ok"] is True
+    assert not base_onnx.exists()
 
     # 2. Anime4K --json delete removes both .glsl and zip
     shader_dir = Path(get_shader_dir())
@@ -487,3 +557,28 @@ def test_models_json_download_non_depth_does_not_import_depth_map():
     finally:
         if prev is not None:
             sys.modules["amverge.core.depth.depth_map"] = prev
+
+
+def test_pyproject_declares_certifi_and_wizard_catches_download_runtime_error(tmp_path: Path):
+    import tomllib
+    from amverge import wizard
+
+    pyproject_path = Path(__file__).resolve().parent.parent / "pyproject.toml"
+    data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+    deps = data["project"]["dependencies"]
+    assert any(d.startswith("certifi") for d in deps), f"certifi missing from dependencies: {deps}"
+
+    vid = tmp_path / "clip.mp4"
+    vid.write_bytes(b"video")
+    errors: list[str] = []
+
+    with patch("os.system"), patch.object(wizard, "_ask", return_value=str(vid)), patch.object(
+        wizard, "_ask_choice", return_value="shufflecugan"
+    ), patch("amverge.core.upscaling.UPSCALE_AVAILABLE", True), patch(
+        "amverge.core.upscaling.is_weight_downloaded", return_value=False
+    ), patch(
+        "amverge.core.upscaling.download_weights", side_effect=RuntimeError("Download failed for shufflecugan")
+    ), patch("amverge.ui.fail", side_effect=lambda msg: errors.append(str(msg))):
+        wizard._wizard_upscale()
+
+    assert errors == ["Download failed for shufflecugan"]

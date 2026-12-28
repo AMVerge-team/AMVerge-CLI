@@ -486,17 +486,21 @@ def _wizard_upscale() -> None:
     model_key = _ask_choice("model key", keys, keys[0])
     entry = UPSCALE_REGISTRY[model_key]
     method = entry.get("method", "ml")
-    if method == "ml" and not is_weight_downloaded(model_key):
-        with make_progress() as progress:
-            task_id = progress.add_task(f"Downloading {entry.get('name', model_key)}...", total=100)
-            download_weights(model_key, progress_cb=lambda p, m: progress.update(task_id, completed=p, description=m))
-    elif method == "shader" and not is_anime4k_downloaded():
-        with make_progress() as progress:
-            task_id = progress.add_task("Downloading Anime4K shaders...", total=100)
-            download_anime4k_shaders()
-            progress.update(task_id, completed=100, description="Done")
-    elif method == "onnx" and not is_artcnn_downloaded(model_key):
-        download_artcnn(model_key)
+    try:
+        if method == "ml" and not is_weight_downloaded(model_key):
+            with make_progress() as progress:
+                task_id = progress.add_task(f"Downloading {entry.get('name', model_key)}...", total=100)
+                download_weights(model_key, progress_cb=lambda p, m: progress.update(task_id, completed=p, description=m))
+        elif method == "shader" and not is_anime4k_downloaded():
+            with make_progress() as progress:
+                task_id = progress.add_task("Downloading Anime4K shaders...", total=100)
+                download_anime4k_shaders()
+                progress.update(task_id, completed=100, description="Done")
+        elif method == "onnx" and not is_artcnn_downloaded(model_key):
+            download_artcnn(model_key)
+    except RuntimeError as e:
+        fail(str(e))
+        return
     scale = _ask_int("scale factor", 2, 1, 8)
     output = f"{Path(input_video).stem}_upscaled.mp4"
     with make_progress() as progress:
@@ -544,10 +548,14 @@ def _wizard_interpolate() -> None:
         keys = list(INTERPOLATION_REGISTRY.keys())
         model_key = _ask_choice("model key", keys, keys[0])
         if not is_weight_downloaded(model_key):
-            with make_progress() as progress:
-                entry = INTERPOLATION_REGISTRY[model_key]
-                task_id = progress.add_task(f"Downloading {entry.get('name', model_key)}...", total=100)
-                download_weights(model_key, progress_cb=lambda p, m: progress.update(task_id, completed=p, description=m))
+            try:
+                with make_progress() as progress:
+                    entry = INTERPOLATION_REGISTRY[model_key]
+                    task_id = progress.add_task(f"Downloading {entry.get('name', model_key)}...", total=100)
+                    download_weights(model_key, progress_cb=lambda p, m: progress.update(task_id, completed=p, description=m))
+            except RuntimeError as e:
+                fail(str(e))
+                return
         factor = _ask_int("interpolation factor", 2, 2, 16)
         output = f"{Path(input_video).stem}_{factor}x.mp4"
         with make_progress() as progress:
@@ -579,16 +587,20 @@ def _wizard_deadframes() -> None:
     method_key = _ask_choice("method key", keys, keys[0])
     entry = DEADFRAMES_REGISTRY[method_key]
     if "file" in entry and not is_weight_downloaded(method_key):
-        with make_progress() as progress:
-            task_id = progress.add_task(
-                f"Downloading {entry.get('name', method_key)}...", total=100
-            )
-            download_weights(
-                method_key,
-                progress_cb=lambda p, m: progress.update(
-                    task_id, completed=p, description=m
-                ),
-            )
+        try:
+            with make_progress() as progress:
+                task_id = progress.add_task(
+                    f"Downloading {entry.get('name', method_key)}...", total=100
+                )
+                download_weights(
+                    method_key,
+                    progress_cb=lambda p, m: progress.update(
+                        task_id, completed=p, description=m
+                    ),
+                )
+        except RuntimeError as e:
+            fail(str(e))
+            return
     keep_talking = _ask_yn("keep talking (subtle mouth motion)", False)
     keep_camera = _ask_yn("keep camera pan/zoom/shake", False)
     safe = _ask_yn("safe mode (--keep-talking --keep-camera)", False)

@@ -6,7 +6,9 @@ from typing import Optional
 
 from ..infra.config import get_amverge_config_dir
 
-_PRESET_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_PRESET_NAME_RE = re.compile(
+    r"\A[^\s./\\<>:\"|?*\x00-\x1f\x7f](?:[^\x00-\x1f\x7f/\\<>:\"|?*]{0,126}[^\s./\\<>:\"|?*\x00-\x1f\x7f])?\Z"
+)
 
 
 def _get_pipelines_dir():
@@ -16,9 +18,9 @@ def _get_pipelines_dir():
 
 
 def _preset_path(name: str) -> str:
-    if not isinstance(name, str) or not _PRESET_NAME_RE.match(name) or ".." in name:
+    if not isinstance(name, str) or not _PRESET_NAME_RE.fullmatch(name) or ".." in name:
         raise ValueError(
-            f"Invalid preset name: {name!r} (use letters, digits, '.', '_', or '-')"
+            f"Invalid preset name: {name!r} (no path separators, '..', control/invalid filename chars, or leading/trailing dots/spaces)"
         )
     base_dir = Path(_get_pipelines_dir()).resolve()
     target = (base_dir / f"{name}.json").resolve()
