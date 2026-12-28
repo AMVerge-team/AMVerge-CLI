@@ -120,17 +120,47 @@ def test_db_path_blocks_traversal_and_sanitizes_slash_names(tmp_path: Path):
     outside_txt = tmp_path / "escape"
     outside_txt.write_text("outside", encoding="utf-8")
 
-    for bad in ("../escape", "..\\escape", "../escape.scoutdb", "..\\escape.scoutdb", "./../escape.scoutdb"):
-        assert db_path(bad, root=root).parent == root.resolve()
+    for bad in (
+        "../escape",
+        "..\\escape",
+        "../escape.scoutdb",
+        "..\\escape.scoutdb",
+        "./../escape.scoutdb",
+        "../shared/anime.scoutdb",
+        "sub/../other.scoutdb",
+    ):
+        with pytest.raises(ValueError, match="Parent directory traversal"):
+            db_path(bad, root=root)
+        with pytest.raises(ValueError, match="Parent directory traversal"):
+            resolve_db_path(bad, root=root)
+        with pytest.raises(ValueError, match="Parent directory traversal"):
+            scoutdb.create_database(bad, root=root)
+        with pytest.raises(ValueError, match="Parent directory traversal"):
+            scoutdb.delete_database(bad, root=root)
 
-    assert scoutdb.delete_database("../escape", root=root) is False
-    assert scoutdb.delete_database("../escape.scoutdb", root=root) is False
+    # no silently mangled double-suffix files created under root, and outside files untouched
+    assert list(root.iterdir()) == []
     assert outside_db.is_file() and outside_txt.is_file()
 
+    # CLI commands reject relative '..' traversal with non-zero exit & JSON error
+    runner = CliRunner()
+    for subcmd in ("create", "open", "delete"):
+        res = runner.invoke(scout, [subcmd, "../shared/anime.scoutdb", "--root", str(root), "--json"])
+        assert res.exit_code != 0
+        payload = json.loads(res.output.strip())
+        assert "Parent directory traversal" in payload["error"]
+    assert list(root.iterdir()) == []
+
+    # regular names with slashes or in-component double dots still sanitize cleanly
     slash_db = scoutdb.create_database("Fate/stay night", root=root)
     assert slash_db.parent == root.resolve() and slash_db.name == "Fate_stay_night.scoutdb"
     assert scoutdb.delete_database("Fate/stay night", root=root) is True
     assert not slash_db.exists()
+
+    dots_db = scoutdb.create_database("Re..Zero", root=root)
+    assert dots_db.parent == root.resolve() and dots_db.name == "Re..Zero.scoutdb"
+    assert scoutdb.delete_database("Re..Zero", root=root) is True
+    assert not dots_db.exists()
 
 
 def test_scout_delete_refuses_non_db_and_non_sqlite_files(tmp_path: Path):

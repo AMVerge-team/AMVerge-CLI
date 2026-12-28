@@ -102,6 +102,10 @@ def looks_like_path(value: str | Path) -> bool:
 
 def db_path(name: str | Path, root: str | Path | None = None) -> Path:
     s = str(name).strip()
+    if _has_parent_ref(s) and not _is_absolute_or_home_path(s):
+        raise ValueError(
+            f"Parent directory traversal ('..') is not allowed in database path '{name}'; pass an absolute path instead"
+        )
     if looks_like_path(s):
         path = Path(s).expanduser()
         if not has_supported_db_suffix(path):
