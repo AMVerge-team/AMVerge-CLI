@@ -81,9 +81,11 @@ def upscale_video_artcnn(input_path, output_path, model_key, entry, scale, prese
 
     q = QUALITY_PRESETS.get(preset, QUALITY_PRESETS["high"])
 
+    available = onnxruntime.get_available_providers()
     providers = []
-    if "CUDAExecutionProvider" in onnxruntime.get_available_providers():
-        providers.append("CUDAExecutionProvider")
+    for candidate in ("CUDAExecutionProvider", "DmlExecutionProvider"):
+        if candidate in available:
+            providers.append(candidate)
     providers.append("CPUExecutionProvider")
 
     if not is_artcnn_downloaded(model_key):

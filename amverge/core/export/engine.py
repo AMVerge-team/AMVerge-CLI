@@ -39,6 +39,7 @@ from .probe import (
     probe_video_codec,
     probe_video_frame_rate,
     resolve_audio_track,
+    resolve_gpu_vendor,
     resolve_use_gpu,
 )
 
@@ -180,6 +181,7 @@ def _export_one(
     audio_count: Optional[int] = None,
     audio_languages: Optional[list[str]] = None,
     video_filter: Optional[str] = None,
+    gpu_vendor: str = "nvidia",
 ) -> str:
     """export one scene to out_path and return 'copy' or 'reencode'."""
     ext = Path(out_path).suffix.lstrip(".").lower()
@@ -227,6 +229,7 @@ def _export_one(
             grid_rate,
             seek_origin,
             video_filter,
+            gpu_vendor,
         )
 
     codec = job.codec or settings.codec
@@ -432,7 +435,8 @@ def export_scenes(
             on_event(line)
 
     gpu_encoders = detect_gpu_encoders(ffmpeg)
-    use_gpu = resolve_use_gpu(settings, gpu_encoders)
+    gpu_vendor = resolve_gpu_vendor(settings, gpu_encoders)
+    use_gpu = gpu_vendor is not None
 
     geometry = {}
     canvas = None
@@ -505,6 +509,7 @@ def export_scenes(
                 audio_count,
                 canvas,
                 geometry,
+                gpu_vendor or "nvidia",
             )
             progress(100, "Export complete")
             return [out]
@@ -525,6 +530,7 @@ def export_scenes(
             abort,
             active,
             audio_count,
+            gpu_vendor or "nvidia",
         )
     finally:
         if smartcut_tmp is not None:
@@ -564,6 +570,7 @@ def _individual(
     abort,
     active,
     audio_count=None,
+    gpu_vendor: str = "nvidia",
 ) -> list[str]:
     total = len(jobs)
     workers = max(1, min(settings.workers, total))
@@ -613,6 +620,8 @@ def _individual(
             active,
             audio_count,
             langs,
+            None,
+            gpu_vendor,
         )
         with done_lock:
             done += 1
@@ -650,6 +659,7 @@ def _merge(
     audio_count=None,
     canvas=None,
     geometry=None,
+    gpu_vendor: str = "nvidia",
 ) -> str:
     ext = settings.container
     merged_stem = file_stem.replace("_####", "").replace("####", "").strip("_") or "merged"
@@ -714,7 +724,8 @@ def _merge(
         audio_language=settings.audio_language,
         audio_single=not uniform_audio,
     )
-    seg_use_gpu = resolve_use_gpu(seg_settings, detect_gpu_encoders(ffmpeg))
+    seg_vendor = resolve_gpu_vendor(seg_settings, detect_gpu_encoders(ffmpeg))
+    seg_use_gpu = seg_vendor is not None
     verb = "Remuxing" if seg_copy else ("Encoding (GPU)" if seg_use_gpu else "Encoding (CPU)")
     with tempfile.TemporaryDirectory() as tmp:
         segments: list[str] = []
@@ -749,6 +760,7 @@ def _merge(
                 seg_audio_count,
                 seg_languages[i] if seg_languages else None,
                 params.fit_filter(geometry[job.input], canvas) if canvas else None,
+                seg_vendor or gpu_vendor,
             )
             segments.append(seg)
             progress(10 + int((i + 1) / total * 78), f"{verb} {i + 1}/{total} segments")

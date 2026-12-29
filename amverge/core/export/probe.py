@@ -55,10 +55,23 @@ def detect_gpu_encoders(ffmpeg: str) -> set[str]:
     except Exception:
         return set()
     out = r.stdout or ""
-    return {enc for enc in ("h264_nvenc", "hevc_nvenc", "av1_nvenc") if enc in out}
+    candidates = (
+        "h264_nvenc",
+        "hevc_nvenc",
+        "av1_nvenc",
+        "h264_amf",
+        "hevc_amf",
+        "av1_amf",
+        "h264_qsv",
+        "hevc_qsv",
+        "av1_qsv",
+    )
+    return {enc for enc in candidates if enc in out}
 
 
 _CUDA_CACHED: Optional[bool] = None
+_ROCM_CACHED: Optional[bool] = None
+_AMD_ADAPTER_CACHED: Optional[bool] = None
 _RATE_CACHE: dict[str, Optional[Fraction]] = {}
 _ORIGIN_CACHE: dict[str, Fraction] = {}
 
@@ -73,6 +86,55 @@ def _cached_seek_origin(path: str) -> Fraction:
     if path not in _ORIGIN_CACHE:
         _ORIGIN_CACHE[path] = probe_seek_origin(path)
     return _ORIGIN_CACHE[path]
+
+
+def _rocm_available() -> bool:
+    global _ROCM_CACHED
+    if _ROCM_CACHED is not None:
+        return _ROCM_CACHED
+    try:
+        import torch
+
+        hip = bool(getattr(getattr(torch, "version", None), "hip", None))
+        _ROCM_CACHED = bool(hip and torch.cuda.is_available())
+    except Exception:
+        _ROCM_CACHED = False
+    return _ROCM_CACHED
+
+
+def _windows_amd_adapter_present() -> bool:
+    global _AMD_ADAPTER_CACHED
+    if _AMD_ADAPTER_CACHED is not None:
+        return _AMD_ADAPTER_CACHED
+    if sys.platform != "win32":
+        _AMD_ADAPTER_CACHED = False
+        return False
+    try:
+        import winreg
+
+        class_key = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, class_key) as root:
+            idx = 0
+            while True:
+                try:
+                    sub = winreg.EnumKey(root, idx)
+                    idx += 1
+                except OSError:
+                    break
+                if not sub.isdigit():
+                    continue
+                try:
+                    with winreg.OpenKey(root, sub) as adapter:
+                        dev_id, _ = winreg.QueryValueEx(adapter, "MatchingDeviceId")
+                        if "VEN_1002" in str(dev_id).upper():
+                            _AMD_ADAPTER_CACHED = True
+                            return True
+                except OSError:
+                    continue
+    except Exception:
+        pass
+    _AMD_ADAPTER_CACHED = False
+    return False
 
 
 def _cuda_available() -> bool:
@@ -97,25 +159,49 @@ def _cuda_available() -> bool:
     try:
         import torch
 
-        _CUDA_CACHED = bool(torch.cuda.is_available())
+        is_rocm = bool(getattr(getattr(torch, "version", None), "hip", None))
+        _CUDA_CACHED = bool(not is_rocm and torch.cuda.is_available())
     except Exception:
         _CUDA_CACHED = False
     return _CUDA_CACHED
 
 
-def resolve_use_gpu(settings: ExportSettings, gpu_encoders: set[str]) -> bool:
-    """use gpu only when requested and the codec has an available nvenc encoder."""
+def resolve_gpu_vendor(settings: ExportSettings, gpu_encoders: set[str]) -> Optional[str]:
+    """return active hardware encoder vendor ('nvidia', 'amf', 'qsv') or none."""
     if settings.codec == "copy" or params.codec_family(settings.codec) == "prores":
-        return False
+        return None
     if settings.hardware == "cpu":
-        return False
-    want = settings.hardware == "gpu" or (settings.hardware == "auto" and _cuda_available())
-    if not want:
-        return False
-    entry = params.VIDEO_PARAMS.get(params.normalize_codec(settings.codec))
-    if not entry or entry["gpu"] is None:
-        return False
-    return entry["gpu"][0] in gpu_encoders  # type: ignore[index]
+        return None
+
+    has_cuda = _cuda_available()
+    has_amd = _rocm_available() or _windows_amd_adapter_present()
+
+    if settings.hardware == "auto":
+        if has_cuda:
+            vendor_order = ("nvidia", "amf", "qsv")
+        elif has_amd:
+            vendor_order = ("amf", "qsv")
+        else:
+            return None
+    elif settings.hardware == "gpu":
+        if has_amd and not has_cuda:
+            vendor_order = ("amf", "nvidia", "qsv")
+        else:
+            vendor_order = ("nvidia", "amf", "qsv")
+    else:
+        return None
+
+    norm = params.normalize_codec(settings.codec)
+    for vendor in vendor_order:
+        entry = params.gpu_encoder_for(norm, vendor)
+        if entry is not None and entry[0] in gpu_encoders:
+            return vendor
+    return None
+
+
+def resolve_use_gpu(settings: ExportSettings, gpu_encoders: set[str]) -> bool:
+    """use gpu only when requested and the codec has an available hardware encoder."""
+    return resolve_gpu_vendor(settings, gpu_encoders) is not None
 
 
 def _probe_stream(ffprobe: str, path: str, kind: str) -> Optional[str]:
