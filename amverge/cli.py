@@ -108,12 +108,21 @@ def _default(ctx: typer.Context) -> None:
 def main() -> None:
     """run the cli app with a structured top-level error boundary."""
     import sys
-    import click
     from .core.infra.errors import log_exception, user_error_message
+
+    exit_errors: tuple[type[BaseException], ...] = (typer.Exit, SystemExit)
+    try:
+        import click
+    except ImportError:
+        pass
+    else:
+        click_exit = getattr(getattr(click, "exceptions", None), "Exit", None)
+        if isinstance(click_exit, type) and issubclass(click_exit, BaseException):
+            exit_errors = (*exit_errors, click_exit)
 
     try:
         app()
-    except (typer.Exit, click.exceptions.Exit, SystemExit):
+    except exit_errors:
         raise
     except KeyboardInterrupt:
         print("\nInterrupted.", file=sys.stderr, flush=True)
