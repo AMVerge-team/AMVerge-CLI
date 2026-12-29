@@ -47,6 +47,7 @@ ProgressCallback = Callable[[str, int, int], None]
 # app settings values passed straight through
 DETECTOR_AI = "transnetv2_gpu"
 DETECTOR_KEYFRAME = "keyframe_detection"
+DETECTOR_REUSE = "reuse_scenes"
 
 
 def _detect_scenes_with_label(
@@ -256,6 +257,32 @@ def index_video(
                 if on_progress:
                     on_progress("done", 0, 0)
                 return 0
+
+    reuse_requested = (method or "").strip().lower() in (
+        DETECTOR_REUSE,
+        "reuse_cuts",
+        "reuse",
+        "existing_cuts",
+    )
+    if reuse_requested:
+        profile = scoutdb.get_video_indexing_profile(database, str(video_path))
+        db_ranges = profile[1] if profile is not None else []
+        if db_ranges:
+            scenes = db_ranges
+            log(f"[diag] scene scout {video_path.name} | reuse_scenes: loaded {len(scenes)} existing DB cuts")
+        elif scenes:
+            log(f"[diag] scene scout {video_path.name} | reuse_scenes: using {len(scenes)} passed cuts")
+        else:
+            try:
+                from ..detection.ai_scene_detection import TRANSNET_AVAILABLE
+
+                method = DETECTOR_AI if TRANSNET_AVAILABLE else DETECTOR_KEYFRAME
+            except Exception:
+                method = DETECTOR_KEYFRAME
+            log(
+                f"[diag] scene scout {video_path.name} | reuse_scenes: no existing cuts found, "
+                f"falling back to {method}"
+            )
 
     pooling_cfg = pooling_config or resolve_pooling_config(indexing_quality)
 
