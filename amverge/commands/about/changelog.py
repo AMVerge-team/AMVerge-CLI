@@ -7,7 +7,7 @@ from ...ui import banner, console
 
 
 _CLI_ENTRIES = [
-    ("v1.6.0", [
+    ("v1.6.5", [
         "Anime character recognition (amverge characters): detect and group characters across episodes with portrait framing, Camie Tagger v2 auto-naming, fast head-only mode, GPU decoding when available, live --ipc progress, and amverge characters delete",
         "AI vocal and voiceline isolation (amverge vocals extract): isolate speech and vocals via MDX-Net ONNX with MP3/WAV export, [start, end] range slicing, and live IPC progress",
         "AMD & Intel GPU support: hardware-accelerated exporting with AMD AMF (h264_amf, hevc_amf, av1_amf) and Intel QSV (h264_qsv, hevc_qsv, av1_qsv), ROCm/HIP reporting in amverge gpu, and DirectML GPU support for ArtCNN upscaling on Windows",
