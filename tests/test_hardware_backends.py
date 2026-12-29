@@ -285,3 +285,24 @@ def test_transnet_windowed_scorer_mps_autocast_fallback():
     probs = scorer.push_batch_and_drain(frames)
     assert len(probs) == 100
     assert scorer._amp_dtype is None
+
+
+def test_export_rocm_uses_amf_not_nvenc():
+    from amverge.core.export import params, probe
+    from amverge.core.export.engine import ExportSettings
+
+    t_rocm = _fake_torch(cuda=True, hip="10.2.0", cuda_mem_gb=16.0)
+    encoders = {"h264_nvenc", "hevc_nvenc", "h264_amf", "hevc_amf"}
+
+    with mock.patch.dict("sys.modules", {"torch": t_rocm}), \
+         mock.patch.object(probe, "_CUDA_CACHED", None), \
+         mock.patch.object(probe, "_ROCM_CACHED", None), \
+         mock.patch.object(probe, "_AMD_ADAPTER_CACHED", None), \
+         mock.patch("subprocess.run", side_effect=FileNotFoundError):
+        assert probe._cuda_available() is False
+        assert probe._rocm_available() is True
+        vendor = probe.resolve_gpu_vendor(ExportSettings(codec="h264_high", hardware="auto"), encoders)
+        assert vendor == "amf"
+        args = params.video_encode_args("h264_high", True, gpu_vendor=vendor)
+        assert args[:2] == ["-c:v", "h264_amf"]
+

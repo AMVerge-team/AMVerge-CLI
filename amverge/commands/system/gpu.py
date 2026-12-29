@@ -41,7 +41,11 @@ def gpu(
         t.add_row("CUDA available",  "[accent]yes[/]" if cuda_available else "[warn]no[/]")
 
         if cuda_available:
-            t.add_row("CUDA version",    torch.version.cuda or "-")
+            hip_version = getattr(torch.version, "hip", None)
+            if hip_version:
+                t.add_row("ROCm / HIP",    hip_version)
+            else:
+                t.add_row("CUDA version",  torch.version.cuda or "-")
             device_count = torch.cuda.device_count()
             t.add_row("GPU count",       str(device_count))
             for i in range(device_count):

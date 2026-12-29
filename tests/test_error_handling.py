@@ -38,3 +38,52 @@ def test_format_error_origin_and_scoped_error() -> None:
         assert payload["origin"] == origin
         assert "Export failed: outer failure" in user_msg
         assert "Hint: Check file permissions." in user_msg
+
+
+def test_cli_main_works_without_click(monkeypatch) -> None:
+    import sys
+    import types
+    import pytest
+    import typer
+    from amverge import cli
+
+    called = False
+
+    def _ok_app() -> None:
+        nonlocal called
+        called = True
+
+    monkeypatch.setitem(sys.modules, "click", None)
+    monkeypatch.setattr(cli, "app", _ok_app)
+    cli.main()
+    assert called
+
+    def _raise_typer_exit() -> None:
+        raise typer.Exit(2)
+
+    monkeypatch.setattr(cli, "app", _raise_typer_exit)
+    with pytest.raises(typer.Exit) as exc_info:
+        cli.main()
+    assert exc_info.value.exit_code == 2
+
+    class _FakeClickExit(RuntimeError):
+        pass
+
+    fake_click = types.SimpleNamespace(exceptions=types.SimpleNamespace(Exit=_FakeClickExit))
+    monkeypatch.setitem(sys.modules, "click", fake_click)
+    monkeypatch.setattr(cli, "app", lambda: (_ for _ in ()).throw(_FakeClickExit("done")))
+    with pytest.raises(_FakeClickExit):
+        cli.main()
+
+
+def test_cli_module_version_exits_zero() -> None:
+    import subprocess
+    import sys
+
+    proc = subprocess.run(
+        [sys.executable, "-m", "amverge", "version"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr

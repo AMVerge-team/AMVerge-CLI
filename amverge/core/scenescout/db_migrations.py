@@ -30,6 +30,45 @@ from .types import (
 )
 
 
+def is_legit_scene_scout_schema(conn: sqlite3.Connection, tables: set[str], uv: int) -> bool:
+    """verify table and column signatures so unrelated sqlite databases are rejected."""
+    v4_core = {
+        "processed_videos",
+        "scenes",
+        "video_embeddings",
+        "db_metadata",
+        "preprocessing_configs",
+    }
+    if v4_core.issubset(tables):
+        pv = _column_names(conn, "processed_videos")
+        sc = _column_names(conn, "scenes")
+        ve = _column_names(conn, "video_embeddings")
+        if (
+            "filepath" in pv
+            and {"video_id", "scene_index", "start_time_ms", "end_time_ms"}.issubset(sc)
+            and {"video_id", "embeddings"}.issubset(ve)
+        ):
+            return True
+
+    if uv > SCHEMA_VERSION and "db_metadata" in tables and "processed_videos" in tables:
+        if "filepath" in _column_names(conn, "processed_videos"):
+            return True
+
+    if "scene_embeddings" in tables:
+        se = _column_names(conn, "scene_embeddings")
+        if {"scene_index", "start_time_ms", "end_time_ms", "embedding"}.issubset(se) and (
+            "video_id" in se or "filepath" in se
+        ):
+            return True
+
+    if "processed_videos" in tables:
+        pv = _column_names(conn, "processed_videos")
+        if "filepath" in pv and bool(pv.intersection({"modified_at", "model_version", "scene_count"})):
+            return True
+
+    return False
+
+
 def inspect_database_schema(path: str | Path) -> dict[str, Any]:
     """inspect schema version and metadata strictly read-only without modifying the file."""
     p = Path(path)
@@ -67,8 +106,8 @@ def inspect_database_schema(path: str | Path) -> dict[str, Any]:
 
     try:
         tables = _table_names(conn)
-        has_core = bool(tables.intersection({"processed_videos", "scenes", "scene_embeddings", "image_embeddings"}))
-        if not has_core:
+        uv = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        if not is_legit_scene_scout_schema(conn, tables, uv):
             return {
                 "status": "invalid",
                 "schema_version": 0,
@@ -80,7 +119,6 @@ def inspect_database_schema(path: str | Path) -> dict[str, Any]:
                 "model_version": EMBEDDING_MODEL_VERSION,
             }
 
-        uv = int(conn.execute("PRAGMA user_version").fetchone()[0])
         if "db_metadata" in tables:
             meta = dict(conn.execute("SELECT key, value FROM db_metadata").fetchall())
         if "media_roots" in tables:
@@ -720,7 +758,7 @@ def migrate_database(path: str | Path) -> bool:
             )
 
         tables = _table_names(conn)
-        if not tables.intersection({"processed_videos", "scenes", "scene_embeddings", "image_embeddings"}):
+        if not is_legit_scene_scout_schema(conn, tables, current_version):
             raise ValueError(f"'{p.name}' is not a valid Scene Scout database (missing core tables).")
 
         ve_cols = _column_names(conn, "video_embeddings") if "video_embeddings" in tables else set()

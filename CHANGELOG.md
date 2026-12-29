@@ -2,41 +2,32 @@
 
 ## v1.6.0
 
-- **Anime Character Recognition (`amverge characters`)**: Detect and group anime characters across episodes with head-and-shoulders portrait framing, centroid-ranked cover selection, k-reciprocal reranking, frontal-face gating, DINOv2 embeddings, and Camie Tagger v2 auto-naming. Scans use sequential PyAV decode with GPU decoding (Nelux/NVDEC) when available, batched inference, capped CPU threads, live per-scene progress and head previews over `--ipc`, a head-only fast mode, and `amverge characters delete` to prune irrelevant characters
-- **AI Vocal & Voiceline Isolation (`amverge vocals extract`)**: Lightweight UVR-MDX-NET-Voc_FT ONNX vocal and voiceline isolation with `MP3`/`WAV` export, `[start, end]` range slicing, and live IPC progress updates
-- **Scene Scout: Search While Indexing**: The daemon now serves searches concurrently while a queue is indexing, flushing incremental scene embeddings so new scenes are findable before the video finishes. Conflicts with merge and split operations in the Library are accounted for
-- **Scene Scout: Hybrid Image Search**: Reference-image search wired into the CLI and daemon alongside text search, with reference image caching in the core
-- **Scene Scout: Standby Prewarm**: The daemon supports a standby prewarm mode so the model is ready before the first search, and only emits the `downloading_model` progress stage when the SigLIP 2 snapshot is not already cached locally
-- **Scene Scout: Local-First Model Loading**: Checks for local files before connecting to Hugging Face, so offline installs load without a network round-trip
-- **Scene Scout: Stability Fixes**: Stopped the stdin pipe read from stalling background DLL imports, and treated blank or whitespace `status` rows as `completed` so older databases keep working
-- **Export: `--exact-name`**: Single-file exports can keep an exact output name
-- **Error Logging**: Traceable error-origin logging across the CLI with silent catches removed
-- **Models CLI**: Added `--vocals` and `--characters` support to `amverge models`, modularized shared model helpers, and polished the `amverge[characters]` PyPI package surface, exports, docs, and examples
+- **Anime Character Recognition (`amverge characters`)**: Detect and group anime characters across episodes with clean portrait framing, auto-naming via Camie Tagger v2, fast head-only scanning, GPU-accelerated video decoding when available, live per-scene progress over `--ipc`, and `amverge characters delete` to remove unwanted characters
+- **AI Vocal & Voiceline Isolation (`amverge vocals extract`)**: Isolate vocals and voicelines using MDX-Net ONNX with `MP3`/`WAV` export, `[start, end]` range slicing, and live progress updates
+- **AMD & Intel GPU Acceleration**: Added hardware-accelerated video exporting via AMD AMF (`h264_amf`, `hevc_amf`, `av1_amf`) and Intel Quick Sync (`h264_qsv`, `hevc_qsv`, `av1_qsv`), ROCm/HIP reporting in `amverge gpu`, and DirectML GPU support for ArtCNN AI upscaling on Windows
+- **Scene Scout: Search While Indexing**: Search stays live while episodes are still being indexed, making newly finished scenes findable right away and accounting for merged/split clips in your library
+- **Scene Scout: Reference Image & Hybrid Search**: Search using a reference image alongside text prompts in both the CLI and daemon
+- **Scene Scout: Faster Startup & Offline Loading**: Added standby prewarm mode so the model is ready before your first search, checks local files before contacting Hugging Face, and only shows the model-download stage when weights are not already cached
+- **Export: `--exact-name`**: Single-file exports can now preserve an exact output filename
+- **Models & Stability**: Added `--vocals` and `--characters` to `amverge models`, clearer error logging across commands, and fixed startup pipe stalls and older database status compatibility
 
 ## v1.5.5
 
-- **Scene Scout queue schema & cleanup**: Synced the v4 `index_queue` schema (`ensure_queue_columns`, `idx_index_queue_status_pos`) with atomic completion cleanup.
-- **Model download progress stage**: Emit a distinct `downloading_model` progress stage only when the SigLIP 2 snapshot is not cached locally, keeping `loading_model` for cached loads.
+- **Scene Scout Queue & Download Polish**: Improved indexing queue reliability with clean completion cleanup, and made the model-download progress stage appear only when weights actually need to be downloaded
 
 ## v1.5.0
 
-- **Multi-vector embeddings & MaxSim search**: FP16 multi-vector embeddings in the Scene Scout schema v4, adaptive multi-vector pooling with per-frame quality scoring, and MaxSim late-interaction search over the packed per-video embedding matrices.
-- **Indexing quality presets**: `--quality instant|fast|balanced|thorough` on indexing, from single-frame instant indexing to adaptive multi-frame sampling with batched pooling (balanced by default).
-- **Faster indexing pipeline**: Single-pass fused TransNetV2 decode with adaptive frame sampling, batched GPU SigLIP 2 preprocessing, FP16 TransNetV2 inference, exact NaFlex frame sizing, NVDEC hardware resize in sparse Pass 2 sampling, optimized luma frame scoring with exact GPU batching, and asynchronous thumbnails.
-- **Hide similar scenes**: `--hide-similar` (and the daemon's `hide_similar`) drops repeated and near-duplicate scenes by embedding, verifies candidates with a lazy 32x18 edge and local-difference frame check, and backfills results up to top-k.
-- **Opening beat flow search**: `--flow-from` with `--flow-start-ms`/`--flow-end-ms` finds the scenes that flow out of a clip by matching its last frame.
-- **Multi-GPU selection**: `AMVERGE_AI_DEVICE` override, ranked compute device listing across CUDA/ROCm, XPU, MPS, and CPU with integrated-GPU detection, and `--json` output on the `gpu` command.
-- **Vendor-agnostic hardware profiles**: A hardware profile abstraction (CPU thread tuning, fast bf16 detection, RAM and VRAM budgets) so processing optimizations apply on NVIDIA, AMD, Intel, Apple Silicon, and CPU-only machines.
-- **Stability fixes**: Prevented VRAM overspill from multi-thread activation spikes, WDDM stalls, queue and FFmpeg deadlocks, and the dropped EOF sentinel deadlock, and added 60s FFmpeg stream stall detection with recovery.
-- **VFR & smart-cut fix**: Corrected TransNetV2 timestamp drift on variable-frame-rate sources by probing real packet presentation timestamps (cached), and stopped smart-cut frame bleed past cut boundaries.
+- **Sharper Scene Scout Search & Presets**: Upgraded Scene Scout with higher-accuracy multi-frame scoring and `--quality instant|fast|balanced|thorough` indexing presets (`balanced` by default), plus much faster indexing and thumbnail generation
+- **Hide Duplicate Scenes (`--hide-similar`)**: Automatically filters repeated and near-duplicate scenes from search results and backfills up to your requested limit
+- **Opening Beat Flow Search (`--flow-from`)**: Find scenes that flow cleanly out of a clip's ending frame using `--flow-from` with `--flow-start-ms`/`--flow-end-ms`
+- **Multi-GPU & Cross-Vendor Support**: Added `AMVERGE_AI_DEVICE` device selection, ranked GPU listing across NVIDIA, AMD, Intel, Apple Silicon, and CPU (`amverge gpu --json`), and automatic tuning across GPU and CPU-only systems
+- **Stability & Timing Fixes**: Fixed variable-frame-rate timestamp drift in AI scene detection, stopped smart-cut frame bleed past cut points, prevented memory spikes and queue hangs, and added automatic recovery if an FFmpeg stream stalls
 
 ## v1.4.0
 
-- **Scene Scout database schema v4**: Packed per-video embedding matrices (`video_embeddings`), normalized `scenes` and `scene_thumbnails` tables, media roots, content-fingerprint relinking, read-only schema inspection, automatic `.v3.bak` backups on upgrade, and WAL-aware in-memory embedding caching.
-- **Faster TransNetV2 detection & scene sampling**: Accelerated AI scene detection and keyframe-aware frame sampling.
-- **Stream-copy export seek fix**: Included `seek_origin` and 10ms epsilon when seeking stream-copy clip cuts.
-- **Scene Scout diagnostics & error logging**: Surface underlying model download failures and log daemon/CLI search errors cleanly to diagnostics.
-- **Codebase modularization**: Split monolithic Scene Scout database, indexing, and export engine modules into isolated submodules and simplified comments.
+- **Scene Scout Collection Upgrade (Schema v4)**: Faster, more compact collections with automatic `.v3.bak` backups on upgrade, portable media roots, and relinking when files move
+- **Faster AI Scene Detection & Frame Sampling**: Accelerated TransNetV2 scene detection and smart frame sampling
+- **Export & Diagnostics**: Improved exact stream-copy clip cut timing and clearer error messages when downloads or searches fail
 
 ## v1.3.4
 

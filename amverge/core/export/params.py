@@ -81,13 +81,48 @@ AUDIO_ARGS: dict[str, list[str]] = {
 }
 
 
+# per-codec non-nvidia gpu encoder args (amd amf on windows, intel qsv)
+GPU_VENDOR_PARAMS: dict[str, dict[str, tuple[str, list[str]]]] = {
+    "h264_main": {
+        "amf": ("h264_amf", ["-profile:v", "main", "-pix_fmt", "yuv420p", "-quality", "quality"]),
+        "qsv": ("h264_qsv", ["-profile:v", "main", "-pix_fmt", "yuv420p", "-global_quality", "19"]),
+    },
+    "h264_high": {
+        "amf": ("h264_amf", ["-profile:v", "high", "-pix_fmt", "yuv420p", "-quality", "quality"]),
+        "qsv": ("h264_qsv", ["-profile:v", "high", "-pix_fmt", "yuv420p", "-global_quality", "19"]),
+    },
+    "h265_main": {
+        "amf": ("hevc_amf", ["-profile:v", "main", "-pix_fmt", "yuv420p", "-quality", "quality"]),
+        "qsv": ("hevc_qsv", ["-profile:v", "main", "-pix_fmt", "yuv420p", "-global_quality", "19"]),
+    },
+    "h265_main10": {
+        "amf": ("hevc_amf", ["-profile:v", "main10", "-pix_fmt", "p010le", "-quality", "quality"]),
+        "qsv": ("hevc_qsv", ["-profile:v", "main10", "-pix_fmt", "p010le", "-global_quality", "20"]),
+    },
+    "av1_main": {
+        "amf": ("av1_amf", ["-pix_fmt", "yuv420p", "-quality", "quality"]),
+        "qsv": ("av1_qsv", ["-pix_fmt", "yuv420p", "-global_quality", "28"]),
+    },
+}
+
+
 def gpu_available_for(codec: str) -> bool:
     return VIDEO_PARAMS.get(normalize_codec(codec), _DEFAULT_VIDEO)["gpu"] is not None
 
 
-def video_encode_args(codec: str, use_gpu: bool) -> list[str]:
-    params = VIDEO_PARAMS.get(normalize_codec(codec), _DEFAULT_VIDEO)
-    entry = params["gpu"] if (use_gpu and params["gpu"] is not None) else params["cpu"]
+def gpu_encoder_for(codec: str, vendor: str) -> tuple[str, list[str]] | None:
+    norm = normalize_codec(codec)
+    if vendor == "nvidia":
+        return VIDEO_PARAMS.get(norm, _DEFAULT_VIDEO)["gpu"]
+    return GPU_VENDOR_PARAMS.get(norm, {}).get(vendor)
+
+
+def video_encode_args(codec: str, use_gpu: bool, gpu_vendor: str = "nvidia") -> list[str]:
+    norm = normalize_codec(codec)
+    params = VIDEO_PARAMS.get(norm, _DEFAULT_VIDEO)
+    entry = gpu_encoder_for(norm, gpu_vendor) if use_gpu else None
+    if entry is None:
+        entry = params["cpu"]
     encoder, extra = entry  # type: ignore[misc]
     return ["-c:v", encoder, *extra]
 
@@ -437,6 +472,7 @@ def build_reencode_args(
     grid_rate: str | None = None,
     seek_origin: Fraction = Fraction(0),
     video_filter: str | None = None,
+    gpu_vendor: str = "nvidia",
 ) -> list[str]:
     """Re-encode the whole input (pre-cut clip) or a [seek, seek+dur] range.
 
@@ -470,7 +506,7 @@ def build_reencode_args(
         args += ["-af", cut.audio_filters(chain) if cut else chain]
     if frame_rate:
         args += ["-r:v:0", frame_rate]
-    args += video_encode_args(codec, use_gpu)
+    args += video_encode_args(codec, use_gpu, gpu_vendor)
     args += audio_args(audio)
     if audio == "copy":
         # a copied stream otherwise keeps every packet back to the keyframe the seek landed on
