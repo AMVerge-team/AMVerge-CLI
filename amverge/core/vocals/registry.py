@@ -50,7 +50,8 @@ def is_vocal_model_downloaded(key: str = DEFAULT_VOCAL_MODEL) -> bool:
     entry = get_vocal_model(key)
     if entry is None or "file" not in entry:
         return False
-    return os.path.exists(get_vocal_model_path(key))
+    path = get_vocal_model_path(key)
+    return os.path.isfile(path) and os.path.getsize(path) > 0
 
 
 def download_vocal_model(
@@ -62,17 +63,19 @@ def download_vocal_model(
     if entry is None:
         raise ValueError(f"Unknown vocal model: {key}")
     dest = get_vocal_model_path(key)
-    if os.path.exists(dest):
+    if is_vocal_model_downloaded(key):
         return True
     label = entry["file"]
     try:
         return download_with_resume(
             entry["url"],
             dest,
+            expected_hash=entry.get("hash"),
             retries=retries,
             progress_cb=progress_cb,
             progress_formatter=lambda pct, _dl, _tot: f"Downloading {label}... {pct}%",
             done_message=f"Downloaded {label}",
+            remove_dest_on_hash_mismatch=True,
         )
     except Exception as exc:
         raise RuntimeError(f"Download failed for {label}: {exc}") from exc

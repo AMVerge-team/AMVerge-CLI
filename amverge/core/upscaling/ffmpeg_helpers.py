@@ -8,8 +8,8 @@ CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 
 
 def ensure_ffmpeg():
-    from ..infra.ffmpeg_bootstrap import ensure_ffmpeg as _bootstrap, is_portable_ffmpeg_installed
-    if not is_portable_ffmpeg_installed():
+    from ..infra.ffmpeg_bootstrap import ensure_ffmpeg as _bootstrap, is_ffmpeg_available
+    if not is_ffmpeg_available():
         _bootstrap()
 
 

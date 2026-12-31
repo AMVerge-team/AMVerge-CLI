@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import typer
 
 from ...ui import banner, console, err, make_progress, ok, fail
 from ...core.infra.diagnostics import get_gpu_info
-from ...core.infra.ffmpeg_bootstrap import is_portable_ffmpeg_installed, ensure_ffmpeg
+from ...core.infra.ffmpeg_bootstrap import is_ffmpeg_available, ensure_ffmpeg
 from ...core.upscaling.monitor import SystemMonitor, format_eta
 from ...core.interpolation.registry import (
     INTERPOLATION_REGISTRY,
@@ -15,7 +16,10 @@ from ...core.interpolation.registry import (
 
 
 def _ensure_ffmpeg_interactive(auto_yes=False):
-    if not is_portable_ffmpeg_installed():
+    if not is_ffmpeg_available():
+        if sys.platform != "win32":
+            fail("FFmpeg not found on PATH. Install it (e.g. 'brew install ffmpeg' or via your package manager).")
+            raise typer.Exit(1)
         console.print("  [warn]FFmpeg not found on your system.[/warn]")
         if auto_yes or typer.confirm("  Download portable FFmpeg?", default=True):
             with make_progress() as progress:
@@ -144,13 +148,15 @@ def interpolate(
     if ipc:
         from ...core.infra.ipc import emit_progress
         from ...core.infra.preview import ipc_callbacks
-        from ...core.interpolation import interpolate_video
+        from ...core.interpolation import download_weights, interpolate_video, is_weight_downloaded
 
         output.parent.mkdir(parents=True, exist_ok=True)
-        _ensure_ffmpeg_interactive(auto_yes=True)
-        _ensure_model_downloaded(model, auto_yes=True)
         progress_cb, preview_cb = ipc_callbacks("interpolate")
         try:
+            if not is_ffmpeg_available():
+                ensure_ffmpeg(progress_cb=progress_cb)
+            if not is_weight_downloaded(model):
+                download_weights(model, progress_cb=progress_cb)
             interpolate_video(
                 input_path=str(input.resolve()),
                 output_path=str(output.resolve()),

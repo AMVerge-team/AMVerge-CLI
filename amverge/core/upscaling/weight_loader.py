@@ -4,6 +4,7 @@ from ..infra.config import get_models_dir
 from ..infra.model_store import compute_sha256, download_with_resume
 from .registry import get_ml_models, get_model
 
+# kept for backwards compatibility; prefer get_weights_dir() so env changes apply
 WEIGHTS_DIR = get_models_dir()
 
 MODEL_FILES = {
@@ -18,6 +19,10 @@ MODEL_HASHES = {
     for key, entry in get_ml_models().items()
     if "hash" in entry
 }
+
+
+def get_weights_dir():
+    return get_models_dir()
 
 
 def _model_filename(model_key):
@@ -35,19 +40,21 @@ def _model_url(model_key):
 
 
 def ensure_weights_dir():
-    os.makedirs(WEIGHTS_DIR, exist_ok=True)
-    return WEIGHTS_DIR
+    weights_dir = get_weights_dir()
+    os.makedirs(weights_dir, exist_ok=True)
+    return weights_dir
 
 
 def get_weight_path(model_key):
     subdir = model_key
     filename = _model_filename(model_key)
-    return os.path.join(WEIGHTS_DIR, subdir, filename)
+    return os.path.join(get_weights_dir(), subdir, filename)
 
 
 def is_weight_downloaded(model_key):
     try:
-        return os.path.exists(get_weight_path(model_key))
+        path = get_weight_path(model_key)
+        return os.path.isfile(path) and os.path.getsize(path) > 0
     except ValueError:
         return False
 
@@ -58,7 +65,7 @@ def verify_weight_hash(model_key, weight_path):
     if expected_hash is None:
         raise ValueError(f"No verified hash registered for {model_key}")
     calculated_hash = compute_sha256(weight_path)
-    if calculated_hash != expected_hash:
+    if calculated_hash != expected_hash.lower():
         raise RuntimeError(
             f"Weight hash mismatch for {model_key}. "
             f"Expected: {expected_hash[:12]}..., Got: {calculated_hash[:12]}..."
@@ -72,10 +79,10 @@ def download_weights(model_key, force=False, retries=3, progress_cb=None):
         raise ValueError("Unknown model key: " + model_key)
 
     filename = entry["file"]
-    folder_path = os.path.join(WEIGHTS_DIR, model_key)
+    folder_path = os.path.join(get_weights_dir(), model_key)
     dest = os.path.join(folder_path, filename)
 
-    if os.path.exists(dest) and not force:
+    if is_weight_downloaded(model_key) and not force:
         return True
 
     temp_folder = os.path.join(folder_path, "TEMP")
@@ -94,8 +101,8 @@ def download_weights(model_key, force=False, retries=3, progress_cb=None):
             cleanup_temp_dir=temp_folder,
             remove_dest_on_hash_mismatch=True,
         )
-    except Exception:
-        return False
+    except Exception as e:
+        raise RuntimeError(f"Download failed for {model_key}: {e}") from e
 
 
 def _remap_state_dict_keys(state_dict, model):
@@ -139,7 +146,7 @@ def load_weights_if_available(model, model_key, device=None):
     except ValueError:
         return False
 
-    if not os.path.exists(weight_path):
+    if not os.path.isfile(weight_path) or os.path.getsize(weight_path) <= 0:
         return False
 
     if not verify_weight_hash(model_key, weight_path):

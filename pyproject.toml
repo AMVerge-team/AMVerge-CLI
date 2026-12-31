@@ -47,6 +47,7 @@ dependencies = [
     "pillow>=10",
     "numpy>=1.26",
     "questionary>=2.0",
+    "certifi>=2024.2.2",
 ]
 
 [project.scripts]

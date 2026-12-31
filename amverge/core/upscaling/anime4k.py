@@ -1,12 +1,11 @@
 import glob
 import os
-import ssl
 import subprocess
-import urllib.request
 import zipfile
 
 from ..infra.binaries import get_ffmpeg
 from ..infra.config import get_models_dir
+from ..infra.model_store import download_with_resume, verify_sha256
 from .ffmpeg_helpers import (
     CREATE_NO_WINDOW,
     encode_thread_count,
@@ -74,36 +73,51 @@ def download_anime4k_shaders(progress_cb=None):
     dest_dir = get_shader_dir()
     os.makedirs(dest_dir, exist_ok=True)
     zip_path = os.path.join(dest_dir, "Anime4K_v4.0.zip")
+    expected_hash = entry.get("hash")
 
-    ctx = ssl._create_unverified_context()
+    need_download = True
+    if os.path.isfile(zip_path) and os.path.getsize(zip_path) > 0:
+        if verify_sha256(zip_path, expected_hash) and zipfile.is_zipfile(zip_path):
+            need_download = False
+        else:
+            try:
+                os.unlink(zip_path)
+            except OSError:
+                pass
 
-    if not os.path.exists(zip_path):
-        req = urllib.request.Request(url, headers={"User-Agent": "amverge/1.0"})
-        with urllib.request.urlopen(req, timeout=120, context=ctx) as resp:
-            total = int(resp.headers.get("Content-Length", 0))
-            downloaded = 0
-            chunk_size = 65536
-            with open(zip_path, "wb") as f:
-                while True:
-                    chunk = resp.read(chunk_size)
-                    if not chunk:
-                        break
-                    f.write(chunk)
-                    downloaded += len(chunk)
-                    if progress_cb and total > 0:
-                        pct = min(99, int(downloaded * 100 / total))
-                        progress_cb(pct, f"Downloading shaders... {pct}%")
+    if need_download:
+        download_with_resume(
+            url,
+            zip_path,
+            expected_hash=expected_hash,
+            progress_cb=progress_cb,
+            progress_formatter=lambda pct, _dl, _tot: f"Downloading shaders... {pct}%",
+            remove_dest_on_hash_mismatch=True,
+        )
 
     if progress_cb:
         progress_cb(100, "Extracting shaders...")
 
     with zipfile.ZipFile(zip_path, "r") as zf:
         for member in zf.namelist():
-            if member.endswith(".glsl"):
-                data = zf.read(member)
-                out = os.path.join(dest_dir, os.path.basename(member))
-                with open(out, "wb") as f:
+            if not member.endswith(".glsl"):
+                continue
+            fname = os.path.basename(member)
+            if not fname or fname.startswith(".") or "/" in fname or "\\" in fname:
+                continue
+            data = zf.read(member)
+            out = os.path.join(dest_dir, fname)
+            tmp = f"{out}.{os.getpid()}.tmp"
+            try:
+                with open(tmp, "wb") as f:
                     f.write(data)
+                os.replace(tmp, out)
+            finally:
+                if os.path.exists(tmp):
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
 
     return list_shaders()
 

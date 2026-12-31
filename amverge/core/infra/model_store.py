@@ -5,6 +5,7 @@ import json
 import os
 import ssl
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.client import IncompleteRead
 from pathlib import Path
@@ -17,6 +18,29 @@ QUALITY_PRESETS: dict[str, dict[str, Any]] = {
     "fast": {"crf": 22, "x264": "veryfast"},
     "draft": {"crf": 26, "x264": "ultrafast"},
 }
+
+
+def create_ssl_context() -> ssl.SSLContext:
+    """Return a verified TLS context using system roots, falling back to certifi if empty."""
+    ctx = ssl.create_default_context()
+    try:
+        ca_count = int(ctx.cert_store_stats().get("x509_ca", 0))
+    except Exception:
+        ca_count = 1
+    if ca_count == 0:
+        try:
+            import certifi
+
+            return ssl.create_default_context(cafile=certifi.where())
+        except Exception:
+            pass
+    return ctx
+
+
+def _validate_download_url(url: str) -> None:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("https", "http") or not parsed.netloc:
+        raise ValueError(f"Unsupported download URL: {url!r}")
 
 
 def load_registry_json(module_file: str | Path) -> dict[str, Any]:
@@ -33,12 +57,25 @@ def compute_sha256(file_path: str) -> str:
     return sha.hexdigest().lower()
 
 
-def verify_sha256(file_path: str, expected_hash: Optional[str]) -> bool:
+def verify_sha256(
+    file_path: str,
+    expected_hash: Optional[str],
+    *,
+    require_hash: bool = False,
+) -> bool:
     if not expected_hash:
-        return True
-    if not os.path.exists(file_path):
+        return not require_hash
+    if not os.path.isfile(file_path) or os.path.getsize(file_path) <= 0:
         return False
-    return compute_sha256(file_path) == expected_hash.lower()
+    return compute_sha256(file_path) == expected_hash.strip().lower()
+
+
+def _unlink_quietly(path: str) -> None:
+    if os.path.exists(path):
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
 
 
 def download_with_resume(
@@ -55,64 +92,93 @@ def download_with_resume(
     cleanup_temp_dir: Optional[str] = None,
     remove_dest_on_hash_mismatch: bool = False,
 ) -> bool:
-    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    _validate_download_url(url)
+    dest_dir = os.path.dirname(os.path.abspath(dest))
+    if dest_dir:
+        os.makedirs(dest_dir, exist_ok=True)
     part_path = temp_path or f"{dest}.part"
-    os.makedirs(os.path.dirname(part_path), exist_ok=True)
-    ctx = ssl._create_unverified_context()
+    part_dir = os.path.dirname(os.path.abspath(part_path))
+    if part_dir:
+        os.makedirs(part_dir, exist_ok=True)
+    ctx = create_ssl_context()
+    attempts = max(1, int(retries))
 
-    for attempt in range(retries):
+    for attempt in range(attempts):
         try:
             existing = os.path.getsize(part_path) if os.path.exists(part_path) else 0
             headers = {"User-Agent": "amverge/1.0"}
+            sent_range = False
             if existing > 0 and attempt > 0:
                 headers["Range"] = f"bytes={existing}-"
+                sent_range = True
             elif existing > 0:
-                try:
-                    os.remove(part_path)
-                except OSError:
-                    pass
+                _unlink_quietly(part_path)
                 existing = 0
 
             req = urllib.request.Request(url, headers=headers)
-            resp = urllib.request.urlopen(req, timeout=timeout, context=ctx)
-            code = resp.getcode()
-            if code not in (200, 206):
-                raise urllib.error.HTTPError(url, code, "", None, None)
+            try:
+                resp_cm = urllib.request.urlopen(req, timeout=timeout, context=ctx)
+            except urllib.error.HTTPError as exc:
+                if exc.code == 416 and sent_range:
+                    # server rejected stale range offset; restart cleanly from byte 0
+                    try:
+                        exc.close()
+                    except Exception:
+                        pass
+                    _unlink_quietly(part_path)
+                    existing = 0
+                    headers.pop("Range", None)
+                    req = urllib.request.Request(url, headers=headers)
+                    resp_cm = urllib.request.urlopen(req, timeout=timeout, context=ctx)
+                else:
+                    raise
 
-            total = int(resp.headers.get("Content-Length", 0))
-            file_mode = "ab" if code == 206 else "wb"
-            downloaded = existing if code == 206 else 0
-            if code == 206 and total > 0:
-                total = existing + total
+            with resp_cm as resp:
+                code = resp.getcode()
+                if code not in (200, 206):
+                    raise urllib.error.HTTPError(url, code, "", None, None)
 
-            chunk_size = 65536
-            last_pct = -1
-            with open(part_path, file_mode) as f:
-                while chunk := resp.read(chunk_size):
-                    f.write(chunk)
-                    downloaded += len(chunk)
-                    if progress_cb and total > 0:
-                        pct = min(99, int(downloaded * 100 / total))
-                        if pct != last_pct:
-                            last_pct = pct
-                            msg = (
-                                progress_formatter(pct, downloaded, total)
-                                if progress_formatter
-                                else f"Downloading... {pct}%"
-                            )
-                            progress_cb(pct, msg)
+                raw_length = resp.headers.get("Content-Length") if resp.headers else None
+                try:
+                    total = int(raw_length) if raw_length else 0
+                except ValueError:
+                    total = 0
+                file_mode = "ab" if code == 206 else "wb"
+                downloaded = existing if code == 206 else 0
+                if code == 206 and total > 0:
+                    total = existing + total
+
+                chunk_size = 65536
+                last_pct = -1
+                with open(part_path, file_mode) as f:
+                    while chunk := resp.read(chunk_size):
+                        f.write(chunk)
+                        downloaded += len(chunk)
+                        if progress_cb and total > 0:
+                            pct = min(99, int(downloaded * 100 / total))
+                            if pct != last_pct:
+                                last_pct = pct
+                                msg = (
+                                    progress_formatter(pct, downloaded, total)
+                                    if progress_formatter
+                                    else f"Downloading... {pct}%"
+                                )
+                                progress_cb(pct, msg)
 
             if total > 0 and downloaded != total:
                 raise ConnectionError(f"Incomplete: {downloaded}/{total} bytes")
+            if downloaded <= 0 or not os.path.isfile(part_path) or os.path.getsize(part_path) <= 0:
+                _unlink_quietly(part_path)
+                raise ConnectionError("Downloaded file is empty")
+
+            # verify digest on staged file before replacing destination
+            if expected_hash and not verify_sha256(part_path, expected_hash):
+                _unlink_quietly(part_path)
+                if remove_dest_on_hash_mismatch:
+                    _unlink_quietly(dest)
+                raise RuntimeError("Hash mismatch")
 
             os.replace(part_path, dest)
-            if expected_hash and not verify_sha256(dest, expected_hash):
-                if remove_dest_on_hash_mismatch:
-                    try:
-                        os.unlink(dest)
-                    except OSError:
-                        pass
-                raise RuntimeError("Hash mismatch")
 
             if cleanup_temp_dir:
                 try:
@@ -133,10 +199,11 @@ def download_with_resume(
             OSError,
             RuntimeError,
         ):
-            if attempt == retries - 1:
-                if os.path.exists(part_path):
+            if attempt == attempts - 1:
+                _unlink_quietly(part_path)
+                if cleanup_temp_dir:
                     try:
-                        os.remove(part_path)
+                        os.rmdir(cleanup_temp_dir)
                     except OSError:
                         pass
                 raise
