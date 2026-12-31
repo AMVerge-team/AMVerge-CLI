@@ -37,6 +37,7 @@ VALID_AUDIO = {"copy", "aac", "aac_320", "pcm16", "pcm24", "flac", "alac", "opus
 
 VALID_CONTAINERS = {"avi", "mp4", "mov"}
 VALID_HARDWARE = {"auto", "gpu", "cpu"}
+VALID_GPU_BACKENDS = {"auto", "nvidia", "amd", "intel", "videotoolbox", "vaapi"}
 
 CODEC_ALIASES: dict[str, str] = {
     "h264": "h264_main",
@@ -102,7 +103,11 @@ def resolve_gpu(hardware: str, codec: str) -> bool:
         return True
     try:
         import torch
-        return torch.cuda.is_available()
+        if getattr(getattr(torch, "version", None), "hip", None):
+            return False
+        if "+rocm" in str(getattr(torch, "__version__", "")).lower():
+            return False
+        return bool(torch.cuda.is_available())
     except ImportError:
         return False
 

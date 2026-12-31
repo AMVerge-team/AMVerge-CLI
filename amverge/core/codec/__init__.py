@@ -6,6 +6,7 @@ from .codec_utils import (
     VALID_AUDIO,
     VALID_CODECS,
     VALID_CONTAINERS,
+    VALID_GPU_BACKENDS,
     VALID_HARDWARE,
     check_if_hevc,
     is_hevc,

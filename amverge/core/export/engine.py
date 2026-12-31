@@ -23,9 +23,9 @@ from .probe import (
     _all_same_video_codec,
     _cached_seek_origin,
     _cached_video_rate,
+    _codec_probe_spec,
     _copy_concat_safe,
     _copy_streams,
-    _cuda_available,
     _ffmpeg_video_copy_error,
     _probe_stream,
     check_copy_container,
@@ -35,10 +35,13 @@ from .probe import (
     probe_audio_stream_count,
     probe_duration_ms,
     probe_frame_geometry,
+    probe_gpu_backend,
     probe_is_10bit,
+    probe_vaapi_device,
     probe_video_codec,
     probe_video_frame_rate,
     resolve_audio_track,
+    resolve_gpu_backend,
     resolve_gpu_vendor,
     resolve_use_gpu,
 )
@@ -61,6 +64,7 @@ class ExportSettings:
     exact_copy: bool = False  # re-encode ranges a stream copy cannot cut cleanly
     exact_name: bool = False  # keep exact file_stem without _0000 for single-clip exports
     keyframe_cache_dir: Optional[str] = None
+    gpu_backend: str = "auto"  # auto | nvidia | amd | intel | videotoolbox | vaapi
 
 
 @dataclass
@@ -73,6 +77,7 @@ class ExportJob:
     dur_ms: Optional[int] = None
     codec: Optional[str] = None
     gpu: bool = False
+    gpu_backend: Optional[str] = None
 
 
 def job_frames(job: ExportJob) -> Optional[tuple[int, int]]:
@@ -146,7 +151,23 @@ def _run_ffmpeg(
 
 def _is_gpu_session_error(text: str) -> bool:
     t = text.lower()
-    if not any(k in t for k in ("nvenc", "openencodesessionex", "cuda", "_amf", "qsv")):
+    if "parsed_format" in t and "impossible to convert between the formats" in t:
+        return True
+    if not any(
+        k in t
+        for k in (
+            "nvenc",
+            "openencodesessionex",
+            "cuda",
+            "amf",
+            "qsv",
+            "videotoolbox",
+            "vtcompression",
+            "vaapi",
+            "hwupload",
+            "parsed_hwupload",
+        )
+    ):
         return False
     return any(
         k in t
@@ -154,9 +175,22 @@ def _is_gpu_session_error(text: str) -> bool:
             "openencodesessionex failed",
             "no capable devices",
             "cannot load",
+            "cannot create",
+            "could not open",
+            "no usable",
             "error while opening encoder",
+            "error initializing",
             "failed to initialise",
             "failed to initialize",
+            "failed to create",
+            "failed to configure output pad",
+            "failed to configure input pad",
+            "impossible to convert between the formats",
+            "error reinitializing filters",
+            "unsupported pixel format",
+            "incompatible pixel format",
+            "does not support",
+            "not supported",
             "device",
             "not found",
             "function not implemented",
@@ -181,7 +215,7 @@ def _export_one(
     audio_count: Optional[int] = None,
     audio_languages: Optional[list[str]] = None,
     video_filter: Optional[str] = None,
-    gpu_vendor: str = "nvidia",
+    gpu_backend: Optional[str] = None,
 ) -> str:
     """export one scene to out_path and return 'copy' or 'reencode'."""
     ext = Path(out_path).suffix.lstrip(".").lower()
@@ -195,6 +229,14 @@ def _export_one(
     frames = job_frames(job)
     grid_rate = str(_cached_video_rate(job.input)) if frames else None
     seek_origin = _cached_seek_origin(job.input) if job.seek_ms else Fraction(0)
+    codec = job.codec or settings.codec
+    vaapi_enc = params.gpu_encoder_name(codec, "vaapi") if (use_gpu and gpu_backend == "vaapi") else None
+    profile, is_10bit = _codec_probe_spec(codec)
+    vaapi_device = (
+        probe_vaapi_device(ffmpeg, vaapi_enc, profile=profile, is_10bit=is_10bit)
+        if vaapi_enc
+        else None
+    )
 
     def copy_args() -> list[str]:
         bsf = params.stream_copy_bsf(source_video_codec, ext)
@@ -229,10 +271,10 @@ def _export_one(
             grid_rate,
             seek_origin,
             video_filter,
-            gpu_vendor,
+            gpu_backend=gpu_backend if gpu else None,
+            vaapi_device=vaapi_device if gpu else None,
         )
 
-    codec = job.codec or settings.codec
     if codec == "copy":
         _run_ffmpeg(ffmpeg, copy_args(), total_ms, on_frac, abort, active)
         return "copy"
@@ -312,8 +354,8 @@ KEYFRAME_SCAN_WORKERS = 4
 def _exact_copy_jobs(
     jobs: list[ExportJob],
     settings: ExportSettings,
+    ffmpeg: str,
     ffprobe: str,
-    gpu_encoders: set[str],
     kf_cache: dict[str, list[float]],
     on_source_done: Optional[Callable[[int, int], None]] = None,
     abort: Optional[threading.Event] = None,
@@ -345,11 +387,16 @@ def _exact_copy_jobs(
         )
         if codec is None:
             return keyframes, {}
-        gpu = resolve_use_gpu(replace(settings, codec=codec), gpu_encoders)
         _, inexact = split_exact_copy_scenes(
             scenes, keyframes, open_gop, _cached_video_rate(source), probe_video_duration(source)
         )
-        return keyframes, {id(s["job"]): replace(s["job"], codec=codec, gpu=gpu) for s in inexact}
+        if not inexact:
+            return keyframes, {}
+        backend = probe_gpu_backend(ffmpeg, replace(settings, codec=codec))
+        return keyframes, {
+            id(s["job"]): replace(s["job"], codec=codec, gpu=backend is not None, gpu_backend=backend)
+            for s in inexact
+        }
 
     reencode: dict[int, ExportJob] = {}
     total = len(by_source)
@@ -434,9 +481,8 @@ def export_scenes(
         if on_event:
             on_event(line)
 
-    gpu_encoders = detect_gpu_encoders(ffmpeg)
-    gpu_vendor = resolve_gpu_vendor(settings, gpu_encoders)
-    use_gpu = gpu_vendor is not None
+    gpu_backend = probe_gpu_backend(ffmpeg, settings)
+    use_gpu = gpu_backend is not None
 
     geometry = {}
     canvas = None
@@ -453,8 +499,8 @@ def export_scenes(
         jobs = _exact_copy_jobs(
             jobs,
             settings,
+            ffmpeg,
             ffprobe,
-            gpu_encoders,
             kf_cache,
             on_source_done=lambda done, total: progress(
                 2 + (3 * done) // total, f"Checking keyframes {done}/{total} episodes..."
@@ -509,7 +555,6 @@ def export_scenes(
                 audio_count,
                 canvas,
                 geometry,
-                gpu_vendor or "nvidia",
             )
             progress(100, "Export complete")
             return [out]
@@ -530,7 +575,7 @@ def export_scenes(
             abort,
             active,
             audio_count,
-            gpu_vendor or "nvidia",
+            gpu_backend,
         )
     finally:
         if smartcut_tmp is not None:
@@ -570,7 +615,7 @@ def _individual(
     abort,
     active,
     audio_count=None,
-    gpu_vendor: str = "nvidia",
+    gpu_backend=None,
 ) -> list[str]:
     total = len(jobs)
     workers = max(1, min(settings.workers, total))
@@ -592,6 +637,7 @@ def _individual(
         total_ms = job.dur_ms or probe_duration_ms(ffprobe, job.input)
         langs = probe_audio_languages(ffprobe, job.input) if settings.audio_language else None
         job_gpu = job.gpu if job.codec else use_gpu
+        job_backend = job.gpu_backend if job.codec else gpu_backend
         job_rate = probe_video_frame_rate(ffprobe, job.input) if job.codec else source_frame_rate
         effective_codec = job.codec or settings.codec
         mode_label = "stream copy" if effective_codec == "copy" else ("GPU re-encode" if job_gpu else "CPU re-encode")
@@ -620,8 +666,7 @@ def _individual(
             active,
             audio_count,
             langs,
-            None,
-            gpu_vendor,
+            gpu_backend=job_backend,
         )
         with done_lock:
             done += 1
@@ -659,7 +704,6 @@ def _merge(
     audio_count=None,
     canvas=None,
     geometry=None,
-    gpu_vendor: str = "nvidia",
 ) -> str:
     ext = settings.container
     merged_stem = file_stem.replace("_####", "").replace("####", "").strip("_") or "merged"
@@ -719,13 +763,14 @@ def _merge(
         audio=seg_audio,
         container=ext,
         hardware=settings.hardware,
+        gpu_backend=settings.gpu_backend,
         merge=False,
         audio_track=settings.audio_track,
         audio_language=settings.audio_language,
         audio_single=not uniform_audio,
     )
-    seg_vendor = resolve_gpu_vendor(seg_settings, detect_gpu_encoders(ffmpeg))
-    seg_use_gpu = seg_vendor is not None
+    seg_backend = None if seg_copy else probe_gpu_backend(ffmpeg, seg_settings)
+    seg_use_gpu = seg_backend is not None
     verb = "Remuxing" if seg_copy else ("Encoding (GPU)" if seg_use_gpu else "Encoding (CPU)")
     with tempfile.TemporaryDirectory() as tmp:
         segments: list[str] = []
@@ -760,7 +805,7 @@ def _merge(
                 seg_audio_count,
                 seg_languages[i] if seg_languages else None,
                 params.fit_filter(geometry[job.input], canvas) if canvas else None,
-                seg_vendor or gpu_vendor,
+                gpu_backend=seg_backend,
             )
             segments.append(seg)
             progress(10 + int((i + 1) / total * 78), f"{verb} {i + 1}/{total} segments")
