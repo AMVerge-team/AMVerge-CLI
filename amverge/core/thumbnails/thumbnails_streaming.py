@@ -21,11 +21,12 @@ def generate_thumbnails_streaming(
     total = len(scenes)
 
     if total == 0:
-        emit_event("INITIAL_CLIPS_READY", json.dumps([]))
+        emit_event("INITIAL_CLIPS_READY|" + json.dumps([]))
         emit_event("PROCESSING_COMPLETE")
         return
 
     threshold = min(INITIAL_THUMB_THRESHOLD, total)
+    position_done = [False] * total
     position_ready = [False] * total
     initial_emitted = [False]
     next_pair_pos = [0]
@@ -40,24 +41,27 @@ def generate_thumbnails_streaming(
         while next_pair_pos[0] < total - 1:
             pa = next_pair_pos[0]
             pb = pa + 1
-            if not (position_ready[pa] and position_ready[pb]):
+            if not (position_done[pa] and position_done[pb]):
                 break
             sa = scenes[pa]
             sb = scenes[pb]
-            similar = check_pair_similar(thumb_path_for(sa), thumb_path_for(sb))
-            emit_event("PAIR_RESULT", f"{pa}|{pb}|{'1' if similar else '0'}")
+            if position_ready[pa] and position_ready[pb]:
+                similar = check_pair_similar(thumb_path_for(sa), thumb_path_for(sb))
+            else:
+                similar = False
+            emit_event(f"PAIR_RESULT|{pa}|{pb}|{'1' if similar else '0'}")
             next_pair_pos[0] += 1
 
     def try_emit_initial_locked() -> None:
         if initial_emitted[0]:
             return
-        if not all(position_ready[:threshold]):
+        if not all(position_done[:threshold]):
             return
         scenes_json = [
             {**s, "thumbnail_ready": position_ready[i]}
             for i, s in enumerate(scenes)
         ]
-        emit_event("INITIAL_CLIPS_READY", json.dumps(scenes_json))
+        emit_event("INITIAL_CLIPS_READY|" + json.dumps(scenes_json))
         initial_emitted[0] = True
 
     def build_one(args: tuple[int, dict]) -> None:
@@ -66,12 +70,15 @@ def generate_thumbnails_streaming(
         clip_path = os.path.join(output_dir, f"{file_name}_{scene_index:04d}.mp4")
         t_path = thumb_path_for(scene)
 
+        thumb_ok = False
         if os.path.exists(clip_path):
-            make_thumbnail(clip_path, t_path)
-            emit_event("THUMBNAIL_READY", str(pos))
+            thumb_ok = bool(make_thumbnail(clip_path, t_path))
+            if thumb_ok:
+                emit_event(f"THUMBNAIL_READY|{pos}")
 
         with lock:
-            position_ready[pos] = True
+            position_done[pos] = True
+            position_ready[pos] = thumb_ok
             try_emit_initial_locked()
             try_advance_pairs_locked()
 

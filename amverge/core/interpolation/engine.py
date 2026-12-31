@@ -288,6 +288,16 @@ def interpolate_video(
         except Exception:
             pass
         ffmpeg_proc.wait()
+        try:
+            from .rife_arch import clear_warp_grid_cache
+            clear_warp_grid_cache()
+        except Exception:
+            pass
+        try:
+            from ..infra.hardware import empty_device_cache as _empty_device_cache
+            _empty_device_cache(str(device))
+        except Exception:
+            pass
 
     _mux_audio(str(output_path), str(input_path))
 

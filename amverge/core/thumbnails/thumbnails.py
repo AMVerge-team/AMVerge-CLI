@@ -45,6 +45,8 @@ def make_thumbnail(clip_path: str, thumb_path: str, seek_sec: float = 0.0) -> bo
         True
     """
     def _save(image) -> None:
+        if image.mode != "RGB":
+            image = image.convert("RGB")
         new_h = max(1, int(THUMB_WIDTH * image.height / image.width))
         image = image.resize((THUMB_WIDTH, new_h), resample=Image.Resampling.LANCZOS)
         image.save(
@@ -57,13 +59,27 @@ def make_thumbnail(clip_path: str, thumb_path: str, seek_sec: float = 0.0) -> bo
             if not container.streams.video:
                 return False
             stream = container.streams.video[0]
-            if seek_sec > 0.0:
-                offset = int(seek_sec / stream.time_base)
-                container.seek(offset, stream=stream)
+            start_offset = (
+                float(stream.start_time * stream.time_base)
+                if stream.start_time is not None and stream.start_time > 0 and stream.time_base
+                else 0.0
+            )
+            if seek_sec > 0.0 and stream.time_base:
+                offset = int((seek_sec + start_offset) / stream.time_base)
+                try:
+                    container.seek(offset, stream=stream)
+                except Exception:
+                    pass
+            last_frame = None
             for frame in container.decode(stream):
-                if seek_sec > 0.0 and frame.time is not None and frame.time < seek_sec:
+                last_frame = frame
+                rel_time = (float(frame.time) - start_offset) if frame.time is not None else None
+                if seek_sec > 0.0 and rel_time is not None and rel_time < seek_sec:
                     continue
                 _save(frame.to_image())
+                return True
+            if last_frame is not None:
+                _save(last_frame.to_image())
                 return True
         return False
     except Exception:

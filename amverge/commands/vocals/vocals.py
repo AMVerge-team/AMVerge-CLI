@@ -69,7 +69,8 @@ def extract(
         )
     except Exception as exc:
         if ipc:
-            _ipc_emit(f"ERROR|{exc}")
+            msg = " ".join(str(exc).splitlines()).strip() or "Unknown error"
+            _ipc_emit(f"ERROR|{msg}")
         else:
             fail(str(exc))
         raise typer.Exit(1)
