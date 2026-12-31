@@ -399,7 +399,6 @@ def _load(device: str | None = None, *, standby: bool = False):
             if profile.is_nvidia and profile.compute_capability and profile.compute_capability[0] >= 7:
                 try:
                     torch.backends.cuda.matmul.allow_tf32 = True
-                    torch.backends.cudnn.benchmark = True
                 except Exception:
                     pass
 

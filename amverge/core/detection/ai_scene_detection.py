@@ -187,7 +187,6 @@ class _WindowedScorer:
             if prof.is_nvidia:
                 import torch
 
-                torch.backends.cudnn.benchmark = True
             elif prof.backend == "cpu":
                 tune_cpu_threads(reserve_for_io=1)
         except Exception:
