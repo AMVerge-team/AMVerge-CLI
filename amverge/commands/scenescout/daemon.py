@@ -19,6 +19,7 @@ from ...core.scenescout.types import SearchOptions
 
 
 _REPLY_LOCK = threading.Lock()
+_IDLE_POLL_SECONDS = 2.0
 
 
 def _reply(data: dict) -> None:
@@ -194,7 +195,7 @@ def _add(req: dict, root: Optional[Path], device: Optional[str], on_progress: Ca
 def run_daemon(
     root: Optional[Path] = None,
     device: Optional[str] = None,
-    idle_seconds: int = 300,
+    idle_seconds: float = 300,
     prewarm_standby: bool = False,
 ) -> None:
     from ...core.infra.hardware import detect_hardware_profile, set_background_priority
@@ -205,26 +206,26 @@ def run_daemon(
     log(f"[diag] scene scout daemon starting | device={resolved_device or 'auto'} idle_seconds={idle_seconds}")
 
     last_active = time.time()
+    idle_checked_for = -1.0
     in_standby = False
     active_jobs = 0
-    active_adds = 0
     lock = threading.Lock()
     add_lock = threading.Lock()
     stop_event = threading.Event()
 
     def _idle_checker() -> None:
-        nonlocal in_standby
-        while not stop_event.is_set():
-            time.sleep(2.0)
+        nonlocal in_standby, idle_checked_for
+        while not stop_event.wait(_IDLE_POLL_SECONDS):
             if idle_seconds <= 0:
                 continue
             with lock:
                 if active_jobs > 0 or not embedding.is_model_loaded():
                     continue
                 idle_for = time.time() - last_active
-                if not in_standby and idle_for >= idle_seconds:
-                    embedding.standby_model()
-                    in_standby = True
+                if not in_standby and last_active != idle_checked_for and idle_for >= idle_seconds:
+                    idle_checked_for = last_active
+                    if embedding.standby_model():
+                        in_standby = True
 
     threading.Thread(target=_idle_checker, daemon=True).start()
 
@@ -256,7 +257,7 @@ def run_daemon(
         _reply({"id": rid, **reply})
 
     def _run_add(req_obj: dict, rid) -> None:
-        nonlocal active_jobs, active_adds, last_active
+        nonlocal active_jobs, last_active
         try:
             with add_lock:
                 reply = _add(
@@ -272,7 +273,6 @@ def run_daemon(
             reply = {"status": "error", "error": str(exc)}
         finally:
             with lock:
-                active_adds = max(0, active_adds - 1)
                 active_jobs = max(0, active_jobs - 1)
                 last_active = time.time()
         _reply({"id": rid, **reply})
@@ -305,11 +305,8 @@ def run_daemon(
                 if in_standby:
                     embedding.activate_model()
                     in_standby = False
-                if action == "search":
+                if action in ("search", "add"):
                     active_jobs += 1
-                elif action == "add":
-                    active_jobs += 1
-                    active_adds += 1
 
         if action == "search":
             threading.Thread(target=_run_search, args=(req, req_id), daemon=True).start()
@@ -324,12 +321,12 @@ def run_daemon(
                 reply = {"status": "ok", "action": "pong"}
             elif action == "standby":
                 with lock:
-                    if active_adds > 0:
+                    if active_jobs > 0:
                         reply = {"status": "ok", "state": "busy"}
                     else:
-                        embedding.standby_model()
-                        in_standby = True
-                        reply = {"status": "ok", "state": "standby"}
+                        in_standby = bool(embedding.standby_model())
+                        state = "standby" if in_standby else ("active" if embedding.is_model_loaded() else "unloaded")
+                        reply = {"status": "ok", "state": state}
             elif action == "activate":
                 reply = {"status": "ok", "state": "active"}
             elif action == "unload":

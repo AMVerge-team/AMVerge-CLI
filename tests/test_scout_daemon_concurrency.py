@@ -112,3 +112,104 @@ def test_daemon_prewarm_standby_records_standby_state(tmp_path: Path, monkeypatc
     assert seen_standby == [True]
     status_reply = next(r for r in replies if r.get("id") == 1)
     assert status_reply["standby"] is True
+
+
+def _hooked_stdin(reqs: list[dict], before_read=None):
+    lines = [json.dumps(r) + "\n" for r in reqs]
+    idx = 0
+
+    def readline() -> str:
+        nonlocal idx
+        if before_read:
+            before_read(idx)
+        if idx >= len(lines):
+            return ""
+        line = lines[idx]
+        idx += 1
+        return line
+
+    return type("_Stdin", (), {"readline": staticmethod(readline)})()
+
+
+def test_daemon_standby_rejects_while_search_in_flight(tmp_path: Path, monkeypatch):
+    search_started, release_search, search_done = threading.Event(), threading.Event(), threading.Event()
+    standby_calls, replies, replies_lock = 0, [], threading.Lock()
+
+    def fake_reply(data: dict) -> None:
+        with replies_lock:
+            replies.append(data)
+            if data.get("id") == 1 and data.get("status") == "ok":
+                search_done.set()
+
+    def fake_search(_req, _root, _device):
+        search_started.set()
+        assert release_search.wait(timeout=3.0)
+        return {"status": "ok", "results": []}
+
+    def fake_standby() -> bool:
+        nonlocal standby_calls
+        standby_calls += 1
+        return True
+
+    monkeypatch.setattr(daemon_mod, "_reply", fake_reply)
+    monkeypatch.setattr(daemon_mod, "_search", fake_search)
+    monkeypatch.setattr(daemon_mod.embedding, "ensure_loaded", lambda dev=None, *, standby=False: (None, None, "cuda"))
+    monkeypatch.setattr(daemon_mod.embedding, "standby_model", fake_standby)
+    monkeypatch.setattr(daemon_mod.embedding, "unload_model", lambda: False)
+    monkeypatch.setattr(daemon_mod.embedding, "is_model_loaded", lambda: True)
+
+    def before_read(i: int) -> None:
+        if i == 1:
+            assert search_started.wait(timeout=3.0)
+        elif i == 2:
+            release_search.set()
+            assert search_done.wait(timeout=3.0)
+
+    reqs = [
+        {"id": 1, "action": "search", "query": "rain", "databases": ["db.scoutdb"]},
+        {"id": 2, "action": "standby"},
+        {"id": 3, "action": "standby"},
+        {"id": 4, "action": "status"},
+        {"id": 5, "action": "shutdown"},
+    ]
+    monkeypatch.setattr(daemon_mod.sys, "stdin", _hooked_stdin(reqs, before_read))
+    daemon_mod.run_daemon(root=tmp_path, device="cuda", idle_seconds=0)
+
+    by_id = {r["id"]: r for r in replies if "id" in r and r.get("status") != "progress"}
+    assert by_id[2]["state"] == "busy"
+    assert by_id[3]["state"] == "standby"
+    assert by_id[4]["standby"] is True and standby_calls == 1
+
+
+def test_daemon_standby_false_does_not_mark_in_standby_or_loop_idle(tmp_path: Path, monkeypatch):
+    replies, calls, calls_at_idle, idle_fired = [], 0, 0, threading.Event()
+
+    def fake_standby() -> bool:
+        nonlocal calls
+        calls += 1
+        if calls >= 2:
+            idle_fired.set()
+        return False
+
+    monkeypatch.setattr(daemon_mod, "_IDLE_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(daemon_mod, "_reply", replies.append)
+    monkeypatch.setattr(daemon_mod.embedding, "ensure_loaded", lambda dev=None, *, standby=False: (None, None, "cpu"))
+    monkeypatch.setattr(daemon_mod.embedding, "standby_model", fake_standby)
+    monkeypatch.setattr(daemon_mod.embedding, "unload_model", lambda: False)
+    monkeypatch.setattr(daemon_mod.embedding, "is_model_loaded", lambda: True)
+
+    def before_read(i: int) -> None:
+        nonlocal calls_at_idle
+        if i == 2:
+            assert idle_fired.wait(timeout=1.0)
+            calls_at_idle = calls
+            time.sleep(0.05)
+
+    reqs = [{"id": 1, "action": "standby"}, {"id": 2, "action": "status"}, {"id": 3, "action": "shutdown"}]
+    monkeypatch.setattr(daemon_mod.sys, "stdin", _hooked_stdin(reqs, before_read))
+    daemon_mod.run_daemon(root=tmp_path, device="cpu", idle_seconds=0.01)
+
+    by_id = {r["id"]: r for r in replies if "id" in r}
+    assert by_id[1]["state"] == "active" and by_id[2]["standby"] is False
+    # idle checker must not keep calling standby_model() on subsequent poll ticks
+    assert calls == calls_at_idle
