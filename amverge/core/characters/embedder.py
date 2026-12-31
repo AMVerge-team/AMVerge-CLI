@@ -6,7 +6,7 @@ from typing import Any, Optional, Sequence
 import numpy as np
 from PIL import Image
 
-from .detector import select_providers
+from .detector import create_ort_session, select_providers
 
 CROP_SIZE = 384
 EMBED_DIM = 768
@@ -205,7 +205,7 @@ class CcipEmbedder:
             sess_opts.intra_op_num_threads = max(1, min(4, (os.cpu_count() or 4) // 2))
             sess_opts.inter_op_num_threads = 1
             sess_opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-            session = ort.InferenceSession(model_path, sess_options=sess_opts, providers=eps)
+            session = create_ort_session(model_path, eps, sess_opts)
         self.session = session
         self.input_name: str = self.session.get_inputs()[0].name
         self.batch_size = max(1, int(batch_size))
@@ -304,18 +304,21 @@ class DinoReIdEmbedder:
                 "Install the 'scout' or 'all' AI pack in Settings -> Dependencies."
             ) from exc
 
-        if device is None:
-            if torch.cuda.is_available():
-                device = "cuda"
-            elif getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
-                device = "mps"
-            else:
-                device = "cpu"
-        self.device = device
-        if device == "cpu":
+        from ..infra.hardware import (
+            detect_hardware_profile,
+            resolve_torch_dtype,
+            set_active_torch_device,
+        )
+
+        profile = detect_hardware_profile(preferred=device)
+        self.device = profile.torch_device
+        if profile.backend == "cpu":
             import os
             torch.set_num_threads(max(1, min(4, (os.cpu_count() or 4) // 2)))
-        self._dtype = torch.float16 if device in ("cuda", "mps") else torch.float32
+            self._dtype = torch.float32
+        else:
+            set_active_torch_device(self.device)
+            self._dtype = resolve_torch_dtype(profile.embed_dtype_name) or torch.float32
 
         # AAR-AnimeReID stores the DINOv2 backbone under the `backbone` subfolder on HuggingFace.
         self.processor, self.model = _load_dino_reid_pretrained(

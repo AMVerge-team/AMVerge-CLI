@@ -10,7 +10,7 @@ import numpy as np
 from PIL import Image
 
 from ..infra.model_store import download_with_resume
-from .detector import select_providers
+from .detector import create_ort_session, select_providers
 from .registry import get_character_models_dir
 from .store import CharacterStore
 
@@ -18,6 +18,7 @@ CAMIE_MODEL_URL = "https://huggingface.co/Camais03/camie-tagger-v2/resolve/main/
 CAMIE_METADATA_URL = "https://huggingface.co/Camais03/camie-tagger-v2/resolve/main/camie-tagger-v2-metadata.json"
 CAMIE_MODEL_FILE = "camie-tagger-v2.onnx"
 CAMIE_METADATA_FILE = "camie-tagger-v2-metadata.json"
+CAMIE_MODEL_SHA256 = "ab0aaf253e3d546090001bec9bebc776c354ab6800f442ab9167af87b4a953ac"
 
 DEFAULT_MIN_CONFIDENCE = 0.35
 IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
@@ -87,9 +88,11 @@ def ensure_camie_tagger_files(
         download_with_resume(
             CAMIE_MODEL_URL,
             model_path,
+            expected_hash=CAMIE_MODEL_SHA256,
             progress_cb=progress_cb,
             progress_formatter=lambda pct, dl, tot: f"Downloading Camie Tagger v2... {pct}%",
             done_message="Downloaded Camie Tagger v2",
+            remove_dest_on_hash_mismatch=True,
         )
     return model_path, meta_path
 
@@ -126,7 +129,7 @@ class CamieTagger:
             eps = providers if providers is not None else select_providers()
             sess_opts = ort.SessionOptions()
             sess_opts.log_severity_level = 3
-            session = ort.InferenceSession(model_path, sess_options=sess_opts, providers=eps)
+            session = create_ort_session(model_path, eps, sess_opts)
 
         self.session = session
         self.input_name: str = self.session.get_inputs()[0].name
@@ -186,7 +189,10 @@ def auto_name_characters(
         thumb = ch.get("thumbnailPath")
         if not thumb or not os.path.isfile(str(thumb)):
             continue
-        pred = tagger.predict_character(str(thumb), min_confidence=min_confidence)
+        try:
+            pred = tagger.predict_character(str(thumb), min_confidence=min_confidence)
+        except (OSError, ValueError):
+            continue
         if pred is None:
             continue
         name, conf = pred

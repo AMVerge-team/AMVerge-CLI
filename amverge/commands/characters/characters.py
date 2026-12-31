@@ -23,6 +23,25 @@ def _emit_ipc(line: str) -> None:
     print(line, flush=True)
 
 
+def _single_line_error(exc: object) -> str:
+    return " ".join(str(exc).splitlines()).strip() or "Unknown error"
+
+
+def _fail_cmd(message: str, *, as_json: bool = False, ipc: bool = False) -> None:
+    if ipc:
+        _emit_ipc(f"ERROR|{_single_line_error(message)}")
+    elif as_json:
+        _emit_json({"error": str(message)})
+    else:
+        fail(str(message))
+    raise typer.Exit(1)
+
+
+def _require_db(db: Path, *, as_json: bool) -> None:
+    if not db.is_file():
+        _fail_cmd(f"Character database not found: {db}", as_json=as_json)
+
+
 @characters.command("scan")
 def scan(
     input_json: Path = typer.Option(..., "--input-json", help="Path to episodes/scenes JSON input"),
@@ -40,13 +59,7 @@ def scan(
         with open(input_json, "r", encoding="utf-8") as f:
             input_data = json.load(f)
     except Exception as exc:
-        if ipc:
-            _emit_ipc(f"ERROR|Failed to read input JSON: {exc}")
-        elif as_json:
-            _emit_json({"error": str(exc)})
-        else:
-            fail(f"Failed to read input JSON: {exc}")
-        raise typer.Exit(1)
+        _fail_cmd(f"Failed to read input JSON: {exc}", as_json=as_json, ipc=ipc)
 
     def on_stage(stage: str, message: str) -> None:
         if ipc:
@@ -73,13 +86,7 @@ def scan(
             preview_cb=on_preview if ipc else None,
         )
     except Exception as exc:
-        if ipc:
-            _emit_ipc(f"ERROR|{exc}")
-        elif as_json:
-            _emit_json({"error": str(exc)})
-        else:
-            fail(str(exc))
-        raise typer.Exit(1)
+        _fail_cmd(str(exc), as_json=as_json, ipc=ipc)
 
     if ipc:
         _emit_ipc(f"RESULT|{json.dumps(result, separators=(',', ':'))}")
@@ -101,8 +108,12 @@ def list_characters(
     """List recognized character clusters and their ranked scenes."""
     from ...core.characters.store import CharacterStore
 
-    with CharacterStore(db) as store:
-        clusters = store.build_character_clusters()
+    _require_db(db, as_json=as_json)
+    try:
+        with CharacterStore(db) as store:
+            clusters = store.build_character_clusters()
+    except Exception as exc:
+        _fail_cmd(str(exc), as_json=as_json)
 
     payload = {"dbPath": str(db), "characters": clusters}
     if as_json:
@@ -142,16 +153,13 @@ def merge_characters(
     """Merge one or more source characters into a target character and pin anchors."""
     from ...core.characters.store import CharacterStore
 
+    _require_db(db, as_json=as_json)
     source_list = [s.strip() for s in sources.split(",") if s.strip()]
     try:
         with CharacterStore(db) as store:
             clusters = store.merge_characters(target, source_list)
-    except KeyError as exc:
-        if as_json:
-            _emit_json({"error": str(exc)})
-        else:
-            fail(str(exc))
-        raise typer.Exit(1)
+    except Exception as exc:
+        _fail_cmd(str(exc), as_json=as_json)
 
     payload = {"dbPath": str(db), "characters": clusters}
     if as_json:
@@ -170,15 +178,12 @@ def rename_character(
     """Rename a recognized character."""
     from ...core.characters.store import CharacterStore
 
+    _require_db(db, as_json=as_json)
     try:
         with CharacterStore(db) as store:
             clusters = store.rename_character(char_id, name)
-    except KeyError as exc:
-        if as_json:
-            _emit_json({"error": str(exc)})
-        else:
-            fail(str(exc))
-        raise typer.Exit(1)
+    except Exception as exc:
+        _fail_cmd(str(exc), as_json=as_json)
 
     payload = {"dbPath": str(db), "characters": clusters}
     if as_json:
@@ -196,9 +201,13 @@ def delete_characters_cmd(
     """Delete one or more irrelevant character clusters from the database."""
     from ...core.characters.store import CharacterStore
 
+    _require_db(db, as_json=as_json)
     id_list = [s.strip() for s in ids.split(",") if s.strip()]
-    with CharacterStore(db) as store:
-        clusters = store.delete_characters(id_list)
+    try:
+        with CharacterStore(db) as store:
+            clusters = store.delete_characters(id_list)
+    except Exception as exc:
+        _fail_cmd(str(exc), as_json=as_json)
 
     payload = {"dbPath": str(db), "characters": clusters}
     if as_json:
@@ -214,10 +223,15 @@ def suggest_names_cmd(
     min_cos: float = typer.Option(0.60, "--min-cos", help="Minimum cosine similarity threshold"),
     as_json: bool = typer.Option(False, "--json", help="Emit machine-readable JSON"),
 ) -> None:
-    """Match characters against AniList cast portraits using CCIP embeddings."""
+    """Match characters against AniList cast portraits using the database's embedder."""
     from ...core.characters.anilist import suggest_names
 
-    suggestions = suggest_names(str(db), anime, min_cos=min_cos)
+    _require_db(db, as_json=as_json)
+    try:
+        suggestions = suggest_names(str(db), anime, min_cos=min_cos)
+    except Exception as exc:
+        _fail_cmd(str(exc), as_json=as_json)
+
     payload = {"suggestions": suggestions}
     if as_json:
         _emit_json(payload)
@@ -247,14 +261,11 @@ def auto_name_cmd(
     """Auto-name characters using Camais03/camie-tagger-v2 ONNX character tags."""
     from ...core.characters.tagger import auto_name_characters
 
+    _require_db(db, as_json=as_json)
     try:
         suggestions = auto_name_characters(str(db), min_confidence=min_confidence)
     except Exception as exc:
-        if as_json:
-            _emit_json({"error": str(exc)})
-        else:
-            fail(str(exc))
-        raise typer.Exit(1)
+        _fail_cmd(str(exc), as_json=as_json)
 
     payload = {"suggestions": suggestions}
     if as_json:

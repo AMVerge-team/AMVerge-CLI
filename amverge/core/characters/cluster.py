@@ -593,12 +593,18 @@ def cluster_tracks(
         return ClusterResult(clusters=[], assignments=[])
 
     any_has_face = any(t.has_face for t in tracks)
+    masked_core_quality = max(params.core_quality, 0.45)
+    masked_core_dets = max(params.core_dets, 2)
     is_core = [
         (t.pin is not None)
         or (
             not t.forbid
             and not t.is_implied
-            and (not any_has_face or t.has_face)
+            and (
+                not any_has_face
+                or t.has_face
+                or (t.quality >= masked_core_quality and t.dets >= masked_core_dets)
+            )
             and t.quality >= params.core_quality
             and t.dets >= params.core_dets
         )

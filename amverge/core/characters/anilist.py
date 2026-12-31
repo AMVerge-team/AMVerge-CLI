@@ -4,18 +4,20 @@ import io
 import json
 import ssl
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any, Optional
 
 import numpy as np
 from PIL import Image
 
-from .embedder import CROP_SIZE, CcipEmbedder
+from .embedder import CROP_SIZE, CcipEmbedder, DinoReIdEmbedder
 from .registry import download_model
 from .store import CharacterStore
 
 ANILIST_URL = "https://graphql.anilist.co"
 DEFAULT_MIN_COS = 0.60
+MAX_PORTRAIT_BYTES = 10 * 1024 * 1024
 
 ANILIST_QUERY = """
 query ($search: String) {
@@ -76,11 +78,16 @@ def fetch_anilist_cast(anime_title: str, timeout: int = 15) -> list[dict[str, st
 
 
 def _download_portrait_crop(url: str, timeout: int = 15) -> Optional[np.ndarray]:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https" or not parsed.netloc:
+        return None
     req = urllib.request.Request(url, headers={"User-Agent": "amverge/1.0"})
     ctx = ssl.create_default_context()
     try:
         with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
-            raw = resp.read()
+            raw = resp.read(MAX_PORTRAIT_BYTES + 1)
+        if len(raw) > MAX_PORTRAIT_BYTES:
+            return None
         img = Image.open(io.BytesIO(raw)).convert("RGB")
     except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, ValueError):
         return None
@@ -204,6 +211,7 @@ def suggest_names(
     with CharacterStore(db_path) as store:
         characters = store.get_characters_with_centroids()
         top_embs = store.get_character_top_embeddings(top_k=5)
+        db_embedder = (store.get_metadata("embedder_name", "ccip") or "ccip").strip().lower()
     if not characters:
         return []
     for ch in characters:
@@ -227,8 +235,11 @@ def suggest_names(
         return []
 
     if embedder is None:
-        ccip_path = download_model("anime-ccip-b36")
-        embedder = CcipEmbedder(ccip_path)
+        if db_embedder == "dinov2":
+            embedder = DinoReIdEmbedder()
+        else:
+            ccip_path = download_model("anime-ccip-b36")
+            embedder = CcipEmbedder(ccip_path)
 
     embedded = embedder.embed_crops(crops)
     cast_with_emb: list[dict[str, Any]] = []
