@@ -33,6 +33,11 @@ def _get_nelux_video_reader():
     except ImportError as exc:
         raise ImportError("Nelux needs PyTorch. Install it with: pip install amverge[ml]") from exc
 
+    from ..infra.hardware import is_rocm_torch
+
+    if is_rocm_torch(torch):
+        raise ImportError("Nelux NVDEC requires NVIDIA CUDA and is not supported on ROCm")
+
     # the exception type separates "absent" from "installed but refusing"
     try:
         from nelux import VideoReader

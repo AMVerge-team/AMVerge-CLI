@@ -301,7 +301,16 @@ def check_environment() -> EnvironmentCheck:
             ver = getattr(mod, "__version__", "installed")
             cu = ""
             if imp == "torch":
-                cu = f"  CUDA={'yes' if mod.cuda.is_available() else 'no'}"
+                from .hardware import is_rocm_torch
+
+                if is_rocm_torch(mod):
+                    cu = f"  ROCm={'yes' if mod.cuda.is_available() else 'no'}"
+                elif getattr(mod, "xpu", None) and mod.xpu.is_available():
+                    cu = "  XPU=yes"
+                elif getattr(mod.backends, "mps", None) and mod.backends.mps.is_available():
+                    cu = "  MPS=yes"
+                else:
+                    cu = f"  CUDA={'yes' if mod.cuda.is_available() else 'no'}"
             result.checks.append(CheckResult(f"{pkg} {extra}", True, f"v{ver}{cu}"))
         except ImportError:
             result.checks.append(CheckResult(f"{pkg} {extra}", False, "not installed",
